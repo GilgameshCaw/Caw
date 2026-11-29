@@ -44,7 +44,10 @@ export async function runDailyReconciliation(): Promise<ReconcileResult> {
   try {
     contract = getCawProfileLedger()
   } catch (err: any) {
-    console.error('[StakeLedger] Reconciler: cannot get L2 contract:', err?.message ?? err)
+    console.error(
+      '[StakeLedger] Reconciler: cannot get L2 contract:', err?.message ?? err,
+      `unavailable=${tokenIds.length} unavailableTokenIds=[${tokenIds.join(',')}]`,
+    )
     return { checked: 0, matched: 0, mismatched: 0, depositsDiscovered: 0, totalDepositAmount: 0n }
   }
 
@@ -55,6 +58,7 @@ export async function runDailyReconciliation(): Promise<ReconcileResult> {
     depositsDiscovered: 0,
     totalDepositAmount: 0n,
   }
+  const unavailableTokenIds: number[] = []
 
   // Sequential rather than parallel — RPC providers throttle hard, and
   // the active-user set in v1 is small. If this becomes slow we can
@@ -66,6 +70,7 @@ export async function runDailyReconciliation(): Promise<ReconcileResult> {
       onChain = BigInt(await contract.cawOwnership(tokenId))
     } catch (err: any) {
       console.warn(`[StakeLedger] Reconciler: tokenId=${tokenId} read failed: ${err?.message ?? err}`)
+      unavailableTokenIds.push(tokenId)
       continue
     }
 
@@ -76,6 +81,7 @@ export async function runDailyReconciliation(): Promise<ReconcileResult> {
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err)
       console.warn(`[StakeLedger] Reconciler: tokenId=${tokenId} DB read failed after retry: ${message}`)
+      unavailableTokenIds.push(tokenId)
       continue
     }
     const cached = currentRow ? BigInt(currentRow.ownership) : 0n
@@ -149,7 +155,8 @@ export async function runDailyReconciliation(): Promise<ReconcileResult> {
   console.log(
     `[StakeLedger] Reconciler done: checked=${result.checked} matched=${result.matched} ` +
       `mismatched=${result.mismatched} deposits=${result.depositsDiscovered} ` +
-      `(total ~${result.totalDepositAmount} wei)`,
+      `(total ~${result.totalDepositAmount} wei) ` +
+      `unavailable=${unavailableTokenIds.length} unavailableTokenIds=[${unavailableTokenIds.join(',')}]`,
   )
   return result
 }
