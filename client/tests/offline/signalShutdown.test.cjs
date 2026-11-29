@@ -73,3 +73,26 @@ it('handles SIGTERM and force-exits on a second signal during graceful shutdown'
     await first
   }
 })
+
+it('forces exit when the 10-second deadline expires during one pending stop', async t => {
+  const { handlers, order, stopHooks, watchdogTimers, run } = fixture(t, services)
+  const slow = Promise.withResolvers()
+  stopHooks.set(services.RawEventsGatherer, async () => {
+    order.push('stop entered')
+    await slow.promise
+  })
+  run([{ service: services.RawEventsGatherer }])
+  await turn()
+  const stopping = handlers.get('SIGINT')()
+  try {
+    await turn()
+    assert.deepEqual(order, ['stop entered'])
+    assert.equal(watchdogTimers.length, 1)
+    assert.equal(watchdogTimers[0].ms, 10_000)
+    watchdogTimers[0].fn()
+    assert.deepEqual(order, ['stop entered', 'exit:1'])
+  } finally {
+    slow.resolve()
+    await stopping
+  }
+})
