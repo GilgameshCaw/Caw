@@ -121,6 +121,7 @@ async function setup(events, { dbFault } = {}) {
     ioredis: class {
       async subscribe() {}
       on(_event, callback) { onMessage = callback }
+      disconnect() {}
     },
     zod: { z: { object: () => ({ parse: value => value }), string: () => field } },
     './actionCreation': creation, './domainProcessor': domain,

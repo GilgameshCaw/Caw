@@ -38,8 +38,9 @@ const event = (id, ...data) => ({
 
 function deferred() {
   let resolve
-  const promise = new Promise(done => { resolve = done })
-  return { promise, resolve }
+  let reject
+  const promise = new Promise((done, fail) => { resolve = done; reject = fail })
+  return { promise, resolve, reject }
 }
 
 const settle = () => new Promise(resolve => setImmediate(resolve))
@@ -59,6 +60,8 @@ async function setup(events, { connect, subscribe, verify, holdSender, registryS
   let registry = registrySeed
   let now = 0
   let onMessage
+  let subscriberClosed = false
+  let subscriberCloseCount = 0
   class Clock extends Date { static now() { return now } }
   class StaleTokenError extends Error {}
   class CawNotFoundError extends Error {}
@@ -128,6 +131,7 @@ async function setup(events, { connect, subscribe, verify, holdSender, registryS
     ioredis: class {
       async subscribe() { lifecycle.push('subscribe'); await subscribe }
       on(_event, callback) { onMessage = callback }
+      disconnect() { subscriberClosed = true; subscriberCloseCount++ }
     },
     zod: { z: { object: () => ({ parse: value => value }), string: () => field } },
     './actionCreation': creation, './domainProcessor': domain,
@@ -151,6 +155,8 @@ async function setup(events, { connect, subscribe, verify, holdSender, registryS
 
   return {
     rows, effects, service, lifecycle, reads, timers, timeouts, entered, release,
+    get subscriberClosed() { return subscriberClosed },
+    get subscriberCloseCount() { return subscriberCloseCount },
     requeue(id) { registry[id] = { attempts: 1, nextRetryAt: now, firstFailedAt: now } },
     async retry() { now += 60_000; timers.get(60_000)(); await settle() },
     emit(id) { onMessage?.('raws', String(id)) },
@@ -168,6 +174,7 @@ test('stop during DB connect waits and skips subscription', { timeout: 2000 }, a
   await stopped
   assert.deepEqual(duringConnect, [])
   assert.deepEqual(h.lifecycle, ['disconnect'])
+  assert.equal(h.subscriberCloseCount, 1)
   assert.equal(h.timers.size, 0)
 })
 
@@ -184,7 +191,21 @@ test('stop during subscription waits and never enables live work', { timeout: 20
   await stopped
   assert.deepEqual(duringSubscription, ['subscribe'])
   assert.deepEqual(h.lifecycle, ['subscribe', 'disconnect'])
+  assert.equal(h.subscriberCloseCount, 1)
   assert.equal(h.timers.size, 0)
+})
+
+test('shutdown treats a cancelled subscribe command as a normal stop', { timeout: 2000 }, async () => {
+  const subscription = deferred()
+  const h = await setup([], { subscribe: subscription.promise })
+  await settle()
+  assert.deepEqual(h.lifecycle, ['subscribe'])
+  const stopped = h.service.stop()
+  subscription.reject(new Error('Connection is closed.'))
+  await stopped
+  await h.service.started
+  assert.equal(h.subscriberCloseCount, 1)
+  assert.deepEqual(h.lifecycle, ['subscribe', 'disconnect'])
 })
 
 for (const mode of ['backlog', 'live', 'retry']) {
@@ -207,16 +228,21 @@ for (const mode of ['backlog', 'live', 'retry']) {
     const stopped = h.service.stop()
     await settle()
     const beforeRelease = [...h.lifecycle]
-    h.emit(2)
+    const subscriberClosedBeforeRelease = h.subscriberClosed
+    h.emit(3)
     h.release.resolve()
     await h.service.started
     await stopped
+    h.emit(4)
     await settle()
     const expected = mode === 'backlog' ? [] : ['subscribe']
     assert.deepEqual(beforeRelease, [...expected, 'event-start:11'])
     assert.deepEqual(h.lifecycle, [...expected, 'event-start:11', 'event-end:11', 'disconnect'])
     assert.deepEqual(h.effects, [11])
     assert.equal(h.reads.includes(2), false)
+    assert.equal(h.reads.includes(3), false)
+    assert.equal(h.reads.includes(4), false)
+    if (mode === 'live') assert.equal(subscriberClosedBeforeRelease, true)
     assert.equal(h.timers.size, 0)
     assert.equal(h.timeouts.size, 0)
   })
@@ -233,6 +259,7 @@ test('stop cancels a pending verification timer and disconnects only once', { ti
   await Promise.all([h.service.stop(), h.service.stop()])
   assert.equal(h.timeouts.size, 0)
   assert.equal(h.lifecycle.filter(item => item === 'disconnect').length, 1)
+  assert.equal(h.subscriberCloseCount, 1)
 })
 
 test('stop waits for verification that has already started', { timeout: 2000 }, async () => {

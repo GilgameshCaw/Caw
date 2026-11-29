@@ -126,7 +126,13 @@ export const actionProcessorService: Service = {
 
       // now subscribe to the same "raws" channel your Gatherer is publishing
       if (stopRequested) return
-      await redis.subscribe('raws')
+      try {
+        await redis.subscribe('raws')
+      } catch (err) {
+        // Closing the subscriber during startup can reject the pending command.
+        if (stopRequested) return
+        throw err
+      }
       if (stopRequested) return
 
       // Debounced block-boundary verify for the live path. Unlike the backlog,
@@ -212,6 +218,9 @@ export const actionProcessorService: Service = {
         if (retryTimer) clearInterval(retryTimer)
         if (verifyTimer) clearTimeout(verifyTimer)
         stopPromise = (async () => {
+          // This connection is owned by the subscription. Closing it also
+          // cancels reconnects and a subscribe command still waiting for Redis.
+          redis.disconnect()
           // Startup failures remain visible to callers awaiting started.
           await started.catch(() => {})
           await processChain
