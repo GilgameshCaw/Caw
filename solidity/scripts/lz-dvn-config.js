@@ -55,10 +55,7 @@
  *
  * DVN addresses verified against LayerZero's public deployments page
  * (https://docs.layerzero.network/v2/deployments/dvn-addresses) on 2026-06-06.
- * Canary + Horizen addresses ARE NOT YET FILLED — sentinels left as TODO
- * for the deployer to look up + verify on the day of deploy. The deploy
- * script will throw on the TODO sentinels rather than silently submit
- * invalid configs.
+ * Review the chain-specific addresses below before deployment.
  */
 
 // DVN addresses per mainnet chain, provided in ASCENDING order by address
@@ -126,13 +123,7 @@ const LZ_LIBRARIES_MAINNET = {
   },
 };
 
-// LZ EndpointV2 getConfig ABI fragment (read-only; we no longer call setConfig
-// on the endpoint directly — PathwayExpander is the delegate and handles that).
-const ENDPOINT_ABI = [
-  'function getConfig(address _oapp, address _lib, uint32 _eid, uint32 _configType) external view returns (bytes)',
-];
-
-// PathwayExpander ABI fragments needed for DVN config.
+// PathwayExpander is the delegate for the deployment writes.
 const PATHWAY_EXPANDER_ABI = [
   'function configureNewPathway(address oapp, address endpointAddr, address lib, uint32 eid, bytes calldata ulnConfig) external',
   'function isPathwayConfigured(address oapp, address lib, uint32 eid) external view returns (bool)',
@@ -140,98 +131,43 @@ const PATHWAY_EXPANDER_ABI = [
   'function pinReceiveLibrary(address oapp, address endpointAddr, uint32 eid, address lib) external',
 ];
 
-// The ULN config type — LZ V2 has these standard ids.
-// See: https://docs.layerzero.network/v2/developers/evm/configuration/default-config
-// (CONFIG_TYPE_EXECUTOR = 1 is also defined by LZ but we don't configure
-// the executor here — executor defaults stay untouched.)
-const CONFIG_TYPE_ULN = 2;
+const ULN_CONFIG_TUPLE = 'tuple(uint64 confirmations,uint8 requiredDVNCount,uint8 optionalDVNCount,uint8 optionalDVNThreshold,address[] requiredDVNs,address[] optionalDVNs)';
+const ULN_ABI = [
+  'function getAppUlnConfig(address,uint32) view returns (' + ULN_CONFIG_TUPLE + ')',
+  'function getUlnConfig(address,uint32) view returns (' + ULN_CONFIG_TUPLE + ')',
+];
 
-// UlnConfig struct, matching LZ's ABI encoding.
-const ULN_CONFIG_TUPLE = 'tuple(uint64 confirmations, uint8 requiredDVNCount, uint8 optionalDVNCount, uint8 optionalDVNThreshold, address[] requiredDVNs, address[] optionalDVNs)';
-
-/**
- * Build the (ULN config) SetConfigParam tuple for a single pathway.
- *
- * chainKey names the LOCAL chain whose send or receive library is being
- * configured. We look up DVN addresses FOR THAT LOCAL CHAIN — they are the
- * addresses of our 3 providers ON THIS CHAIN, which is what setConfig
- * expects. Symmetric send/receive usage across chains is achieved by the
- * fact that provider identities (not addresses) are the same everywhere.
- *
- * confirmations: 0 = use the endpoint's default for this chain. We could
- * hardcode explicit values (15 for Ethereum, 10-20 for L2s) but 0 keeps
- * us tracking LZ's defaults and one less thing to update.
- */
-function buildUlnSetConfigParams(ethers, chainKey, destEid) {
-  const dvns = DVNS_BY_CHAIN_MAINNET[chainKey];
-  if (!dvns) throw new Error(`No DVN config for chain ${chainKey}`);
-  for (const d of dvns) {
-    if (d.includes('__')) throw new Error(
-      `DVN sentinel ${d} for ${chainKey} not filled — see lz-dvn-config.js header TODO`
-    );
+// Each direction uses the source chain's reviewed count on BOTH ends.
+// Neither 0 (inherit) nor uint64.max (disable confirmations) is acceptable.
+function sourceConfirmations(eid) {
+  const key = 'CAW_LZ_CONFIRMATIONS_' + eid;
+  const value = process.env[key] || '';
+  if (!/^[1-9][0-9]{0,19}$/.test(value) || BigInt(value) >= (1n << 64n) - 1n) {
+    throw new Error('Set ' + key + ' to the reviewed positive source confirmation count');
   }
-
-  // 2-of-3 optional. Required is empty: no DVN has unilateral veto. The
-  // escalation contract (PathwayExpander.addDvnToPathway) can later bump
-  // this to 3-of-4 then 3-of-5 as client-diverse DVNs come online.
-  const ulnConfig = {
-    confirmations: 0n, // 0 = use default
-    requiredDVNCount: 0,
-    optionalDVNCount: 3,
-    optionalDVNThreshold: 2,
-    requiredDVNs: [],
-    optionalDVNs: dvns,
-  };
-
-  const encoded = ethers.AbiCoder.defaultAbiCoder().encode(
-    [ULN_CONFIG_TUPLE],
-    [ulnConfig],
-  );
-
-  return [{
-    eid: destEid,
-    configType: CONFIG_TYPE_ULN,
-    config: encoded,
-  }];
+  return BigInt(value);
 }
 
-/**
- * Decode a UlnConfig bytes blob returned by endpoint.getConfig.
- */
-function decodeUlnConfig(ethers, encoded) {
-  if (!encoded || encoded === '0x') return null;
-  try {
-    const [cfg] = ethers.AbiCoder.defaultAbiCoder().decode([ULN_CONFIG_TUPLE], encoded);
-    return {
-      confirmations: BigInt(cfg.confirmations),
-      requiredDVNCount: Number(cfg.requiredDVNCount),
-      optionalDVNCount: Number(cfg.optionalDVNCount),
-      optionalDVNThreshold: Number(cfg.optionalDVNThreshold),
-      requiredDVNs: [...cfg.requiredDVNs].map(a => a.toLowerCase()),
-      optionalDVNs: [...cfg.optionalDVNs].map(a => a.toLowerCase()),
-    };
-  } catch {
-    return null;
-  }
+function policyBytes(ethers, confirmations, dvns) {
+  return ethers.AbiCoder.defaultAbiCoder().encode([ULN_CONFIG_TUPLE], [
+    [confirmations, 255, 3, 2, [], dvns],
+  ]);
 }
 
-/**
- * True iff the on-chain ULN config already matches what we'd set.
- * Checks the 2-of-3 optional scheme: no required DVNs, correct optional set,
- * count 3, threshold 2.
- */
-function configMatches(current, expectedDvns) {
-  if (!current) return false;
-  const expectedSet = expectedDvns.map(a => a.toLowerCase()).sort();
-  const currentSet = [...current.optionalDVNs].sort();
-  if (currentSet.length !== expectedSet.length) return false;
-  for (let i = 0; i < currentSet.length; i++) {
-    if (currentSet[i] !== expectedSet[i]) return false;
+async function verifyPolicy(ethers, provider, app, lib, eid, confirmations, dvns) {
+  const uln = new ethers.Contract(lib, ULN_ABI, provider);
+  const [stored, effective] = await Promise.all([
+    uln.getAppUlnConfig(app, eid), uln.getUlnConfig(app, eid),
+  ]);
+  // Stored NIL (255) resolves to an effective empty required set (0).
+  for (const [actual, requiredCount] of [[stored, 255n], [effective, 0n]]) {
+    if (actual.confirmations !== confirmations || actual.requiredDVNCount !== requiredCount ||
+        actual.requiredDVNs.length !== 0 || actual.optionalDVNCount !== 3n ||
+        actual.optionalDVNThreshold !== 2n || actual.optionalDVNs.length !== dvns.length ||
+        !actual.optionalDVNs.every((address, i) => address.toLowerCase() === dvns[i].toLowerCase())) {
+      throw new Error('Verifier policy mismatch for ' + app + ' on library ' + lib + ', peer ' + eid);
+    }
   }
-  return current.optionalDVNCount === expectedDvns.length
-      && current.optionalDVNThreshold === 2
-      && current.requiredDVNCount === 0
-      && current.requiredDVNs.length === 0;
 }
 
 /**
@@ -292,6 +228,11 @@ async function configureLzDvns(state, deployer, chainConfig, chainsMap, l2ChainK
   console.log(`\n  Reconciling DVN config across ${pathways.length} pathway(s)…`);
   console.log(`  Optional DVNs: Canary + LayerZero Labs + Horizen (2-of-3 threshold).`);
 
+  const confirmations = new Map();
+  for (const { srcChain } of pathways) {
+    const eid = getChainEid(chainsMap, deployer, srcChain);
+    confirmations.set(eid, sourceConfirmations(eid));
+  }
   let applied = 0;
   let skipped = 0;
 
@@ -301,8 +242,7 @@ async function configureLzDvns(state, deployer, chainConfig, chainsMap, l2ChainK
     const oappAddress = state.addresses[pathway.oapp];
 
     if (!oappAddress) {
-      console.log(`   ${pathway.oapp}: no deployed address, skipping pathway`);
-      continue;
+      throw new Error(`Missing deployed route contract: ${pathway.oapp}`);
     }
 
     const destEid = getChainEid(chainsMap, deployer, pathway.destChain);
@@ -315,6 +255,7 @@ async function configureLzDvns(state, deployer, chainConfig, chainsMap, l2ChainK
         deployer,
         chainKey: srcChainKey,
         oappAddress,
+        confirmations: confirmations.get(srcEid),
         libraryKind: 'sendUln302',
         peerEid: destEid,
         label: `SEND ${pathway.oapp} (${srcChainKey} → ${destChainKey})`,
@@ -332,8 +273,7 @@ async function configureLzDvns(state, deployer, chainConfig, chainsMap, l2ChainK
     const destOappKey = destOappKeyFor(pathway);
     const destOappAddress = state.addresses[destOappKey];
     if (!destOappAddress) {
-      console.log(`   ${destOappKey}: no deployed address, skipping RECEIVE side`);
-      continue;
+      throw new Error(`Missing deployed route contract: ${destOappKey}`);
     }
 
     {
@@ -342,6 +282,7 @@ async function configureLzDvns(state, deployer, chainConfig, chainsMap, l2ChainK
         deployer,
         chainKey: destChainKey,
         oappAddress: destOappAddress,
+        confirmations: confirmations.get(srcEid),
         libraryKind: 'receiveUln302',
         peerEid: srcEid,
         label: `RECV ${destOappKey} (${srcChainKey} → ${destChainKey})`,
@@ -438,7 +379,7 @@ async function pinConfiguredLibrary({
   console.log(`       pin confirmed in block ${receipt.blockNumber}`);
 }
 
-async function reconcileOneSide({ ethers, deployer, chainKey, oappAddress, libraryKind, peerEid, label, state, l2ChainAbstract }) {
+async function reconcileOneSide({ ethers, deployer, chainKey, oappAddress, libraryKind, peerEid, label, state, l2ChainAbstract, confirmations }) {
   const libs = LZ_LIBRARIES_MAINNET[chainKey];
   if (!libs) {
     throw new Error(`Missing LayerZero library configuration for ${chainKey}: ${label}`);
@@ -455,74 +396,32 @@ async function reconcileOneSide({ ethers, deployer, chainKey, oappAddress, libra
   const expanderKey = `PathwayExpander_${l2ChainAbstract}`;
   const expanderAddress = state.addresses[expanderKey];
   if (!expanderAddress) {
-    console.log(`     ${label}: no PathwayExpander for ${chainKey} (key ${expanderKey}), skipping`);
-    return 'missing';
+    throw new Error(`Missing ${expanderKey} for ${label}`);
   }
   const expander = new ethers.Contract(expanderAddress, PATHWAY_EXPANDER_ABI, wallet);
 
   // Check whether expander already applied this config (additions-only guard).
   const alreadyConfigured = await expander.isPathwayConfigured(oappAddress, libAddress, peerEid);
-  if (alreadyConfigured) {
-    console.log(
-      `     ${label}: expander already applied; verifying explicit library pin`
-    );
-
-    await pinConfiguredLibrary({
-      expander,
-      oappAddress,
-      endpointAddr: libs.endpoint,
-      libraryKind,
-      peerEid,
-      libAddress,
-      label,
-    });
-
-    return 'skipped';
+  const dvns = DVNS_BY_CHAIN_MAINNET[chainKey];
+  if (!alreadyConfigured) {
+    const config = policyBytes(ethers, confirmations, dvns);
+    const tx = await expander.configureNewPathway(oappAddress, libs.endpoint, libAddress, peerEid, config);
+    await tx.wait();
   }
-
-  // Check effective on-chain config to identify a legacy/pre-expander match.
-  // Even when it already matches, route through the expander once so its
-  // additions-only guard is established before the explicit library pin.
-  const endpoint = new ethers.Contract(libs.endpoint, ENDPOINT_ABI, wallet);
-  let current = null;
-  try {
-    const raw = await endpoint.getConfig(oappAddress, libAddress, peerEid, CONFIG_TYPE_ULN);
-    current = decodeUlnConfig(ethers, raw);
-  } catch (e) {
-    // getConfig may revert for unsupported eids on the test endpoint.
+  await verifyPolicy(ethers, wallet, oappAddress, libAddress, peerEid, confirmations, dvns);
+  const isSend = libraryKind === 'sendUln302';
+  const endpoint = new ethers.Contract(libs.endpoint, [
+    'function getSendLibrary(address,uint32) view returns(address)',
+    'function isDefaultSendLibrary(address,uint32) view returns(bool)',
+    'function getReceiveLibrary(address,uint32) view returns(address,bool)',
+  ], wallet);
+  const [selected, inherited] = isSend
+    ? await Promise.all([endpoint.getSendLibrary(oappAddress, peerEid), endpoint.isDefaultSendLibrary(oappAddress, peerEid)])
+    : await endpoint.getReceiveLibrary(oappAddress, peerEid);
+  if (!inherited) {
+    if (selected.toLowerCase() !== libAddress.toLowerCase()) throw new Error('Unexpected explicit library: ' + label);
+    return alreadyConfigured ? 'skipped' : 'applied';
   }
-
-  const expectedDvns = DVNS_BY_CHAIN_MAINNET[chainKey];
-  if (configMatches(current, expectedDvns)) {
-    console.log(
-      `     ${label}: config already correct on-chain; reapplying through expander to establish guarded pathway state`
-    );
-  }
-
-  // Build the raw ULN config bytes (the `config` field of SetConfigParam).
-  // 2-of-3 optional, no required. See module header for rationale + escalation path.
-  for (const d of expectedDvns) {
-    if (d.includes('__')) throw new Error(
-      `DVN sentinel ${d} for ${chainKey} not filled — see lz-dvn-config.js header TODO`
-    );
-  }
-  const ulnConfig = {
-    confirmations: 0n,
-    requiredDVNCount: 0,
-    optionalDVNCount: 3,
-    optionalDVNThreshold: 2,
-    requiredDVNs: [],
-    optionalDVNs: expectedDvns,
-  };
-  const ULN_TUPLE = 'tuple(uint64 confirmations, uint8 requiredDVNCount, uint8 optionalDVNCount, uint8 optionalDVNThreshold, address[] requiredDVNs, address[] optionalDVNs)';
-  const encodedUln = ethers.AbiCoder.defaultAbiCoder().encode([ULN_TUPLE], [ulnConfig]);
-
-  console.log(`     ${label}: routing through PathwayExpander.configureNewPathway…`);
-  const tx = await expander.configureNewPathway(oappAddress, libs.endpoint, libAddress, peerEid, encodedUln);
-  console.log(`       tx=${tx.hash}`);
-  const receipt = await tx.wait();
-  console.log(`       confirmed in block ${receipt.blockNumber}`);
-
   await pinConfiguredLibrary({
     expander,
     oappAddress,
@@ -533,11 +432,13 @@ async function reconcileOneSide({ ethers, deployer, chainKey, oappAddress, libra
     label,
   });
 
-  return 'applied';
+  return alreadyConfigured ? 'skipped' : 'applied';
 }
 
 module.exports = {
   configureLzDvns,
+  verifyPolicy,
+  sourceConfirmations,
   DVNS_BY_CHAIN_MAINNET,
   LZ_LIBRARIES_MAINNET,
 };

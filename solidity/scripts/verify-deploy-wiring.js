@@ -50,7 +50,7 @@ require('dotenv').config(); // load .env (RPC URLs) — deploy.js does this; sta
 const fs = require('fs');
 const path = require('path');
 const { ethers } = require('ethers');
-const { LZ_LIBRARIES_MAINNET } = require('./lz-dvn-config');
+const { LZ_LIBRARIES_MAINNET, DVNS_BY_CHAIN_MAINNET, verifyPolicy, sourceConfirmations } = require('./lz-dvn-config');
 
 const STATE_FILE = path.join(__dirname, '..', '.deploy-state.json');
 const state = JSON.parse(fs.readFileSync(STATE_FILE, 'utf8'));
@@ -254,6 +254,12 @@ async function verifyMainnetLibraryPins() {
         endpointLibraryAbi,
         providers[pathway.destChain]
       );
+
+    const confirmations = sourceConfirmations(srcChain.lzEid);
+    await verifyPolicy(ethers, providers[pathway.srcChain], srcOapp, srcLibraries.sendUln302,
+      destChain.lzEid, confirmations, DVNS_BY_CHAIN_MAINNET[srcChainKey]);
+    await verifyPolicy(ethers, providers[pathway.destChain], destOapp, destLibraries.receiveUln302,
+      srcChain.lzEid, confirmations, DVNS_BY_CHAIN_MAINNET[destChainKey]);
 
     const sendLibrary =
       await srcEndpoint.getSendLibrary(
