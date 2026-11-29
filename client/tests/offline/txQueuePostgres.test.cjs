@@ -38,7 +38,7 @@ it('rolls back queue and post updates when PostgreSQL rejects scheduled cleanup'
     await db.$executeRawUnsafe(`CREATE TABLE ${caw} ("userId" int, cawonce int, status "${schema}"."CawStatus", reason text, "updatedAt" timestamp)`)
     await db.$executeRawUnsafe(`CREATE TABLE ${scheduled} ("userId" int, cawonce int, status text,
       "updatedAt" timestamp, CONSTRAINT reject_cleanup CHECK (status <> 'failed'))`)
-    await db.$executeRawUnsafe(`INSERT INTO ${queue} (id, status) VALUES (1, 'submitted')`)
+    await db.$executeRawUnsafe(`INSERT INTO ${queue} (id, payload, "signedTx", status, "createdAt", "updatedAt", "senderId", "signerKind") VALUES (1, '{}'::jsonb, '', 'submitted', now(), now(), 2, 'owner')`)
     await db.$executeRawUnsafe(`INSERT INTO ${caw} ("userId", cawonce, status) VALUES (2, 3, 'PENDING')`)
     await db.$executeRawUnsafe(`INSERT INTO ${scheduled} ("userId", cawonce, status) VALUES (2, 3, 'published')`)
     const statuses = async () => (await db.$queryRawUnsafe(
