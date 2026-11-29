@@ -4,12 +4,12 @@ const assert = require('node:assert/strict')
 const { EventEmitter } = require('node:events')
 const { join } = require('node:path')
 
-const source = join(__dirname, '../../src/services/ActionProcessor/index.ts')
+const source = process.env.CAW_TEST_SOURCE ?? join(__dirname, '../../src/services/ActionProcessor/index.ts')
 const raw = {
   id: 42, chainId: 1, blockNumber: 1n, logIndex: 0, transactionHash: 'test', topics: [],
   data: [{ actionType: 0, senderId: 1 }],
 }
-const turn = () => new Promise(resolve => setImmediate(resolve))
+
 
 function fixture(t, overrides = {}) {
   const redis = new EventEmitter()
@@ -77,6 +77,50 @@ for (const code of ['P2034', 'P2024']) {
       await instance.started
       // Failed Action attempt, successful retry, domain effects, ledger snapshot.
       assert.deepEqual({ transactions, actionWrites, effects }, { transactions: 4, actionWrites: 1, effects: 1 })
+    } finally {
+      await instance.stop()
+    }
+  })
+}
+
+for (const { code, expectedAttempts } of [
+  { code: 'P2003', expectedAttempts: 1 },
+  { code: 'P2034', expectedAttempts: 2 },
+]) {
+  it(`stops after ${expectedAttempts} Action save attempt(s) on persistent ${code}`, async t => {
+    const next = { ...raw, id: raw.id + 1, data: [{ actionType: 0, senderId: 2 }] }
+    const effects = []
+    let attempts = 0
+    let following = false
+    const { instance } = fixture(t, {
+      prisma: {
+        rawEvent: {
+          findMany: async ({ where }) => [raw, next].filter(event => event.id > where.id.gt),
+        },
+        $transaction: async work => {
+          if (!following) {
+            attempts++
+            throw Object.assign(new Error('Action save failed'), { code })
+          }
+          return work({})
+        },
+      },
+      actionCreation: {
+        createOrFindAction: async () => ({ action: {}, shouldProcessDomain: true }),
+        ensureActionExists: async (_tx, _rawId, action) => action,
+      },
+      domainProcessor: {
+        resolveActionUsers: async ({ senderId }) => {
+          following = senderId === 2
+          return {}
+        },
+        processDomainEffects: async () => effects.push(following ? 'next event' : 'failed event'),
+      },
+    })
+    try {
+      await instance.started
+      assert.deepEqual(effects, ['next event'])
+      assert.equal(attempts, expectedAttempts)
     } finally {
       await instance.stop()
     }
