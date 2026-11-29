@@ -28,7 +28,7 @@ type Props = {
   type: 'following' | 'followers' | 'notificationActors'
 }
 
-type NotificationActorType = 'FOLLOW' | 'LIKE' | 'REPOST' | 'TIP'
+type NotificationActorType = 'FOLLOW' | 'LIKE' | 'REPLY' | 'REPOST' | 'TIP'
 
 const FollowListModal: React.FC<Props> = ({ type }) => {
   const t = useT()

@@ -199,6 +199,7 @@
   "notifications.message.replied": "があなたの caw に返信しました",
   "notifications.message.replied_one": "があなたの caw に返信しました",
   "notifications.message.replied_other": "があなたの caw に返信しました",
+  "notifications.message.replied_multiple": "{{name}}があなたの投稿に{{count}}件返信しました",
   "notifications.message.recawed": "があなたの caw をリcawしました",
   "notifications.message.recawed_one": "があなたの caw をリcawしました",
   "notifications.message.recawed_other": "があなたの caw をリcawしました",
