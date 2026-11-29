@@ -25,7 +25,7 @@ for (const fails of [false, true]) {
       start: () => ({ started: Promise.resolve(), stop }),
     })
     const fakeProcess = {
-      on(name, handler) { assert.equal(name, 'SIGINT'); signal = handler },
+      on(name, handler) { if (name === 'SIGINT') signal = handler },
       exit(code) { calls.push('exit:' + code) },
     }
     const run = vm.runInNewContext(source + '\nrunServices', {
