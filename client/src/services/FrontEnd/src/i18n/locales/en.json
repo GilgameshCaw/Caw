@@ -105,6 +105,8 @@
   "caw_page.back": "Back",
   "caw_page.could_not_load_post": "Could not load post",
   "caw_page.view_interactions": "View interactions",
+  "caw_page.reply_parent": "In reply to",
+  "caw_page.thread_start": "Go to thread start",
   "caw_page.load_more_replies": "Load more replies",
   "caw_page.load_more_likes": "Load more likes",
   "caw_page.load_more_recaws": "Load more reposts",

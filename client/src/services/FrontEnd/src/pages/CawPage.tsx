@@ -962,6 +962,23 @@ export const CawPage: React.FC = () => {
           </div>
         ) : (
           <>
+            {String(caw.id) === id && caw.action === 'CAW' && caw.parent && caw.replyThreadRootId !== undefined && (
+              <aside className={`mb-4 rounded-lg border p-3 text-sm ${isDark ? 'border-white/20' : 'border-gray-200'}`}>
+                <Link to={`/caws/${caw.parent.id}`} className="block hover:underline">
+                  <span className="font-medium">{t('caw_page.reply_parent')}</span>
+                  <span className="ml-2">
+                    {caw.parent.user.displayName && `${caw.parent.user.displayName} `}
+                    @{caw.parent.user.username}
+                  </span>
+                  <span className="mt-1 block truncate">{caw.parent.content}</span>
+                </Link>
+                {caw.replyThreadRootId && caw.replyThreadRootId !== String(caw.parent.id) && (
+                  <Link to={`/caws/${caw.replyThreadRootId}`} className="mt-2 inline-block underline">
+                    {t('caw_page.thread_start')}
+                  </Link>
+                )}
+              </aside>
+            )}
             {/* Main Post - Expanded View */}
             <div className="mb-6 relative">
               {/* Pending indicator. Visible to anyone who deep-links to a

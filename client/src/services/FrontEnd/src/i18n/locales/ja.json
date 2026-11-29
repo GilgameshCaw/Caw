@@ -85,6 +85,8 @@
   "caw_page.back": "戻る",
   "caw_page.could_not_load_post": "投稿を読み込めませんでした",
   "caw_page.view_interactions": "インタラクションを見る",
+  "caw_page.reply_parent": "返信元",
+  "caw_page.thread_start": "スレッドの先頭へ",
   "caw_page.load_more_replies": "さらに返信を読み込む",
   "caw_page.sign_in_to_view_and_reply": "返信を見て参加するにはサインインしてください",
   "caw_page.sign_in_to_be_first": "最初に返信するにはサインインしてください",
