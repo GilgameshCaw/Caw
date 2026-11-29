@@ -49,7 +49,7 @@ export function isProfileUpdatePayload(data: any): boolean {
  * the same sender can still land.
  */
 export async function clearProfileUpdatePending(
-  prisma: Pick<Prisma.TransactionClient, 'txQueue' | 'user'>,
+  prisma: Pick<PrismaClient, 'txQueue' | 'user'>,
   senderId: number
 ): Promise<void> {
   const inFlight = await prisma.txQueue.findMany({
