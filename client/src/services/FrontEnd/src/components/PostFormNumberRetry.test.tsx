@@ -62,4 +62,3 @@ it('keeps a draft after number allocation fails and sends it once after a retry'
   expect(mocks.submit).toHaveBeenCalledWith(expect.objectContaining({ cawonce: 714 }))
   await waitFor(() => expect(draft).toHaveValue(''))
 })
-
