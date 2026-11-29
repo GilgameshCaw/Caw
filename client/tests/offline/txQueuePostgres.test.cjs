@@ -30,7 +30,10 @@ it('rolls back queue and post updates when PostgreSQL rejects scheduled cleanup'
 
   try {
     await db.$executeRawUnsafe('CREATE SCHEMA "' + schema + '"')
-    await db.$executeRawUnsafe(`CREATE TABLE ${queue} (id int PRIMARY KEY, status text, reason text, "batchId" int, "updatedAt" timestamp)`)
+    await db.$executeRawUnsafe(`CREATE TABLE ${queue} (id int PRIMARY KEY, payload jsonb, "signedTx" text, status text,
+      "createdAt" timestamp, "updatedAt" timestamp, "senderId" int, reason text, "batchId" int,
+      "pendingDepositTxHash" text, cawonce int, "clientVersion" text, "clientOrigin" text,
+      "pendingQuickSignTxHash" text, "implicitTip" text, "signerKind" text)`)
     await db.$executeRawUnsafe(`CREATE TYPE "${schema}"."CawStatus" AS ENUM ('PENDING', 'FAILED')`)
     await db.$executeRawUnsafe(`CREATE TABLE ${caw} ("userId" int, cawonce int, status "${schema}"."CawStatus", reason text, "updatedAt" timestamp)`)
     await db.$executeRawUnsafe(`CREATE TABLE ${scheduled} ("userId" int, cawonce int, status text,
