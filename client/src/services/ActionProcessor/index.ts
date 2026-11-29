@@ -37,6 +37,8 @@ export const actionProcessorService: Service = {
     const { redisUrl } = Config.parse(_cfg)
     const redis = new Redis(redisUrl)
     let stopRequested = false
+    let cancelSubscriptionWait!: () => void
+    const subscriptionCancelled = new Promise<void>(resolve => { cancelSubscriptionWait = resolve })
     const pendingFailures = new Map<number, PendingFailure>()
     let stopPromise: Promise<void> | undefined
     // Redis callbacks are not awaited by ioredis. Serialize event processing
@@ -127,7 +129,9 @@ export const actionProcessorService: Service = {
       // now subscribe to the same "raws" channel your Gatherer is publishing
       if (stopRequested) return
       try {
-        await redis.subscribe('raws')
+        // ioredis can leave an offline SUBSCRIBE pending after disconnect()
+        // cancels a reconnect timer with no socket. Stop owns this wait.
+        await Promise.race([redis.subscribe('raws'), subscriptionCancelled])
       } catch (err) {
         // Closing the subscriber during startup can reject the pending command.
         if (stopRequested) return
@@ -218,9 +222,9 @@ export const actionProcessorService: Service = {
         if (retryTimer) clearInterval(retryTimer)
         if (verifyTimer) clearTimeout(verifyTimer)
         stopPromise = (async () => {
-          // This connection is owned by the subscription. Closing it also
-          // cancels reconnects and a subscribe command still waiting for Redis.
+          // Close the dedicated subscriber and cancel any scheduled reconnect.
           redis.disconnect()
+          cancelSubscriptionWait()
           // Startup failures remain visible to callers awaiting started.
           await started.catch(() => {})
           await processChain

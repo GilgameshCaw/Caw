@@ -178,18 +178,17 @@ test('stop during DB connect waits and skips subscription', { timeout: 2000 }, a
   assert.equal(h.timers.size, 0)
 })
 
-test('stop during subscription waits and never enables live work', { timeout: 2000 }, async () => {
+test('stop during subscription settles even if the command is still pending', { timeout: 2000 }, async () => {
   const subscription = deferred()
   const h = await setup([], { subscribe: subscription.promise })
   await settle()
   assert.deepEqual(h.lifecycle, ['subscribe'])
   const stopped = h.service.stop()
-  await settle()
-  const duringSubscription = [...h.lifecycle]
-  subscription.resolve()
   await h.service.started
   await stopped
-  assert.deepEqual(duringSubscription, ['subscribe'])
+  subscription.resolve()
+  h.emit(1)
+  await settle()
   assert.deepEqual(h.lifecycle, ['subscribe', 'disconnect'])
   assert.equal(h.subscriberCloseCount, 1)
   assert.equal(h.timers.size, 0)
