@@ -208,9 +208,11 @@ export const actionProcessorService: Service = {
         await prisma.$disconnect()
       },
       stats: async () => {
-        const failed = await loadFailedEvents()
+        const failed = await loadFailedEvents().catch(() => undefined)
+        const actions = await prisma.action.count()
+        if (!failed) return `actions: ${actions}, failed-events awaiting retry: unavailable`
         const n = Object.keys(failed).length
-        return `actions: ${await prisma.action.count()}${n > 0 ? `, failed-events awaiting retry: ${n}` : ''}`
+        return `actions: ${actions}${n > 0 ? `, failed-events awaiting retry: ${n}` : ''}`
       },
     }
   }
