@@ -16,6 +16,7 @@ vi.mock('~/hooks/useUserData', () => ({
   useUserByUsername: () => ({}), useUserByToken: () => ({}),
 }))
 vi.mock('~/hooks/useFollowerCounts', () => ({ useFollowerCounts: () => ({}) }))
+vi.mock('~/components/modals/QuickSignModal', () => ({ useQuickSignPromptStore: {} }))
 vi.mock('~/services/DmCryptoService', () => ({ clearKeyCache: vi.fn() }))
 vi.mock('~/i18n/I18nProvider', () => ({ useT: () => (key: string) => key }))
 vi.mock('~/utils/localizedRouter', () => ({
@@ -44,4 +45,3 @@ it('offers retry in the profile chooser before offering to create a profile', ()
   view.rerender(<ProfileChooser />)
   expect(link()).toHaveAttribute('href', '/usernames/new')
 })
-
