@@ -248,8 +248,11 @@ async function main() {
     await defaults(k, k === A ? 30184 : 30101);
   }
   await configure();
-  const holder = await RPC[A].getSigner(1),
-    address = await holder.getAddress();
+  // A fork may carry deployed wallet code at Anvil's well-known test addresses.
+  const holder = e.Wallet.createRandom().connect(RPC[A]);
+  const address = holder.address;
+  assert.equal(await RPC[A].getCode(address), "0x");
+  await mine(wallets[A].sendTransaction({to: address, value: e.parseEther("1")}));
   await mine(fixture.mintProfile(p.target, address));
   assert.equal(await p.ownerOf(1), address);
   const router = new e.Contract(
@@ -295,9 +298,14 @@ async function main() {
     await assert.rejects(
       p.connect(holder).withdraw.staticCall(1, 1, 0, 0, { value: fee }),
     );
-  const claim = await mine(p.connect(holder).withdraw(1, 1, 0, 0, { value }));
+  const surplus = process.env.CAW_TEST_OVERPAY === "1" ? e.parseEther("0.001") : 0n;
+  const transaction = await p.connect(holder).withdraw(1, 1, 0, 0, { value: value + surplus });
+  const claim = await mine(transaction);
   const spent = holderEthBefore - (await RPC[A].getBalance(address));
   assert.equal(spent, value + claim.fee);
+  const refund = transaction.value - (spent - claim.fee);
+  assert.equal(refund, surplus);
+  console.log("PASS claim ETH supplied", e.formatEther(transaction.value), "refunded", e.formatEther(refund));
   assert.equal((await RPC[A].getBalance(p.target)) - profileEthBefore, value);
   assert.equal(await p.accruedFees(operatorAddress), fee);
   assert.equal(await p.accruedFees(burn.target), fee);
