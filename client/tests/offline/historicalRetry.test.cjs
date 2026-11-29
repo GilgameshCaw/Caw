@@ -1,9 +1,10 @@
 const { it } = require('node:test')
-const { loadSource } = require('./loadSource.cjs')
+const { loadSource, loadZkExecutedSlotsImports } = require('./loadSource.cjs')
 const assert = require('node:assert/strict')
 const { join } = require('node:path')
 const { setTimeout: sleep } = require('node:timers/promises')
 const source = join(__dirname, '../../src/services/RawEventsGatherer/listenForRawEvents.ts')
+const helperImports = loadZkExecutedSlotsImports(join(__dirname, '../..'))
 
 function fixture({ failure = 'receipt', alwaysFail = false, controller } = {}) {
   const calls = { tx: 0, receipt: 0, waits: 0, stored: [], floor: 0, ticks: 0 }
@@ -26,6 +27,7 @@ function fixture({ failure = 'receipt', alwaysFail = false, controller } = {}) {
     },
   }
   const mod = loadSource(source, {
+    ...helperImports,
     'node:timers/promises': { setTimeout: (ms, value, options) => {
       assert.equal(ms, 5000)
       calls.waits++

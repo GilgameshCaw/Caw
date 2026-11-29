@@ -5,8 +5,10 @@ const fs = require('node:fs');
 const path = require('node:path');
 const test = require('node:test');
 const vm = require('node:vm');
+const {loadZkExecutedSlotsImports} = require('./loadSource.cjs');
 
 const tree = process.env.CAW_TEST_ROOT ?? path.resolve(__dirname, '../../..');
+const helperImports = loadZkExecutedSlotsImports(path.join(tree, 'client'));
 const {stripTypeScriptTypes} = require('node:module');
 const field = {int: () => field, positive: () => field, optional: () => field, default: () => field};
 const zod = {z: {object: () => ({parse: value => ({redisUrl: 'redis://127.0.0.1:6379', ...value})}), number: () => field, string: () => field}};
@@ -119,6 +121,7 @@ function setup({startBlock = 90, connect, getLogs, failLookup, failAlways} = {})
     });
   };
   const mocks = {
+    ...helperImports,
     ethers, zod, ioredis: class {async publish(_channel, id) {published.push(id);}}, '../../Service': {},
     '../../abi/addresses': addresses,
     '../../prismaClient': {prisma},

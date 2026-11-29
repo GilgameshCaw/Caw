@@ -1,4 +1,5 @@
-const { readFileSync } = require('node:fs')
+const { existsSync, readFileSync } = require('node:fs')
+const { join } = require('node:path')
 const { compileFunction } = require('node:vm')
 const ts = require('typescript')
 
@@ -22,4 +23,13 @@ function loadSource(filename, mocks) {
   return mod.exports
 }
 
-module.exports = { loadSource }
+function loadZkExecutedSlotsImports(clientRoot) {
+  // Standalone #520 does not contain the helper added by #325.
+  const filename = join(clientRoot, 'src/utils/zkExecutedSlots.ts')
+  if (!existsSync(filename)) return {}
+  return {
+    '../../utils/zkExecutedSlots': loadSource(filename, { ethers: require('ethers') }),
+  }
+}
+
+module.exports = { loadSource, loadZkExecutedSlotsImports }
