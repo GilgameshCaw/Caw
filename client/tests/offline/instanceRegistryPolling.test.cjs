@@ -5,25 +5,19 @@ const fs = require('node:fs');
 const {join} = require('node:path');
 const test = require('node:test');
 const vm = require('node:vm');
+const ts = require('typescript');
 
 const source = process.env.CAW_TEST_SOURCE ?? join(__dirname, '../../src/services/InstanceRegistryService/index.ts');
-const {stripTypeScriptTypes} = require('node:module');
 const zod = {z: {
   object: () => ({parse: config => config}),
   string: () => schema,
   number: () => schema,
 }};
 const schema = {int: () => schema, positive: () => schema, optional: () => schema};
-const exportsList = [];
-const stripped = stripTypeScriptTypes(fs.readFileSync(source, 'utf8'));
-const compiled = stripped
-  .replace(/^import '([^']+)'[^\S\n]*$/gm, (_, id) => 'require(' + JSON.stringify(id) + ')')
-  .replace(/^import \{([^}]+)\} from '([^']+)'[^\S\n]*$/gm,
-    (_, names, id) => 'const {' + names + '} = require(' + JSON.stringify(id) + ')')
-  .replace(/^export (const|function) (\w+)/gm, (_, kind, name) => {
-    exportsList.push(name);
-    return kind + ' ' + name;
-  }) + '\nObject.assign(exports, {' + exportsList.join(',') + '});';
+const {outputText: compiled} = ts.transpileModule(fs.readFileSync(source, 'utf8'), {
+  fileName: source,
+  compilerOptions: {module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022},
+});
 const flush = () => new Promise(resolve => setImmediate(resolve));
 
 function deferred() {
