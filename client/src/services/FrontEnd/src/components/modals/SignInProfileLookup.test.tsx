@@ -161,3 +161,16 @@ it('uses the connected wallet lookup rather than a cached profile viewed under a
   expect(retry()).toBeTruthy()
   expect(createLink()).toBeNull()
 })
+
+it('keeps the shared profile action on retry until a successful empty result', () => {
+  profile.l1 = { data: [], isError: true }
+  const view = render(<LookupActionWithLookup />)
+  const create = () => screen.queryByRole('link', { name: 'Create profile' })
+  expect(create()).toBeNull()
+  fireEvent.click(retry())
+  expect(profile.readL1).toHaveBeenCalledOnce()
+
+  profile.l1 = { data: [], isSuccess: true }
+  view.rerender(<LookupActionWithLookup />)
+  expect(create()).toHaveAttribute('href', '/usernames/new')
+})
