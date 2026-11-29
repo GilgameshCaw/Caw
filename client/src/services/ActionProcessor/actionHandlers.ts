@@ -328,6 +328,7 @@ export async function handleCawAction(
   // Create notification and confirm Reply record if this references a parent caw
   let isReplyNotQuote = false
   let replyWasPending = false
+  let replyWasCreated = false
   if (parentCawId && newCaw) {
     // Check if a Reply record exists — if so, it's a reply; otherwise it's a quote
     const replyRecord = await tx.reply.findFirst({
@@ -370,6 +371,7 @@ export async function handleCawAction(
             pending: false,
           }
         })
+        replyWasCreated = true
         console.log(`[handleCawAction] Created Reply record from on-chain event: replyCawId=${newCaw.id}, parentCawId=${parentCawId}`)
       } catch (replyErr: any) {
         // Unique constraint violation is fine — means it already exists
@@ -435,9 +437,9 @@ export async function handleCawAction(
   // and don't emit a SUCCESS->SUCCESS onStatusChanged (not a real transition —
   // it would only log a warning). No-op is correct.
 
-  // Only bump comment count for actual replies, not quotes
-  // Skip if the reply was pending — commentCount was already optimistically incremented
-  if (parentCawId && isReplyNotQuote && !replyWasPending) {
+  // A replay of an already confirmed reply must not add another comment.
+  // Keep the existing count restoration on FAILED -> SUCCESS.
+  if (parentCawId && isReplyNotQuote && (replyWasCreated || (!replyWasPending && existingCaw?.status === 'FAILED'))) {
     await countManager.onReplyCreated(tx, {
       cawId: parentCawId,
       replyCawId: newCaw.id,
