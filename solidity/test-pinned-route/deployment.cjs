@@ -214,6 +214,17 @@ async function main() {
   process.env.CAW_LZ_CONFIRMATIONS_30184 = "12";
   const configure = () =>
     configureLzDvns(state, dep, { env: "mainnet" }, chains, ["L2"]);
+  // An invalid policy on the second chain must fail before either chain is changed.
+  const deployerNonces = () => Promise.all([wallets[A].getNonce(), wallets[B].getNonce()]);
+  const beforeSetup = await deployerNonces();
+  for (const invalid of [undefined, "0", "18446744073709551615"]) {
+    if (invalid === undefined) delete process.env.CAW_LZ_CONFIRMATIONS_30184;
+    else process.env.CAW_LZ_CONFIRMATIONS_30184 = invalid;
+    await assert.rejects(configure(), /Set CAW_LZ_CONFIRMATIONS_30184/);
+    assert.deepEqual(await deployerNonces(), beforeSetup);
+  }
+  console.log("PASS missing, inherited and disabled confirmations rejected before writes");
+  process.env.CAW_LZ_CONFIRMATIONS_30184 = "12";
   await configure();
   await configure();
   process.env.CAW_LZ_CONFIRMATIONS_30184 = "13";
