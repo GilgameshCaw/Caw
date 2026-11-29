@@ -1,7 +1,7 @@
 import { Router } from 'express'
 import { prisma } from '../../prismaClient'
 import { NotificationService, createNotificationWithGroup } from '../../services/NotificationService'
-import { NotificationType } from '@prisma/client'
+import { NotificationType, Prisma } from '@prisma/client'
 import { requireAuth } from '../middleware/auth'
 import { getBlockedUserIds } from '../shared/blockUtils'
 
@@ -154,6 +154,8 @@ router.get('/', requireAuth({ lookup: async (req) => Number(req.query.userId) ||
       defaultAvatarId: number | null
     }
     const extraActorsByGroup = new Map<number, ExtraActorRow[]>()
+    const extraActorCounts = new Map<number, number>()
+    const leadActorByGroup = new Map(notifications.map(n => [n.groupId, n.actorId]))
     if (multiGroupIds.length > 0) {
       const extras = await prisma.$queryRawUnsafe<ExtraActorRow[]>(`
         SELECT DISTINCT ON (n."groupId", u."tokenId")
@@ -167,10 +169,13 @@ router.get('/', requireAuth({ lookup: async (req) => Number(req.query.userId) ||
         JOIN "User" u ON u."tokenId" = n."actorId"
         WHERE n."groupId" = ANY($1::int[])
           AND n.id <> ALL($2::int[])
+          AND NOT n.hidden
           ${blockedIds.length > 0 ? `AND n."actorId" NOT IN (${blockedIds.map((_, i) => `$${i + 3}`).join(',')})` : ''}
         ORDER BY n."groupId", u."tokenId", n."createdAt" DESC
       `, multiGroupIds, latestIds, ...blockedIds)
       for (const e of extras) {
+        if (leadActorByGroup.get(e.groupId) === e.actorId) continue
+        extraActorCounts.set(e.groupId, (extraActorCounts.get(e.groupId) ?? 0) + 1)
         const arr = extraActorsByGroup.get(e.groupId) ?? []
         if (arr.length < 50) arr.push(e)
         extraActorsByGroup.set(e.groupId, arr)
@@ -323,6 +328,7 @@ router.get('/', requireAuth({ lookup: async (req) => Number(req.query.userId) ||
         isRead: groupIsRead,
         createdAt: notification.createdAt,
         count: totalCount,
+        actorCount: 1 + (group ? extraActorCounts.get(group.id) ?? 0 : 0),
         groupKey: notification.groupKey ?? null,
         // Per-NotificationGroup identity. Scopes the "X others" modal
         // to actors of THIS rollup. groupKey alone is wrong for FOLLOW
@@ -436,51 +442,53 @@ router.get('/group-actors', requireAuth({ lookup: async (req) => Number(req.quer
       console.warn(`[group-actors] Legacy groupKey-only query from user ${userTokenId}; FE bundle may be stale.`)
     }
 
-    const limit = Math.min(Number(limitParam) || 50, 100)
+    const limit = Math.max(1, Math.min(Math.trunc(Number(limitParam)) || 50, 100))
+    const blockedIds = await getBlockedUserIds(userTokenId)
 
     // Parse cursor: "<createdAt ISO>_<notificationId>"
-    let cursorWhere: any = undefined
+    let cursorWhere = Prisma.empty
     if (cursor && typeof cursor === 'string') {
       const parts = cursor.split('_')
       const cursorId = Number(parts[parts.length - 1])
       const cursorDate = new Date(parts.slice(0, -1).join('_'))
-      if (Number.isFinite(cursorId) && !isNaN(cursorDate.getTime())) {
-        cursorWhere = {
-          OR: [
-            { createdAt: { lt: cursorDate } },
-            { createdAt: cursorDate, id: { lt: cursorId } }
-          ]
-        }
+      if (Number.isSafeInteger(cursorId) && !isNaN(cursorDate.getTime())) {
+        // Prisma stores createdAt as a UTC timestamp without time zone.
+        cursorWhere = Prisma.sql`WHERE (r."createdAt", r.id) < (${cursorDate.toISOString()}::timestamp, ${cursorId})`
       }
     }
 
-    const baseWhere: any = { userId: userTokenId, hidden: false }
-    if (usingGroupId) {
-      baseWhere.groupId = groupId
-    } else {
-      baseWhere.type = type as NotificationType
-      baseWhere.groupKey = groupKey as string
-    }
-
-    const notifications = await prisma.notification.findMany({
-      where: {
-        ...baseWhere,
-        ...(cursorWhere ?? {})
-      },
-      take: limit + 1,
-      orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
-      include: {
-        actor: {
-          select: {
-            tokenId: true,
-            username: true,
-            displayName: true,
-            avatarUrl: true,
-            defaultAvatarId: true
-          }
-        }
-      }
-    })
+    const groupWhere = usingGroupId
+      ? Prisma.sql`n."groupId" = ${groupId}`
+      : Prisma.sql`n.type = ${type as NotificationType}::"NotificationType" AND n."groupKey" = ${groupKey as string}`
+    const blockedWhere = blockedIds.length
+      ? Prisma.sql`AND n."actorId" NOT IN (${Prisma.join(blockedIds)})`
+      : Prisma.empty
+    // Choose one latest notification per actor before applying the cursor,
+    // so an older reply from that actor cannot reappear on a later page.
+    const notifications = await prisma.$queryRaw<Array<{
+      id: number
+      createdAt: Date
+      tokenId: number
+      username: string
+      displayName: string | null
+      avatarUrl: string | null
+      defaultAvatarId: number | null
+    }>>`
+      WITH recent AS (
+        SELECT DISTINCT ON (n."actorId") n."actorId", n.id, n."createdAt"
+        FROM "Notification" n
+        WHERE n."userId" = ${userTokenId} AND NOT n.hidden AND ${groupWhere}
+          ${blockedWhere}
+        ORDER BY n."actorId", n."createdAt" DESC, n.id DESC
+      )
+      SELECT r.id, r."createdAt", u."tokenId", u.username, u."displayName",
+        u."avatarUrl", u."defaultAvatarId"
+      FROM recent r
+      JOIN "User" u ON u."tokenId" = r."actorId"
+      ${cursorWhere}
+      ORDER BY r."createdAt" DESC, r.id DESC
+      LIMIT ${limit + 1}
+    `
 
     const hasMore = notifications.length > limit
     const page = notifications.slice(0, limit)
@@ -491,12 +499,8 @@ router.get('/group-actors', requireAuth({ lookup: async (req) => Number(req.quer
       nextCursor = `${last.createdAt.toISOString()}_${last.id}`
     }
 
-    const actors = page.map(n => ({
-      tokenId: n.actor.tokenId,
-      username: n.actor.username,
-      displayName: n.actor.displayName,
-      avatarUrl: n.actor.avatarUrl,
-      defaultAvatarId: (n.actor as any).defaultAvatarId ?? 0
+    const actors = page.map(({ tokenId, username, displayName, avatarUrl, defaultAvatarId }) => ({
+      tokenId, username, displayName, avatarUrl, defaultAvatarId: defaultAvatarId ?? 0,
     }))
 
     return res.json({ actors, nextCursor })

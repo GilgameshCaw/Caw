@@ -115,6 +115,7 @@ interface Notification {
   isRead: boolean
   createdAt: string
   count?: number
+  actorCount?: number
   groupKey?: string | null
   // Per-NotificationGroup identity. Use this to scope the "X others" modal
   // to just the actors of THIS rollup; querying by groupKey alone is wrong
@@ -591,8 +592,10 @@ const Notifications: React.FC = () => {
     const actorLink = hasRealUsername
       ? <UserHoverCard username={actor.username!}>{actorSpan}</UserHoverCard>
       : actorSpan
-    const grouped = count > 1 && additionalActors && additionalActors.length > 0
-    const othersCount = grouped ? count - 1 : 0
+    const othersCount = notification.actorCount == null
+      ? new Set(additionalActors?.filter(a => a.tokenId !== actor.tokenId).map(a => a.tokenId)).size
+      : notification.actorCount - 1
+    const grouped = othersCount > 0
     // For grouped notifications the "X others" portion becomes a clickable
     // button that opens the full actor list modal. We use the plural i18n
     // keys and reconstruct the label around actorLink + a <button>.
@@ -636,7 +639,6 @@ const Notifications: React.FC = () => {
               suffix = afterName.trimStart()
             }
           }
-          const notificationType = type as 'FOLLOW' | 'LIKE' | 'REPOST' | 'TIP'
           const othersButton = (
             <button
               type="button"
@@ -650,7 +652,7 @@ const Notifications: React.FC = () => {
                   groupId: notification.groupId ?? undefined,
                   groupKey: groupKey ?? `${type}:${actor.tokenId}`,
                   userId: activeToken?.tokenId ?? 0,
-                  notificationType,
+                  notificationType: type,
                 })
               }}
               className={`underline cursor-pointer font-bold ${isDark ? 'text-white/85' : 'text-gray-800'} hover:opacity-70`}
@@ -690,6 +692,10 @@ const Notifications: React.FC = () => {
       case 'LIKE':
         return <>{Actor(actorNode)} {Action(t('notifications.message.liked', { count }))}</>
       case 'REPLY':
+        if (!grouped && count > 1) {
+          const [prefix, suffix] = t('notifications.message.replied_multiple', { count }).split('{{name}}')
+          return <>{Action(prefix)}{Actor(actorNode)}{Action(suffix)}</>
+        }
         return <>{Actor(actorNode)} {Action(t('notifications.message.replied', { count }))}</>
       case 'REPOST':
         return <>{Actor(actorNode)} {Action(t('notifications.message.recawed', { count }))}</>

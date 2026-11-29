@@ -282,6 +282,7 @@
   "notifications.message.replied": "replied to your caw",
   "notifications.message.replied_one": "replied to your caw",
   "notifications.message.replied_other": "replied to your caw",
+  "notifications.message.replied_multiple": "{{name}} replied to your post {{count}} times",
   "notifications.message.recawed": "recawed your caw",
   "notifications.message.recawed_one": "recawed your caw",
   "notifications.message.recawed_other": "recawed your caw",
