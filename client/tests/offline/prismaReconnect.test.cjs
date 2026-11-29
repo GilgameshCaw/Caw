@@ -47,3 +47,26 @@ it('keeps concurrent query retries waiting for one shared reconnect', async () =
   assert.deepEqual(attempts, [1, 2, 1, 2])
   assert.deepEqual([connects, disconnects], [1, 1])
 })
+
+it('allows another reconnect after the first connection attempt fails', async () => {
+  let connects = 0
+  let queries = 0
+  let connected = false
+  const { prisma } = load('prismaClient.ts', { '@prisma/client': {
+    PrismaClient: class {
+      user = { findUnique: async () => {
+        queries++
+        if (!connected) throw Error('Engine is not yet connected')
+        return { id: 1 }
+      } }
+      async $disconnect() {}
+      async $connect() {
+        if (++connects === 1) throw Error('temporary connection failure')
+        connected = true
+      }
+    },
+  } })
+  await assert.rejects(prisma.user.findUnique(), /Engine is not yet connected/)
+  assert.deepEqual(await prisma.user.findUnique(), { id: 1 })
+  assert.deepEqual({ connects, queries }, { connects: 2, queries: 4 })
+})
