@@ -1,4 +1,4 @@
-import { cleanup, render, screen, fireEvent } from '@testing-library/react'
+import { cleanup, render, screen, fireEvent, waitFor } from '@testing-library/react'
 import type { ReactNode } from 'react'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import ProfileLookupAction from '~/components/ProfileLookupAction'
@@ -6,6 +6,9 @@ import { WalletProfileLookupContext } from '~/config/walletProfileLookup'
 import useTokenDataUpdate from '~/hooks/useTokenDataUpdate'
 import { useTokenDataStore } from '~/store/tokenDataStore'
 import SignInModal from './SignInModal'
+import PostForm from '~/components/PostForm'
+import MainLayout from '~/layouts/MainLayout'
+import CaptiveSplash from '~/pages/CaptiveSplash'
 
 const profile = vi.hoisted(() => ({
   owner: '0x0000000000000000000000000000000000000001',
@@ -28,6 +31,8 @@ vi.mock('wagmi', () => ({
     profile.tokensQuery(args?.[0], query?.enabled)
     return { ...(args?.[0] === profile.owner ? profile.l1 : profile.otherWalletL1), refetch: profile.readL1 }
   },
+  useConnections: () => [],
+  useSignTypedData: () => ({ signTypedDataAsync: vi.fn() }),
   useReadContracts: () => ({ refetch: profile.readBatch }),
 }))
 vi.mock('~/hooks/useSessionKey', () => ({ clearSessionIfOnChainDead: vi.fn() }))
@@ -41,6 +46,40 @@ vi.mock('~/utils/localizedRouter', () => ({
 vi.mock('./ModalWrapper', () => ({
   default: ({ children, isOpen }: { children: ReactNode; isOpen: boolean }) => isOpen ? <>{children}</> : null,
 }))
+
+vi.mock('react-router-dom', async importOriginal => ({
+  ...await importOriginal<typeof import('react-router-dom')>(),
+  useLocation: () => ({ pathname: '/resources/getting-started' }),
+}))
+vi.mock('~/hooks/useConnectModalBridge', () => ({ useConnectModalBridge: () => ({}) }))
+vi.mock('~/hooks/useHasActiveSession', () => ({ useHasActiveSession: () => true }))
+vi.mock('~/hooks/useTheme', () => ({ useTheme: () => ({ isDark: false }) }))
+vi.mock('~/hooks/useUserData', () => ({ useUserByUsername: () => ({}) }))
+vi.mock('~/api/actions', () => ({
+  allocateCawonces: vi.fn(), useSignAndSubmitAction: () => vi.fn(), buildTypedData: vi.fn(), TYPES: {},
+}))
+vi.mock('~/components/modals/Modals', () => ({ Modals: () => null }))
+vi.mock('~/components/Sidebar', () => ({ default: () => null }))
+vi.mock('~/components/Trending', () => ({ default: () => null }))
+vi.mock('~/components/SearchBar', () => ({ default: () => null }))
+vi.mock('~/components/modals/BugReportModal', () => ({ default: () => null }))
+vi.mock('~/components/landing/LandingHeader', () => ({
+  default: ({ rightExtra }: { rightExtra?: ReactNode }) => <header>{rightExtra}</header>,
+}))
+vi.mock('~/components/landing/LandingFooter', () => ({ default: () => null }))
+vi.mock('~/components/buttons/WalletAccountButton', () => ({ default: () => null }))
+vi.mock('~/components/LanguageSwitcher', () => ({ default: () => null }))
+vi.mock('~/components/identity/RecoveryProvider', () => ({
+  useRecoveryContext: () => ({ isInRecoveryMode: false }),
+}))
+vi.mock('~/components/identity/SignInChoiceModal', () => ({ SignInChoiceModal: () => null }))
+vi.mock('~/components/MediaUpload', () => ({ default: () => null }))
+vi.mock('~/components/GifPicker', () => ({ default: () => null }))
+vi.mock('~/components/MentionAutocomplete', () => ({ default: () => null }))
+vi.mock('~/components/PollComposer', () => ({ default: () => null }))
+vi.mock('~/components/TipAttachmentControl', () => ({ default: () => null }))
+vi.mock('~/components/modals/AiProviderConnectModal', () => ({ default: () => null }))
+vi.mock('~/components/modals/AiImageGenerateModal', () => ({ default: () => null }))
 
 function WithLookup({ children }: { children: ReactNode }) {
   const lookup = useTokenDataUpdate()
@@ -173,4 +212,48 @@ it('keeps the shared profile action on retry until a successful empty result', (
   profile.l1 = { data: [], isSuccess: true }
   view.rerender(<LookupActionWithLookup />)
   expect(create()).toHaveAttribute('href', '/usernames/new')
+})
+
+it.each([
+  ['post composer', <PostForm autoFocus={false} />],
+  ['resource layout', <MainLayout><div>Guide</div></MainLayout>],
+  ['welcome screen', <CaptiveSplash />],
+] as const)('%s recovers the existing profile after a failed lookup', async (surface, page) => {
+  if (surface === 'welcome screen') {
+    vi.stubGlobal('IntersectionObserver', class {
+      constructor(private readonly callback: (entries: { isIntersecting: boolean }[]) => void) {}
+      observe() { this.callback([{ isIntersecting: false }]) }
+      disconnect() {}
+    })
+  }
+  profile.l1 = { data: [], isError: true }
+  profile.readL1.mockImplementationOnce(() => {
+    profile.l1 = { data: owned(), isSuccess: true }
+    profile.l2 = { data: [], isSuccess: true }
+  })
+
+  const view = render(<WithLookup>{page}</WithLookup>)
+  const creationLinks = () => view.container.querySelectorAll('a[href="/usernames/new"]')
+  expect(creationLinks()).toHaveLength(0)
+  expect(screen.queryAllByRole('button', { name: /post_form.button.create_account|main_layout.create_profile/ })).toHaveLength(0)
+  const retries = screen.getAllByRole('button', { name: 'profile_lookup.retry' })
+  expect(retries).toHaveLength(surface === 'resource layout' ? 1 : 2)
+  fireEvent.click(retries[0])
+  expect(profile.readL1).toHaveBeenCalledOnce()
+
+  view.rerender(<WithLookup>{page}</WithLookup>)
+  await waitFor(() => {
+    expect(useTokenDataStore.getState().tokensByAddress[profile.owner])
+      .toEqual(expect.arrayContaining([expect.objectContaining({ tokenId: 17, username: 'existing' })]))
+    expect(screen.queryAllByRole('button', { name: 'profile_lookup.retry' })).toHaveLength(0)
+  })
+  expect(creationLinks()).toHaveLength(0)
+  expect(screen.queryAllByRole('button', { name: /post_form.button.create_account|main_layout.create_profile/ })).toHaveLength(0)
+  if (surface === 'post composer') {
+    expect(screen.getAllByRole('button', { name: 'post_form.button.post' })).toHaveLength(2)
+  } else if (surface === 'resource layout') {
+    expect(view.container.querySelector('nav a[href="/users/existing"]')).not.toBeNull()
+  } else {
+    expect(screen.getAllByRole('link', { name: 'captive_splash.go_to_feed' })).toHaveLength(2)
+  }
 })
