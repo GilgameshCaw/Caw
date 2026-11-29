@@ -101,10 +101,20 @@ export async function handleCawAction(
   // (optimistic FE row) and over FAILED (DataCleaner-swept dead row from
   // a peer's earlier failed submission that nevertheless landed on chain
   // via a different mirror). HIDDEN is moderation state and stays sticky.
-  const existingCaw = await tx.caw.findUnique({
+  let existingCaw = await tx.caw.findUnique({
     where: { userId_cawonce: { userId: authorId, cawonce: action.cawonce } },
     select: { status: true, action: true }
   })
+  if (parentCawId && existingCaw?.status === 'FAILED') {
+    // A simultaneous confirmation may have advanced the status since the read.
+    // Re-read under the reply's row lock before deciding whether to restore counts.
+    const [lockedCaw] = await tx.$queryRaw<Array<NonNullable<typeof existingCaw>>>`
+      SELECT status, action FROM "Caw"
+      WHERE "userId" = ${authorId} AND cawonce = ${action.cawonce}
+      FOR UPDATE
+    `
+    existingCaw = lockedCaw ?? null
+  }
   const chainOverridesStatus =
     existingCaw?.status === 'PENDING' || existingCaw?.status === 'FAILED'
 
