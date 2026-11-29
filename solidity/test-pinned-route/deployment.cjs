@@ -158,7 +158,11 @@ async function main() {
     for (let i = 0; i < 3; i++) workers[k].push(await deploy(k, "LocalWorker"));
     D[k] = workers[k].map((w) => w.target.toLowerCase()).sort();
   }
-  const fixture = await deploy(A, "FreeNetwork");
+  const operator = await RPC[A].getSigner(2);
+  const operatorAddress = await operator.getAddress();
+  const fee = e.parseEther(process.env.CAW_TEST_PAID === "1" ? "0.0015" : "0");
+  const value = fee * 2n;
+  const fixture = await deploy(A, "FreeNetwork", [fee, operatorAddress]);
   const token = new e.Contract(
     "0xf3b9569F82B18aEf890De263B84189bd33EBe452",
     [
@@ -167,10 +171,14 @@ async function main() {
     ],
     wallets[A],
   );
+  const burn = await deploy(A, "CawBuyAndBurn", [
+    token.target,
+    "0x7a250d5630B4cF539739dF2C5dAcb4c659F2488D",
+  ]);
   const p = await deploy(A, "CawProfile", [
     token.target,
     zero,
-    zero,
+    burn.target,
     fixture.target,
     L[A].endpoint,
     30101,
@@ -179,6 +187,7 @@ async function main() {
     x[A].target,
     fixture.target,
   ]);
+  await mine(burn.setCawProfile(p.target));
   const parser = await deploy(B, "SessionMessageParser");
   const ledger = await deploy(
     B,
@@ -215,7 +224,8 @@ async function main() {
   const configure = () =>
     configureLzDvns(state, dep, { env: "mainnet" }, chains, ["L2"]);
   // An invalid policy on the second chain must fail before either chain is changed.
-  const deployerNonces = () => Promise.all([wallets[A].getNonce(), wallets[B].getNonce()]);
+  const deployerNonces = () =>
+    Promise.all([wallets[A].getNonce(), wallets[B].getNonce()]);
   const beforeSetup = await deployerNonces();
   for (const invalid of [undefined, "0", "18446744073709551615"]) {
     if (invalid === undefined) delete process.env.CAW_LZ_CONFIRMATIONS_30184;
@@ -223,7 +233,9 @@ async function main() {
     await assert.rejects(configure(), /Set CAW_LZ_CONFIRMATIONS_30184/);
     assert.deepEqual(await deployerNonces(), beforeSetup);
   }
-  console.log("PASS missing, inherited and disabled confirmations rejected before writes");
+  console.log(
+    "PASS missing, inherited and disabled confirmations rejected before writes",
+  );
   process.env.CAW_LZ_CONFIRMATIONS_30184 = "12";
   await configure();
   await configure();
@@ -275,7 +287,47 @@ async function main() {
   assert.equal(await p.withdrawable(1), amount);
   const before = await token.balanceOf(address);
   await assert.rejects(p.withdraw.staticCall(1, 1, 0, 0));
-  await mine(p.connect(holder).withdraw(1, 1, 0, 0));
+  const profileEthBefore = await RPC[A].getBalance(p.target);
+  const holderEthBefore = await RPC[A].getBalance(address);
+  assert.equal(await p.accruedFees(operatorAddress), 0n);
+  assert.equal(await p.accruedFees(burn.target), 0n);
+  if (fee)
+    await assert.rejects(
+      p.connect(holder).withdraw.staticCall(1, 1, 0, 0, { value: fee }),
+    );
+  const claim = await mine(p.connect(holder).withdraw(1, 1, 0, 0, { value }));
+  const spent = holderEthBefore - (await RPC[A].getBalance(address));
+  assert.equal(spent, value + claim.fee);
+  assert.equal((await RPC[A].getBalance(p.target)) - profileEthBefore, value);
+  assert.equal(await p.accruedFees(operatorAddress), fee);
+  assert.equal(await p.accruedFees(burn.target), fee);
+  if (fee) {
+    const dead = await burn.DEAD();
+    const beforeOperator = await token.balanceOf(operatorAddress);
+    const beforeDead = await token.balanceOf(dead);
+    const quoted = await burn.getExpectedCawOut(value);
+    await mine(p.connect(operator).withdrawFees(quoted));
+    const operatorCaw =
+      (await token.balanceOf(operatorAddress)) - beforeOperator;
+    const burnedCaw = (await token.balanceOf(dead)) - beforeDead;
+    assert.equal(operatorCaw, quoted / 2n);
+    assert.equal(burnedCaw, quoted - operatorCaw);
+    assert.equal(await p.accruedFees(operatorAddress), 0n);
+    assert.equal(await p.accruedFees(burn.target), 0n);
+    assert.equal(await RPC[A].getBalance(p.target), profileEthBefore);
+    console.log(
+      "PASS holder ETH spent",
+      e.formatEther(spent),
+      "gas",
+      e.formatEther(claim.fee),
+      "credit ETH each",
+      e.formatEther(fee),
+      "operator CAW",
+      e.formatEther(operatorCaw),
+      "burn sink CAW",
+      e.formatEther(burnedCaw),
+    );
+  }
   const after = await token.balanceOf(address);
   assert.equal(after - before, amount);
   await assert.rejects(p.connect(holder).withdraw.staticCall(1, 1, 0, 0));
