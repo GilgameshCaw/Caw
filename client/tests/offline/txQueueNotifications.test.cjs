@@ -24,7 +24,7 @@ function setup(batchId = null) {
   const module = {exports: {}};
   const deps = {
     '@prisma/client': {},
-    '../services/CountManager': {countManager: {}},
+    '../services/CountManager': {countManager: {async onStatusChanged() {}}},
     './decompressActionText': {},
     './sanitizeFailureReason': {sanitizeFailureReason: () => 'Send failed'},
     '../services/NotificationService': {
@@ -47,7 +47,10 @@ function setup(batchId = null) {
         async findUnique() {return {batchId};},
         async update({data}) {state.queue = data.status; return {batchId};},
       },
-      caw: {async updateMany({data}) {state.post = data.status; return {count: 1};}},
+      caw: {
+        async findMany() {return state.post === 'PENDING' ? [{id: 1, userId: 8, action: 'CAW', originalCawId: null}] : []; },
+        async updateMany({data}) {state.post = data.status; return {count: 1};},
+      },
       scheduledCaw: {async updateMany({data}) {
         if (failScheduled) throw new Error('mock scheduled update failed');
         state.scheduled = data.status;

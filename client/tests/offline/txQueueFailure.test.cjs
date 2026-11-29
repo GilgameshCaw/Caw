@@ -7,7 +7,7 @@ const strict_1 = __importDefault(require("node:assert/strict"));
 const node_test_1 = require("node:test");
 const { loadSource } = require('./loadSource.cjs');
 const { markTxQueueFailed } = loadSource(require.resolve('../../src/utils/txQueueFailure.ts'), {
-    '../services/CountManager': {},
+    '../services/CountManager': { countManager: { async onStatusChanged() {} } },
     './decompressActionText': {},
     '../services/NotificationService': {},
     './sanitizeFailureReason': { sanitizeFailureReason: (reason) => reason },
@@ -23,7 +23,10 @@ const { markTxQueueFailed } = loadSource(require.resolve('../../src/utils/txQueu
                     async findUnique() { return { batchId: null }; },
                     async update() { state.queue = 'failed'; return { batchId: null }; },
                 },
-                caw: { async updateMany() { state.caw = 'FAILED'; } },
+                caw: {
+                    async findMany() { return [{ id: 1, userId: 2, action: 'CAW', originalCawId: null }]; },
+                    async updateMany() { state.caw = 'FAILED'; return { count: 1 }; },
+                },
                 scheduledCaw: {
                     async updateMany() {
                         if (shouldFail)

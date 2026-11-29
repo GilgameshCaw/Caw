@@ -549,6 +549,7 @@ export async function handleRecawAction(
     // back by a decrement or by a recompute.
     const recawCaw = await tx.caw.findUnique({ where: { userId_cawonce: { userId, cawonce: action.cawonce } } })
     if (recawCaw) {
+      const isQuoteRecaw = rawAction.text && rawAction.text.trim().length > 0
       await countManager.onStatusChanged(tx, 'caw', recawCaw.id, existingRecaw!.status, 'SUCCESS', {
         userId, action: existingRecaw!.action, originalCawId,
       })
