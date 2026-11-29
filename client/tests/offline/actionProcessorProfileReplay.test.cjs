@@ -111,6 +111,7 @@ async function setup(events, { transient, stale } = {}) {
     ioredis: class {
       async subscribe() {}
       on(_event, callback) { onMessage = callback }
+      disconnect() {}
     },
     zod: { z: { object: () => ({ parse: value => value }), string: () => field } },
     './actionCreation': creation, './domainProcessor': domain,
