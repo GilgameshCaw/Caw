@@ -2,6 +2,7 @@
 import { Router } from 'express'
 import { prisma } from '../../prismaClient'
 import { shapeCaw, getCawIncludeConfig, handlePagination, enrichWithPollVotes, enrichWithXBadges } from '../shared/cawUtils'
+import { canShowReplyAncestor, findReplyThreadRoot } from '../shared/replyContext'
 import { requireAuth } from '../middleware/auth'
 import { getBlockedUserIds } from '../shared/blockUtils'
 import { safeDecrement } from '../../services/CountManager'
@@ -528,13 +529,27 @@ router.get('/:id', async (req, res) => {
 
   // shape into your CawItem shape…
   const shapedCaw = shapeCaw(raw)
+  const blockedAuthorIds = new Set(commentBlockedIds)
+  const canShowAncestor = (post: Parameters<typeof canShowReplyAncestor>[0]) =>
+    canShowReplyAncestor(post, currentUserId, blockedAuthorIds)
+  const replyParent = raw.action === 'CAW' ? raw.parent : null
+  let replyThreadRootId: string | null = null
+  if (replyParent && replyParent.id !== cawId && canShowAncestor(replyParent)) {
+    replyThreadRootId = await findReplyThreadRoot(cawId, replyParent, id => prisma.caw.findUnique({
+      where: { id },
+      select: { id: true, action: true, originalCawId: true, userId: true, status: true },
+    }), canShowAncestor)
+  } else if (replyParent) {
+    shapedCaw.parent = null
+    shapedCaw.originalCaw = undefined
+  }
   const shapedComments = rawComments.map(shapeCaw)
   // Enrich the main caw and its comments together — one batch query covers
   // every poll referenced on this page, including ones in the comments.
   await enrichWithPollVotes([shapedCaw, ...shapedComments], currentUserId)
   await enrichWithXBadges([shapedCaw, ...shapedComments])
   res.json({
-    caw:     shapedCaw,
+    caw:     { ...shapedCaw, replyThreadRootId },
     comments: shapedComments,
     recaws,
     tips,

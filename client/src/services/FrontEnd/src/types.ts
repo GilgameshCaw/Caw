@@ -42,6 +42,7 @@ export type CawItem = {
   timestamp: string
   user: { id: number; tokenId: number; username: string; displayName?: string; image?: string; avatarUrl?: string; xHandle?: string | null; xFollowerBucket?: number | null; preferredLanguage?: string | null }
   parent: CawItem
+  replyThreadRootId?: string | null
   likeCount: number
   viewCount: number
   hasLiked: boolean
