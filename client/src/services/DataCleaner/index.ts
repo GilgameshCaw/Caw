@@ -691,7 +691,7 @@ export async function cleanupFailedTxQueue() {
             // Clear the pending profile update flag
             logger.log(` Clearing pending profile update for user ${data.senderId}`)
 
-            await clearProfileUpdatePending(prisma as any, data.senderId)
+            await clearProfileUpdatePending(prisma, data.senderId)
           }
         }
 
