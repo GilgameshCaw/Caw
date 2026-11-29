@@ -24,10 +24,17 @@ const L1_BLOCK = 11_830_120n
 
 type Row = { totalCaw: string; multiplier: string; lastBlock: bigint; lastLogIndex: number }
 
-// Stand-in for the Prisma tx: keeps the StakeLedgerState row and counts
-// CawOwnershipSnapshot writes.
+// Stand-in for the Prisma tx with no repair pending. Keeps the
+// StakeLedgerState row and counts CawOwnershipSnapshot writes.
 function fakeTx(db: { row: Row | null; snapshots: number }) {
   return {
+    $queryRawUnsafe: async (sql: string) => {
+      expect(sql).to.include('pg_advisory_xact_lock_shared(')
+      return [{ '?column?': 1 }]
+    },
+    stakeLedgerRepairGuard: {
+      findUnique: async () => null,
+    },
     cawOwnershipSnapshot: {
       findFirst: async () => null,
       create: async () => { db.snapshots++ },
