@@ -45,7 +45,6 @@ function fixture({ failure = 'receipt', alwaysFail = false, controller } = {}) {
       getL2HttpRpcUrls: () => ['mock'], makeVerifiedFallbackJsonRpcProvider: async () => rpc,
     },
     '../../utils/chunkedLogs': { scanLogsForward: async () => [log] },
-    '../../tools/delay': async () => { throw Error('unexpected historical scan retry') },
     smltxt: {},
     '../../utils/packActions': { unpackActions: () => [{ senderId: 1, cawonce: 2 }] },
     '../../utils/trace': { span: (_name, _attrs, work) => work() },

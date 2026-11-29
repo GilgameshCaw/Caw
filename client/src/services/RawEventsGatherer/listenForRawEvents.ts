@@ -1,4 +1,3 @@
-import { setTimeout as waitForHistoricalRetry } from 'node:timers/promises'
 // src/services/RawEventsGatherer/listenForRawEvents.ts
 import { ContractEventPayload, WebSocketProvider, Contract, Interface, keccak256, toUtf8Bytes, getBytes, concat } from 'ethers'
 import type { Log } from 'ethers'
@@ -400,7 +399,7 @@ export default async function listenForRawEvents(
     if (!retryHistoricalRpc || result.kind !== 'fetch_failed') return result
 
     try {
-      await waitForHistoricalRetry(5000, undefined, { signal })
+      await delay(5000, undefined, { signal })
     } catch (error) {
       signal?.throwIfAborted()
       throw error
