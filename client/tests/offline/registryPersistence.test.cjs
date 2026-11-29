@@ -87,3 +87,26 @@ it('preserves a new retry entry across registry read and write failures', async 
     await instance.stop()
   }
 })
+
+it('reports that the retry count is unavailable when the registry read fails', async t => {
+  let unavailable = true
+  const { instance } = fixture(t, {
+    prisma: {
+      action: { findFirst: async () => null, count: async () => 7 },
+      chainData: {
+        findUnique: async () => {
+          if (unavailable) throw Error('registry read unavailable')
+          return { value: { 11: { attempts: 1 } } }
+        },
+      },
+    },
+  })
+  try {
+    await instance.started
+    assert.equal(await instance.stats(), 'actions: 7, failed-events awaiting retry: unavailable')
+    unavailable = false
+    assert.equal(await instance.stats(), 'actions: 7, failed-events awaiting retry: 1')
+  } finally {
+    await instance.stop()
+  }
+})
