@@ -60,4 +60,3 @@ it('rolls back queue and post updates when PostgreSQL rejects scheduled cleanup'
     }
   }
 })
-
