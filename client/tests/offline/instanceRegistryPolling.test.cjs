@@ -32,14 +32,17 @@ function deferred() {
   return {promise, resolve, reject};
 }
 
-function setup(t, {startup} = {}) {
+function setup(t, {startup, canRegister = false} = {}) {
   const ticks = new Set();
-  const replies = [42];
+  const replies = canRegister ? [new Error("startup refresh unavailable")] : [42];
+  let registrations = 0;
   let requests = 0;
   const provider = {
     async getBlockNumber() {
       requests++;
-      return replies.length ? replies.shift() : 42;
+      const reply = replies.length ? replies.shift() : 42;
+      if (reply instanceof Error) throw reply;
+      return reply;
     },
   };
   const mocks = {
@@ -54,7 +57,7 @@ function setup(t, {startup} = {}) {
       getL1HttpRpcUrls: () => [],
       makeVerifiedFallbackJsonRpcProvider: async () => startup ? await startup : provider,
     },
-    '../../utils/signer': {getValidatorSigner: () => null},
+    '../../utils/signer': {getValidatorSigner: () => canRegister ? {asEthersSigner() { return {}; }, getAddress() { registrations++; return "mock-validator"; }} : null},
     '../../utils/chunkedLogs': {
       async findContractDeployBlock() { return 40; },
       async scanLogsBackward() { return []; },
@@ -77,9 +80,9 @@ function setup(t, {startup} = {}) {
     setInterval(fn) { ticks.add(fn); return fn; },
     clearInterval(fn) { ticks.delete(fn); },
   }, {filename: source});
-  const service = module.exports.instanceRegistryService.start({l1RpcUrl: 'mock://offline'}, {});
+  const service = module.exports.instanceRegistryService.start({l1RpcUrl: 'mock://offline', apiUrl: 'https://mock.invalid'}, {});
   t.after(service.stop);
-  return {service, provider, queue: replies, ticks, requests: () => requests,
+  return {service, provider, queue: replies, ticks, requests: () => requests, registrations: () => registrations,
     tick: () => { for (const callback of ticks) callback(); }};
 }
 
@@ -122,3 +125,28 @@ test('a stop during provider startup leaves no timer or discovery request', asyn
   assert.equal(state.ticks.size, 0);
   assert.equal(state.requests(), 0);
 });
+
+test('stopping during the first successful periodic refresh skips follow-up registration', async t => {
+  const state = setup(t, { canRegister: true })
+  await state.service.started
+  assert.equal(state.registrations(), 0)
+
+  const pending = deferred()
+  state.queue.push(pending.promise)
+  state.tick()
+  assert.equal(state.requests(), 2)
+  await state.service.stop()
+  pending.resolve(42)
+  await flush()
+  assert.equal(state.registrations(), 0)
+  assert.equal(state.ticks.size, 0)
+})
+
+test('a successful periodic refresh retries registration when still running', async t => {
+  const state = setup(t, { canRegister: true })
+  await state.service.started
+  assert.equal(state.registrations(), 0)
+  state.tick()
+  await flush()
+  assert.equal(state.registrations(), 1)
+})
