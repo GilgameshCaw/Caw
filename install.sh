@@ -41,6 +41,21 @@ warn() { echo -e "  ${GOLD}!${RESET} $*"; }
 err()  { echo -e "  ${RED}✗${RESET} $*" >&2; }
 step() { echo; echo -e "${GOLD}▸${RESET} $*"; }
 
+# Elevate before opening the install log. With bash -c, $0 names Bash
+# itself and the installer source is held in BASH_EXECUTION_STRING.
+if [[ $EUID -ne 0 ]]; then
+  if ! command -v sudo >/dev/null 2>&1; then
+    err "Not running as root and sudo is not available."
+    err "Run the installer as root, or install sudo first."
+    exit 1
+  fi
+  log "Re-running with sudo (you may be prompted for your password)..."
+  if [[ -n ${BASH_EXECUTION_STRING:-} ]]; then
+    exec sudo -E bash -c "$BASH_EXECUTION_STRING" "$0" "$@"
+  fi
+  exec sudo -E bash "$0" "$@"
+fi
+
 # Run a command quietly. Stdout goes to /tmp/caw-install.log (so apt's
 # unpacking spam doesn't drown the user); stderr stays attached so real errors
 # surface in real time. On failure, dump the last 30 lines of the log so the
@@ -140,17 +155,6 @@ if ! command -v apt-get >/dev/null 2>&1; then
   err "On other distros, install Node, Postgres, Redis, Elasticsearch, nginx,"
   err "yarn, and pm2 manually, then run 'node cli/bin/caw.js install'."
   exit 1
-fi
-
-# Re-exec with sudo if we're not root. The bootstrap installs system packages,
-# creates users, configures services — none of that works without root.
-if [[ $EUID -ne 0 ]]; then
-  if ! command -v sudo >/dev/null 2>&1; then
-    err "Not running as root and sudo is not available."
-    exit 1
-  fi
-  log "Re-running with sudo (you may be prompted for your password)..."
-  exec sudo -E bash "$0" "$@"
 fi
 
 # ---------- Host capability check --------------------------------------------
