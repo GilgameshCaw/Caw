@@ -4,7 +4,7 @@ import fs from 'fs'
 import path from 'path'
 import ora from 'ora'
 import { section, success, warn, err, dim, brand, tipBlock } from '../utils/ui.js'
-import { ensureCliSymlink, userHome, assertSafeUsername } from './update.js'
+import { ensureCliSymlink, userHome, assertSafeUsername, readDatabaseUrl } from './update.js'
 import { ensureManualSqlIndexes } from './ensureManualSql.js'
 
 /**
@@ -322,25 +322,31 @@ export async function runInstall(nodeType, config, installDir) {
     }
   }
 
-  // 4. Push database schema
+  // 4. Set up database schema
   if (nodeType !== 'frontend-only') {
     // Ensure the Postgres database exists. prisma db push only creates
     // schema, not the database. With multi-install we derive a per-domain
     // DB name (caw_test1_caw_social, etc.) — first install creates it,
     // subsequent installs find it. We connect to the default 'postgres'
     // database to issue CREATE DATABASE IF NOT EXISTS.
+    let databaseCreated = false
     const spinnerDb = ora('Ensuring database exists...').start()
     try {
-      const dbName = config.dbUrl?.split('/').pop()?.split('?')[0]
+      const databaseUrl = readDatabaseUrl(installDir)
+      const adminUrl = databaseUrl && new URL(databaseUrl)
+      const dbName = adminUrl && decodeURIComponent(adminUrl.pathname.slice(1))
       if (dbName && dbName !== 'postgres') {
-        // psql -tc returns "1" if the DB exists, blank otherwise.
-        const adminUrl = config.dbUrl.replace(/\/[^/?]+(\?|$)/, '/postgres$1')
-        const exists = execSync(
-          `psql "${adminUrl}" -tAc "SELECT 1 FROM pg_database WHERE datname='${dbName}'"`,
-          { stdio: 'pipe' }
-        ).toString().trim()
+        adminUrl.pathname = '/postgres'
+        const quotedName = dbName.replaceAll("'", "''")
+        const exists = execFileSync('psql', [
+          adminUrl.toString(), '-tAc', `SELECT 1 FROM pg_database WHERE datname='${quotedName}'`,
+        ], { stdio: 'pipe' }).toString().trim()
         if (!exists) {
-          execSync(`psql "${adminUrl}" -c "CREATE DATABASE \\"${dbName}\\""`, { stdio: 'pipe' })
+          const identifier = dbName.replaceAll('"', '""')
+          execFileSync('psql', [
+            adminUrl.toString(), '-v', 'ON_ERROR_STOP=1', '-c', `CREATE DATABASE "${identifier}"`,
+          ], { stdio: 'pipe' })
+          databaseCreated = true
           spinnerDb.succeed(`Created database "${dbName}"`)
         } else {
           spinnerDb.succeed(`Database "${dbName}" already exists`)
@@ -355,6 +361,12 @@ export async function runInstall(nodeType, config, installDir) {
       // a clear connection error.
     }
 
+    // Initialize new databases through migrations so the next update can
+    // distinguish historical migrations from ones it still needs to apply.
+    const schemaArgs = databaseCreated
+      ? ['prisma', 'migrate', 'deploy']
+      : ['prisma', 'db', 'push', '--skip-generate']
+
     // Setup schema with up to 3 retries — even with waitForPostgres
     // upstream, there's still a small window where Postgres accepts
     // TCP but rejects auth or queries (initdb finalizing, default
@@ -366,7 +378,7 @@ export async function runInstall(nodeType, config, installDir) {
     let lastErr = null
     for (let attempt = 1; attempt <= maxAttempts; attempt++) {
       try {
-        await runStreamed('npx', ['prisma', 'db', 'push', '--skip-generate'], { cwd: clientDir })
+        await runStreamed('npx', schemaArgs, { cwd: clientDir })
         await runStreamed('npx', ['prisma', 'generate'], { cwd: clientDir })
         spinner4.succeed(attempt === 1 ? 'Database schema ready' : `Database schema ready (attempt ${attempt})`)
         lastErr = null
