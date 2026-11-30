@@ -98,16 +98,26 @@ function makeMockProvider(opts: MockProviderOpts = {}): any {
         err.reason = opts.simulateRevert
         throw err
       }
-      // Return encoded idByUsername result for all calls (simplification)
+      const selector = tx.data?.slice(0, 10)
+      const matches = (signature: string) => selector === keccak256(toUtf8Bytes(signature)).slice(0, 10)
+      if (matches('lzQuote(uint32,bytes4,uint256,bytes,uint32,bool)')) {
+        return coder.encode(['uint256', 'uint256'], [1_000_000_000_000_000n, 0n])
+      }
+      if (matches('networkManager()')) {
+        return coder.encode(['address'], [MOCK_NETWORK_MANAGER_ADDRESS])
+      }
+      if (['Mint', 'Deposit', 'Auth'].some(fee => matches('get' + fee + 'FeeAndAddress(uint32)'))) {
+        return coder.encode(['uint256', 'address'], [1n, MOCK_NETWORK_MANAGER_ADDRESS])
+      }
       return idEncoded
     },
-    async broadcastTransaction(_signedTx: string): Promise<{ hash: string }> {
+    async broadcastTransaction(_signedTx: string) {
       if (opts.simulateRevert) {
         const err: any = new Error(opts.simulateRevert)
         err.reason = opts.simulateRevert
         throw err
       }
-      return { hash: txHash }
+      return { hash: txHash, wait: async () => ({ status: 1, logs: [] }) }
     },
     async estimateGas(): Promise<bigint> {
       return 200_000n
@@ -170,6 +180,7 @@ const userWallet    = new Wallet(USER_PRIVATE_KEY)
 
 const MOCK_MINTER_ADDRESS   = '0x' + 'a'.repeat(40)
 const MOCK_PROFILE_ADDRESS  = '0x' + 'b'.repeat(40)
+const MOCK_NETWORK_MANAGER_ADDRESS = '0x' + 'd'.repeat(40)
 const MOCK_SMART_EOA_ADDRESS = '0x' + 'c'.repeat(40)
 
 // Produce a valid EIP-7702 auth tuple sig from the user wallet.

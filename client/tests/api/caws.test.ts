@@ -1,265 +1,129 @@
+import '../helpers/isolatedEnv'
 import { expect } from 'chai'
 import request from 'supertest'
-import { Express } from 'express'
-import {
-  createTestApp,
-  cleanDatabase,
-  createTestUser,
-  createTestCaw,
-  prisma
-} from '../helpers/test-setup'
+import { cleanDatabase, createTestApp, createTestCaw, createTestUser } from '../helpers/test-setup'
 
 describe('/api/caws', () => {
-  let app: Express
-  let testUser: any
-  let testCaw: any
-
-  before(() => {
-    app = createTestApp()
-  })
+  const app = createTestApp()
+  let user: Awaited<ReturnType<typeof createTestUser>>
+  let caw: Awaited<ReturnType<typeof createTestCaw>>
 
   beforeEach(async () => {
-    await cleanDatabase()
-    testUser = await createTestUser()
-    testCaw = await createTestCaw(testUser.id)
+    user = await createTestUser()
+    caw = await createTestCaw(user.tokenId)
   })
 
-  afterEach(async () => {
-    await cleanDatabase()
+  afterEach(cleanDatabase)
+
+  it('lists posts', async () => {
+    const second = await createTestCaw(user.tokenId)
+    const third = await createTestCaw(user.tokenId)
+    const { body } = await request(app).get('/api/caws').query({ user: user.username }).expect(200)
+
+    expect(body.items.map((item: { id: string }) => item.id))
+      .to.have.members([caw, second, third].map(post => String(post.id)))
   })
 
-  after(async () => {
-    await prisma.$disconnect()
+  it('paginates the feed without repeating the cursor item', async () => {
+    for (let i = 0; i < 25; i++) await createTestCaw(user.tokenId)
+    const query = { limit: 10, user: user.username }
+    const first = await request(app).get('/api/caws').query(query).expect(200)
+
+    expect(first.body.items).to.have.length(10)
+    expect(first.body.nextCursor).to.equal(Number(first.body.items[9].id))
+    const second = await request(app).get('/api/caws')
+      .query({ ...query, cursor: first.body.nextCursor }).expect(200)
+    expect(second.body.items).to.have.length(10)
+    const firstIds = new Set(first.body.items.map((item: { id: string }) => item.id))
+    expect(second.body.items.every((item: { id: string }) => !firstIds.has(item.id))).to.equal(true)
   })
 
-  describe('GET /api/caws', () => {
-    it('should return list of caws', async () => {
-      // Create multiple caws
-      await createTestCaw(testUser.id, { content: 'Caw 1' })
-      await createTestCaw(testUser.id, { content: 'Caw 2' })
-      await createTestCaw(testUser.id, { content: 'Caw 3' })
-
-      const res = await request(app)
-        .get('/api/caws')
-        .expect(200)
-
-      expect(res.body).to.have.property('caws')
-      expect(res.body.caws).to.be.an('array')
-      expect(res.body.caws.length).to.be.at.least(3)
-    })
-
-    it('should support pagination', async () => {
-      // Create 25 caws
-      for (let i = 0; i < 25; i++) {
-        await createTestCaw(testUser.id, { content: `Caw ${i}` })
-      }
-
-      const res = await request(app)
-        .get('/api/caws?limit=10&offset=0')
-        .expect(200)
-
-      expect(res.body.caws).to.have.lengthOf(10)
-      expect(res.body).to.have.property('nextCursor')
-    })
-
-    it('should filter by user', async () => {
-      const otherUser = await createTestUser()
-      await createTestCaw(otherUser.id, { content: 'Other user caw' })
-
-      const res = await request(app)
-        .get(`/api/caws?userId=${testUser.id}`)
-        .expect(200)
-
-      res.body.caws.forEach((caw: any) => {
-        expect(caw.userId).to.equal(testUser.id)
-      })
-    })
-
-    it('should filter replies', async () => {
-      const replyCaw = await createTestCaw(testUser.id, {
-        content: 'Reply',
-        isReply: true,
-        replyToId: testCaw.id
-      })
-
-      const res = await request(app)
-        .get('/api/caws?excludeReplies=true')
-        .expect(200)
-
-      const hasReply = res.body.caws.some((caw: any) => caw.isReply === true)
-      expect(hasReply).to.be.false
-    })
+  it('filters by username', async () => {
+    const other = await createTestUser()
+    await createTestCaw(other.tokenId)
+    const { body } = await request(app).get('/api/caws').query({ user: user.username }).expect(200)
+    expect(body.items.map((item: { id: string }) => item.id)).to.deep.equal([String(caw.id)])
   })
 
-  describe('GET /api/caws/:id', () => {
-    it('should return a single caw', async () => {
-      const res = await request(app)
-        .get(`/api/caws/${testCaw.id}`)
-        .expect(200)
-
-      expect(res.body).to.have.property('id', testCaw.id)
-      expect(res.body).to.have.property('content', testCaw.content)
-      expect(res.body).to.have.property('user')
-    })
-
-    it('should return 404 for non-existent caw', async () => {
-      const res = await request(app)
-        .get('/api/caws/999999')
-        .expect(404)
-
-      expect(res.body).to.have.property('error')
-    })
-
-    it('should include user details', async () => {
-      const res = await request(app)
-        .get(`/api/caws/${testCaw.id}`)
-        .expect(200)
-
-      expect(res.body.user).to.have.property('id', testUser.id)
-      expect(res.body.user).to.have.property('username', testUser.username)
-    })
+  it('excludes replies from the profile feed and includes them in the replies filter', async () => {
+    const reply = await createTestCaw(user.tokenId, { originalCawId: caw.id, content: 'Reply' })
+    const query = { user: user.username }
+    const feed = await request(app).get('/api/caws').query(query).expect(200)
+    expect(feed.body.items.map((item: { id: string }) => item.id)).to.deep.equal([String(caw.id)])
+    const replies = await request(app).get('/api/caws').query({ ...query, filter: 'replies' }).expect(200)
+    expect(replies.body.items.map((item: { id: string }) => item.id)).to.deep.equal([String(reply.id)])
   })
 
-  describe('GET /api/caws/:id/replies', () => {
-    it('should return replies for a caw', async () => {
-      // Create replies
-      await createTestCaw(testUser.id, {
-        content: 'Reply 1',
-        isReply: true,
-        replyToId: testCaw.id
-      })
-      await createTestCaw(testUser.id, {
-        content: 'Reply 2',
-        isReply: true,
-        replyToId: testCaw.id
-      })
-
-      const res = await request(app)
-        .get(`/api/caws/${testCaw.id}/replies`)
-        .expect(200)
-
-      expect(res.body).to.have.property('items')
-      expect(res.body.items).to.be.an('array')
-      expect(res.body.items).to.have.lengthOf(2)
-      res.body.items.forEach((reply: any) => {
-        expect(reply.replyToId).to.equal(testCaw.id)
-      })
-    })
-
-    it('should support pagination for replies', async () => {
-      // Create 15 replies
-      for (let i = 0; i < 15; i++) {
-        await createTestCaw(testUser.id, {
-          content: `Reply ${i}`,
-          isReply: true,
-          replyToId: testCaw.id
-        })
-      }
-
-      const res = await request(app)
-        .get(`/api/caws/${testCaw.id}/replies?limit=5`)
-        .expect(200)
-
-      expect(res.body.items).to.have.lengthOf(5)
-      expect(res.body).to.have.property('nextCursor')
-    })
+  it('returns a single caw', async () => {
+    const { body } = await request(app).get(`/api/caws/${caw.id}`).expect(200)
+    expect(body.caw).to.include({ id: String(caw.id), content: caw.content })
   })
 
-  describe('GET /api/caws/thread/:id', () => {
-    it('should return thread with parent and replies', async () => {
-      // Create a thread: parent -> testCaw -> reply
-      const parentCaw = await createTestCaw(testUser.id, { content: 'Parent' })
-      await prisma.caw.update({
-        where: { id: testCaw.id },
-        data: {
-          isReply: true,
-          replyToId: parentCaw.id
-        }
-      })
-      const replyCaw = await createTestCaw(testUser.id, {
-        content: 'Reply',
-        isReply: true,
-        replyToId: testCaw.id
-      })
-
-      const res = await request(app)
-        .get(`/api/caws/thread/${testCaw.id}`)
-        .expect(200)
-
-      expect(res.body).to.have.property('parents')
-      expect(res.body).to.have.property('mainCaw')
-      expect(res.body).to.have.property('replies')
-      expect(res.body.parents).to.have.lengthOf(1)
-      expect(res.body.mainCaw.id).to.equal(testCaw.id)
-      expect(res.body.replies.items).to.have.lengthOf(1)
-    })
+  it('returns 404 for a missing caw', async () => {
+    await request(app).get('/api/caws/2147483647').expect(404)
   })
 
-  describe('GET /api/caws/quotes/:id', () => {
-    it('should return quotes of a caw', async () => {
-      // Create quotes
-      await createTestCaw(testUser.id, {
-        content: 'Quote 1',
-        isQuote: true,
-        quoteOfId: testCaw.id
-      })
-      await createTestCaw(testUser.id, {
-        content: 'Quote 2',
-        isQuote: true,
-        quoteOfId: testCaw.id
-      })
-
-      const res = await request(app)
-        .get(`/api/caws/quotes/${testCaw.id}`)
-        .expect(200)
-
-      expect(res.body).to.have.property('items')
-      expect(res.body.items).to.have.lengthOf(2)
-      res.body.items.forEach((quote: any) => {
-        expect(quote.quoteOfId).to.equal(testCaw.id)
-      })
-    })
+  it('includes the author details', async () => {
+    const { body } = await request(app).get(`/api/caws/${caw.id}`).expect(200)
+    expect(body.caw.user).to.include({ id: user.id, username: user.username })
   })
 
-  describe('GET /api/caws/recaws/:id', () => {
-    it('should return recaws of a caw', async () => {
-      const otherUser = await createTestUser()
-
-      // Create recaws
-      await createTestCaw(otherUser.id, {
-        isRecaw: true,
-        recawOfId: testCaw.id
-      })
-
-      const res = await request(app)
-        .get(`/api/caws/recaws/${testCaw.id}`)
-        .expect(200)
-
-      expect(res.body).to.have.property('items')
-      expect(res.body.items).to.be.an('array')
-      res.body.items.forEach((recaw: any) => {
-        expect(recaw.recawOfId).to.equal(testCaw.id)
-      })
-    })
+  it('includes replies in the detail response', async () => {
+    const first = await createTestCaw(user.tokenId, { originalCawId: caw.id, content: 'First reply' })
+    const second = await createTestCaw(user.tokenId, { originalCawId: caw.id, content: 'Second reply' })
+    const { body } = await request(app).get(`/api/caws/${caw.id}`).expect(200)
+    expect(body.comments.map((comment: { id: string }) => comment.id))
+      .to.deep.equal([String(first.id), String(second.id)])
   })
 
-  describe('Error handling', () => {
-    it('should handle database errors gracefully', async () => {
-      // Test with invalid ID format
-      const res = await request(app)
-        .get('/api/caws/invalid-id')
-        .expect(400)
+  it('paginates comments on the detail response', async () => {
+    for (let i = 0; i < 15; i++) await createTestCaw(user.tokenId, { originalCawId: caw.id })
+    const first = await request(app).get(`/api/caws/${caw.id}`).query({ commentLimit: 5 }).expect(200)
+    expect(first.body.comments).to.have.length(5)
+    expect(first.body.hasMoreComments).to.equal(true)
+    expect(first.body.nextCommentCursor).to.equal(Number(first.body.comments[4].id))
 
-      expect(res.body).to.have.property('error')
-    })
+    const second = await request(app).get(`/api/caws/${caw.id}`)
+      .query({ commentLimit: 5, commentCursor: first.body.nextCommentCursor }).expect(200)
+    expect(second.body.comments).to.have.length(5)
+    const firstIds = new Set(first.body.comments.map((comment: { id: string }) => comment.id))
+    expect(second.body.comments.every((comment: { id: string }) => !firstIds.has(comment.id))).to.equal(true)
+  })
 
-    it('should validate query parameters', async () => {
-      const res = await request(app)
-        .get('/api/caws?limit=1000') // Too high limit
-        .expect(200)
+  it('includes the immediate parent and replies in the thread detail', async () => {
+    const middle = await createTestCaw(user.tokenId, { originalCawId: caw.id })
+    const reply = await createTestCaw(user.tokenId, { originalCawId: middle.id })
+    const { body } = await request(app).get(`/api/caws/${middle.id}`).expect(200)
+    expect(body.caw.id).to.equal(String(middle.id))
+    expect(body.caw.parent.id).to.equal(String(caw.id))
+    expect(body.comments.map((comment: { id: string }) => comment.id)).to.deep.equal([String(reply.id)])
+  })
 
-      // Should cap at max limit
-      expect(res.body.caws.length).to.be.at.most(100)
-    })
+  it('includes quotes in detail comments and omits plain recaws', async () => {
+    const quote = await createTestCaw(user.tokenId, { originalCawId: caw.id, action: 'RECAW', content: 'Quote' })
+    await createTestCaw(user.tokenId, { originalCawId: caw.id, action: 'RECAW', content: '' })
+    const { body } = await request(app).get(`/api/caws/${caw.id}`).expect(200)
+    expect(body.comments).to.have.length(1)
+    expect(body.comments[0]).to.include({ id: String(quote.id), isQuote: true })
+  })
+
+  it('returns plain recaws on the recaws endpoint', async () => {
+    const other = await createTestUser()
+    const recaw = await createTestCaw(other.tokenId, { originalCawId: caw.id, action: 'RECAW', content: '' })
+    await createTestCaw(other.tokenId, { originalCawId: caw.id, action: 'RECAW', content: 'Quote' })
+    const { body } = await request(app).get(`/api/caws/${caw.id}/recaws`).expect(200)
+    expect(body.recaws.map((item: { id: string }) => item.id)).to.deep.equal([String(recaw.id)])
+    expect(body.recaws[0].user.tokenId).to.equal(other.tokenId)
+  })
+
+  it('returns 404 for an invalid caw ID', async () => {
+    await request(app).get('/api/caws/invalid-id').expect(404)
+  })
+
+  it('caps the feed at 100 items', async () => {
+    for (let i = 0; i < 100; i++) await createTestCaw(user.tokenId)
+    const { body } = await request(app).get('/api/caws').query({ limit: 1000, user: user.username }).expect(200)
+    expect(body.items).to.have.length(100)
+    expect(body.nextCursor).to.equal(Number(body.items[99].id))
   })
 })

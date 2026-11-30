@@ -15,12 +15,12 @@
  * We patch prismaClient BEFORE importing the module under test.
  */
 
-import { describe, it, before, beforeEach } from 'mocha'
+import { describe, it, before, beforeEach, after } from 'mocha'
 import { expect } from 'chai'
 
 // ─── Prisma mock ──────────────────────────────────────────────────────────────
 
-import type { SponsorCode } from '@prisma/client'
+import type { Prisma } from '@prisma/client'
 
 type SponsorCodeRow = {
   codeHash: string
@@ -41,8 +41,8 @@ type SponsorCodeRow = {
 let _mockCode: SponsorCodeRow | null = null
 let _createdAttempts: { ip: string }[] = []
 let _attemptCountOverride: number | null = null
-let _updatedCodes: { codeHash: string; usesRemaining?: number }[] = []
-let _createdRedemptions: object[] = []
+let _updatedCodes: { codeHash: string; usesRemaining?: object }[] = []
+let _redemptions: Partial<Prisma.SponsorRedemptionUncheckedCreateInput>[] = []
 
 const prismaMock = {
   sponsorCode: {
@@ -50,9 +50,12 @@ const prismaMock = {
       if (_mockCode && _mockCode.codeHash === where.codeHash) return _mockCode
       return null
     },
-    updateMany: async (args: { where: { codeHash: string; usesRemaining?: object }; data: object }) => {
-      _updatedCodes.push({ codeHash: args.where.codeHash, ...args.data as object })
+    updateMany: async (args: { where: { codeHash: string; usesRemaining?: object }; data: { usesRemaining?: object } }) => {
+      _updatedCodes.push({ codeHash: args.where.codeHash, ...args.data })
       return { count: 1 }
+    },
+    update: async (args: { where: { codeHash: string }; data: { usesRemaining: object } }) => {
+      _updatedCodes.push({ codeHash: args.where.codeHash, ...args.data })
     },
   },
   sponsorCodeAttempt: {
@@ -66,9 +69,12 @@ const prismaMock = {
     },
   },
   sponsorRedemption: {
-    create: async (args: { data: object }) => {
-      _createdRedemptions.push(args.data)
-      return { id: _createdRedemptions.length }
+    create: async ({ data }: { data: Prisma.SponsorRedemptionUncheckedCreateInput }) => {
+      _redemptions.push({ ...data })
+      return { id: _redemptions.length }
+    },
+    update: async ({ where, data }: { where: { id: number }; data: Partial<Prisma.SponsorRedemptionUncheckedCreateInput> }) => {
+      Object.assign(_redemptions[where.id - 1], data)
     },
   },
 }
@@ -125,7 +131,9 @@ class MockRedis {
 
 import {
   validateSponsorCode,
-  commitRedemption,
+  reserveRedemption,
+  finalizeRedemption,
+  refundRedemption,
   computeRedemptionBudget,
   _setRedisForTest,
   _setPrismaForTest,
@@ -187,7 +195,7 @@ describe('validateSponsorCode', () => {
     _createdAttempts = []
     _attemptCountOverride = null
     _updatedCodes = []
-    _createdRedemptions = []
+    _redemptions = []
   })
 
   after(() => {
@@ -277,9 +285,9 @@ describe('validateSponsorCode', () => {
     if (!result2.ok) expect(result2.error).to.equal('IP_BANNED')
   })
 
-  // ── Budget exceeded ──────────────────────────────────────────────────────
+  // USD estimates are recorded for audit; the deposit cap still applies.
 
-  it('budget exceeded → BUDGET_EXCEEDED', async () => {
+  it('accepts an otherwise valid redemption when the USD estimate exceeds the legacy cap', async () => {
     _mockCode = makeCode({ budgetCapUsdCents: 100 })  // $1 cap
     const budget = {
       gasCostUsdCents: 80,
@@ -294,8 +302,7 @@ describe('validateSponsorCode', () => {
       '1.2.3.4',
       budget,
     )
-    expect(result.ok).to.equal(false)
-    if (!result.ok) expect(result.error).to.equal('BUDGET_EXCEEDED')
+    expect(result.ok).to.equal(true)
   })
 
   // ── usesRemaining = 0 ────────────────────────────────────────────────────
@@ -435,39 +442,50 @@ describe('validateSponsorCode', () => {
   })
 })
 
-// ─── commitRedemption tests ───────────────────────────────────────────────────
-
-describe('commitRedemption', () => {
-  before(() => {
-    _setPrismaForTest(prismaMock as any)
-  })
-
-  after(() => {
-    _setPrismaForTest(null)
-  })
+describe('sponsor redemption lifecycle', () => {
+  before(() => _setPrismaForTest(prismaMock as any))
+  after(() => _setPrismaForTest(null))
 
   beforeEach(() => {
     _updatedCodes = []
-    _createdRedemptions = []
-    _mockCode = null
+    _redemptions = []
+    _mockCode = makeCode({ usesRemaining: 1 })
   })
 
-  it('commits usesRemaining decrement + redemption row', async () => {
-    await commitRedemption({
-      codeHash: 'abc123',
-      recipient: '0x' + 'a'.repeat(40),
-      txHash: '0x' + 'b'.repeat(64),
-      budget: {
-        gasCostUsdCents: 50,
-        netFeesUsdCents: 30,
-        lzFeeUsdCents: 10,
-        depositUsdCents: 5,
-        totalUsdCents: 95,
-      },
-    })
+  it('reserves one use and records the transaction and budget on finalize', async () => {
+    const codeHash = _mockCode!.codeHash
+    const redemptionId = await reserveRedemption({ codeHash })
+    expect(redemptionId).to.equal(1)
+    expect(_updatedCodes).to.deep.equal([{ codeHash, usesRemaining: { decrement: 1 } }])
+    expect(_redemptions).to.have.length(1)
+    expect(_redemptions[0]).to.include({ codeHash, status: 'reserved', txHash: null })
+
+    const recipient = '0x' + 'a'.repeat(40)
+    const txHash = '0x' + 'b'.repeat(64)
+    const budget = {
+      gasCostUsdCents: 50,
+      netFeesUsdCents: 30,
+      lzFeeUsdCents: 10,
+      depositUsdCents: 5,
+      totalUsdCents: 95,
+    }
+    await finalizeRedemption({ redemptionId: redemptionId!, recipient, txHash, budget })
     expect(_updatedCodes).to.have.length(1)
-    expect(_createdRedemptions).to.have.length(1)
-    expect((_createdRedemptions[0] as any).totalUsdCents).to.equal(95)
+    expect(_redemptions).to.have.length(1)
+    expect(_redemptions[0]).to.include({ status: 'finalized', recipient, txHash, ...budget })
+  })
+
+  it('returns the reserved use after a failed mint and keeps its audit row', async () => {
+    const codeHash = _mockCode!.codeHash
+    const redemptionId = await reserveRedemption({ codeHash })
+    expect(redemptionId).to.equal(1)
+    await refundRedemption({ redemptionId: redemptionId!, codeHash })
+    expect(_updatedCodes).to.deep.equal([
+      { codeHash, usesRemaining: { decrement: 1 } },
+      { codeHash, usesRemaining: { increment: 1 } },
+    ])
+    expect(_redemptions).to.have.length(1)
+    expect(_redemptions[0]).to.include({ codeHash, status: 'refunded', txHash: null })
   })
 })
 

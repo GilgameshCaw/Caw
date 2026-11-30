@@ -124,7 +124,9 @@ router.post('/:cawId', async (req, res) => {
 
     res.status(201).json({ bookmark })
   } catch (err: any) {
-    if (err?.code === 'P2025') {
+    // The insert can fail before the counter update when the post is missing.
+    const missingPost = err?.code === 'P2003' && err.meta?.constraint === 'Bookmark_cawId_fkey'
+    if (missingPost || err?.code === 'P2025') {
       return res.status(404).json({ error: 'Post not found' })
     }
     if (err?.code === 'P2002') {
