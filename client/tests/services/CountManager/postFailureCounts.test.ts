@@ -32,6 +32,7 @@ let prisma: any
 let countManager: any
 let markTxQueueFailed: any
 let cleanupPendingCaws: any
+let cleanupFailedTxQueue: typeof import('../../../src/services/DataCleaner').cleanupFailedTxQueue
 let handleRecawAction: any
 let NotificationService: any
 let PrismaClientCtor: any
@@ -45,6 +46,7 @@ async function loadModules(): Promise<void> {
   countManager = (await import('../../../src/services/CountManager')).countManager
   markTxQueueFailed = (await import('../../../src/utils/txQueueFailure')).markTxQueueFailed
   cleanupPendingCaws = (await import('../../../src/services/DataCleaner')).cleanupPendingCaws
+  cleanupFailedTxQueue = (await import('../../../src/services/DataCleaner')).cleanupFailedTxQueue
   handleRecawAction = (await import('../../../src/services/ActionProcessor/actionHandlers')).handleRecawAction
   NotificationService = (await import('../../../src/services/NotificationService')).NotificationService
   PrismaClientCtor = (await import('@prisma/client')).PrismaClient
@@ -159,6 +161,44 @@ describeDb('caw counters across failure and confirmation (disposable database)',
     if (prisma) await resetFixtures().catch(() => {})
   })
   beforeEach(resetFixtures)
+
+  for (const path of ['stale caw', 'failed queue']) {
+    it(`keeps status and count atomic when sweeping a ${path}`, async () => {
+      const sub = await submit('post', null, STALE())
+      if (path === 'failed queue') {
+        await prisma.txQueue.create({
+          data: {
+            senderId: USER, cawonce: sub.cawonce, status: 'failed', signedTx: '0x', updatedAt: STALE(),
+            payload: { data: { senderId: USER, cawonce: sub.cawonce, actionType: 0 } },
+          },
+        })
+      }
+      const sweep = path === 'stale caw' ? cleanupPendingCaws : cleanupFailedTxQueue
+      const snapshot = async () => ({
+        status: (await prisma.caw.findUniqueOrThrow({ where: { id: sub.caw.id } })).status,
+        count: (await counters()).cawCount,
+      })
+      expect(await snapshot()).to.deep.equal({ status: 'PENDING', count: 6 })
+      await prisma.$executeRawUnsafe(
+        'ALTER TABLE "User" ADD CONSTRAINT "reject_test_caw_decrement" CHECK ("tokenId" <> 92002 OR "cawCount" >= 6)',
+      )
+      let rejected
+      try {
+        await sweep()
+        rejected = await snapshot()
+      } finally {
+        await prisma.$executeRawUnsafe('ALTER TABLE "User" DROP CONSTRAINT "reject_test_caw_decrement"')
+      }
+      await sweep()
+      const retried = await snapshot()
+      await sweep()
+      expect([rejected, retried, await snapshot()]).to.deep.equal([
+        { status: 'PENDING', count: 6 },
+        { status: 'FAILED', count: 5 },
+        { status: 'FAILED', count: 5 },
+      ])
+    })
+  }
 
   it('a caw confirmed without ever failing keeps the optimistic counts (regression guard)', async () => {
     const parent = await seedParent()
