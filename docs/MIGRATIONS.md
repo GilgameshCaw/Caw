@@ -61,6 +61,82 @@ If you have many missing columns spread across several migrations, the simplest 
 
 `caw update --skip-verify-schema` proceeds past the verifier. Reach for this only when you know exactly what's mismatched and that it's intentional (e.g. a column you removed by hand and the schema hasn't been updated yet). Fix the underlying drift and remove the flag on the next run.
 
+## Recovery: migration history is missing
+
+Use this procedure when the existing database contains application data but its
+`public._prisma_migrations` table is missing or empty. A first `caw update` can
+treat historical migrations as pending and stop at the destructive-migration
+guard. Keep the old database available for rollback and build a separate
+database from the checked-in migrations.
+
+1. **Prepare a consistent backup.** Record the installed Git revision and keep a
+   secure copy of `client/.env`. Pause API writes and background workers or
+   indexers before taking the final backup. Keep writers paused until the
+   restored database has been verified and the node has switched over. Take a
+   full backup of the old database with `pg_dump` and verify that
+   `pg_restore --list` can read it. Also create a data-only archive for the
+   restore. Set `BACKUP_DIR` to an absolute path in a directory accessible only
+   to the operator. Use a libpq-compatible connection URL for PostgreSQL tools
+   (omit Prisma-only options such as `schema=public`).
+
+   ```bash
+   pg_dump --format=custom --file="$BACKUP_DIR/old-db.dump" "$OLD_PG_URL"
+   pg_restore --list "$BACKUP_DIR/old-db.dump"
+   pg_dump --format=custom --data-only --file="$BACKUP_DIR/old-data.dump" "$OLD_PG_URL"
+   ```
+
+2. **Apply the checked-in migrations to an empty database.** Create a separate
+   database with credentials that allow migrations. Run this from the
+   installation's `client` directory at the recorded Git revision, using a
+   Prisma connection URL that points to the new database. Set `CAW_INSTALL_DIR`
+   to the installation root. This creates a
+   migration history from the SQL that was actually applied.
+
+   ```bash
+   cd "$CAW_INSTALL_DIR/client"
+   DATABASE_URL="$NEW_PRISMA_URL" npx prisma migrate deploy
+   DATABASE_URL="$NEW_PRISMA_URL" npx prisma migrate status
+   ```
+
+3. **Restore data and check it before switching over.** Use
+   `pg_restore --list old-data.dump` to prepare a restore list. Leave out any
+   old `_prisma_migrations` entries and order table data so referenced rows
+   load before dependent rows. Keep foreign keys enabled. Review sequence
+   entries as well. If a sequence was renamed, transfer its state to the
+   sequence owned by the corresponding target column. If table or column
+   definitions differ, resolve the data mapping on the new database before
+   proceeding.
+
+   ```bash
+   pg_restore --list "$BACKUP_DIR/old-data.dump" > "$BACKUP_DIR/restore.list"
+   # Review and edit restore.list as described above.
+   pg_restore --exit-on-error --single-transaction --use-list="$BACKUP_DIR/restore.list" \
+     --dbname="$NEW_PG_URL" "$BACKUP_DIR/old-data.dump"
+   ```
+
+   Compare row counts and values against the old database, including post IDs,
+   content and reply links, profile IDs and handles, and per-profile balances
+   and ledger state. Stop if data is missing or differs unexpectedly.
+
+4. **Switch the node to the new database and verify the update.** Set
+   `DATABASE_URL` in `client/.env` to the new Prisma URL. Run the normal
+   update and confirm that schema verification and the PM2 restart succeed.
+   If an earlier attempt pulled the latest code before stopping and the CLI
+   reports `Already at latest`, use `sudo caw update --rebuild` to rerun the
+   post-pull steps. Set `API_BASE_URL` to the API address for this node.
+
+   ```bash
+   sudo caw update
+   sudo caw status
+   curl -fsS -w '\nHTTP %{http_code}\n' "$API_BASE_URL/api/health"
+   ```
+
+   Confirm PM2 shows the API online, the health check returns HTTP 200, and a
+   restored post or profile is readable through the API. Keep the old database
+   and backup through verification. If verification fails before writes resume,
+   restore the former connection settings and restart against the old database.
+   After writes resume, reconcile any new data before switching back.
+
 ## What the verifier does and doesn't check
 
 It checks:
