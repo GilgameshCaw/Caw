@@ -4,8 +4,8 @@
  * E2E tests for the Population-B /recovery flow.
  *
  * All tests assume the Vite dev server is running on port 5274.
- * No sponsor or RPC mocks needed — the recovery flow is purely
- * client-side (file parse + PBKDF2 decrypt via Web Crypto).
+ * Web Crypto decrypts the backup in Chromium. The L1 ownership lookup
+ * is mocked to return no profiles for the recovered address.
  *
  * Tests:
  *   3. Happy path — upload valid blob + correct password → success screen
@@ -14,7 +14,8 @@
  */
 
 import { test, expect } from '@playwright/test'
-import { buildValidBackupBlob } from './helpers'
+import { encodeAbiParameters } from 'viem'
+import { buildValidBackupBlob, mockChainRpc } from './helpers'
 
 const CORRECT_PASSWORD = 'Str0ngV@ultPass!'
 const WRONG_PASSWORD = 'wrongpassword999'
@@ -23,7 +24,11 @@ const WRONG_PASSWORD = 'wrongpassword999'
 // Test 3 — Recovery happy path
 // ---------------------------------------------------------------------------
 
-test('recovery happy-path: upload blob → correct password → success + navigate home', async ({ page }) => {
+test.beforeEach(async ({ page }) => {
+  await mockChainRpc(page, 'l1', encodeAbiParameters([{ type: 'uint256[]' }], [[]]))
+})
+
+test('recovery: correct password decrypts backup and exits to the signed-out welcome page', async ({ page }) => {
   // Build a real AES-GCM encrypted blob in the test process.
   // buildValidBackupBlob uses Node's globalThis.crypto (Node 20+ / WebCrypto).
   const blobJson = await buildValidBackupBlob(CORRECT_PASSWORD)
@@ -58,7 +63,7 @@ test('recovery happy-path: upload blob → correct password → success + naviga
   // checkmark and the derived Ethereum address.
   // The success heading text comes from t('recovery.success.heading').
   // We look for the green circle icon as a stable anchor.
-  const successIcon = page.locator('svg.w-7.h-7.text-green-500')
+  const successIcon = page.getByText('Signed in', { exact: true })
   await expect(successIcon).toBeVisible({ timeout: 10_000 })
 
   // The derived address of our deterministic fake key (all 0x42 bytes) should
@@ -67,12 +72,12 @@ test('recovery happy-path: upload blob → correct password → success + naviga
   const addressDisplay = page.locator('p.font-mono')
   await expect(addressDisplay).toContainText('0x', { timeout: 5_000 })
 
-  // "Continue" button navigates to /home.
-  const continueBtn = page.locator('button', { hasText: /continue|home|feed/i })
+  // This test fixture has no authenticated profile on the API.
+  const continueBtn = page.getByRole('button', { name: 'Done', exact: true })
   await expect(continueBtn).toBeVisible()
   await continueBtn.click()
 
-  await expect(page).toHaveURL(/\/home/, { timeout: 10_000 })
+  await expect(page).toHaveURL(/\/welcome$/, { timeout: 10_000 })
 })
 
 // ---------------------------------------------------------------------------
@@ -125,6 +130,6 @@ test('recovery wrong-password: error shown, key NOT in memory, file not cleared'
   await passwordInput.fill(CORRECT_PASSWORD)
   await decryptBtn.click()
 
-  const retrySuccess = page.locator('svg.w-7.h-7.text-green-500')
+  const retrySuccess = page.getByText('Signed in', { exact: true })
   await expect(retrySuccess).toBeVisible({ timeout: 10_000 })
 })

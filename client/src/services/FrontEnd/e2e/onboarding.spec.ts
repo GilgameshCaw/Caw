@@ -32,9 +32,10 @@ test.beforeEach(async ({ page }) => {
 // Test 1 — Onboarding happy path
 // ---------------------------------------------------------------------------
 
-test('onboarding happy-path: passkey → username → deposit → vault-password → backup → confirm', async ({ page }) => {
+test('onboarding happy-path: invite → username → vault-password → passkey → backup → post-mint welcome', async ({ page }) => {
   // Navigate to /onboarding with a valid (plausible-format) invite code.
   await page.goto(`/onboarding?code=${INVITE_CODE}`)
+  await page.getByRole('button', { name: /choose your username/i }).click()
 
   // ── Step 1: Username ──────────────────────────────────────────────────────
   // The invite-gate is passed; UsernameStep should be visible.
@@ -47,18 +48,10 @@ test('onboarding happy-path: passkey → username → deposit → vault-password
   // Wait for the debounce (500ms) + RPC check to resolve.
   // The green checkmark SVG (stroke="currentColor") appears when available.
   // We wait for the "Next" button to become enabled (bg-yellow-500, not 30%).
-  await page.waitForTimeout(700)
   // The "Next" button should be enabled when availability = true.
   const nextBtn = page.locator('button', { hasText: /next/i })
   await expect(nextBtn).toBeEnabled({ timeout: 5_000 })
   await nextBtn.click()
-
-  // ── Step 2: Deposit ───────────────────────────────────────────────────────
-  // DepositStep is next in the flow.
-  // Accept the default deposit amount and click Next.
-  const depositNext = page.locator('button', { hasText: /next/i })
-  await expect(depositNext).toBeVisible({ timeout: 5_000 })
-  await depositNext.click()
 
   // ── Step 3: Vault password ────────────────────────────────────────────────
   // VaultPasswordStep shows two password inputs.
@@ -75,15 +68,16 @@ test('onboarding happy-path: passkey → username → deposit → vault-password
   // PasskeyStep — "Set up passkey" / "Create passkey" button.
   // The virtual authenticator resolves navigator.credentials.create() without
   // a real biometric prompt.
-  const passkeyBtn = page.locator('button', { hasText: /passkey|create|set up/i })
+  const passkeyBtn = page.getByRole('button', { name: 'Create passkey', exact: true })
   await expect(passkeyBtn).toBeVisible({ timeout: 5_000 })
   await passkeyBtn.click()
 
   // ── Step 5: Backup / Bootstrap ────────────────────────────────────────────
-  // BackupStep triggers bootstrapNewUser() → sponsor POST → download + onNext.
+  // CreateAccountStep submits the mocked mint before the backup step.
   // The sponsor route mock returns a txHash immediately.
   // The "Save & continue" / "Download recovery file" button starts the process.
-  const backupBtn = page.locator('button', { hasText: /save|download|continue|bootstrap/i })
+  await page.getByRole('button', { name: 'Create my account' }).click()
+  const backupBtn = page.getByRole('button', { name: 'Download', exact: true })
   await expect(backupBtn).toBeVisible({ timeout: 5_000 })
 
   // Intercept the file download so it doesn't open a save dialog.
@@ -94,39 +88,29 @@ test('onboarding happy-path: passkey → username → deposit → vault-password
   // Wait for the download to start (the blob is triggered by downloadBackupBlob()).
   await downloadPromise
 
-  // ── Step 6: Confirm ───────────────────────────────────────────────────────
-  // ConfirmStep shows the tx hash and a "Continue to feed" button.
-  const txHashDisplay = page.locator('p[title]') // the <p title={txHash}> element
-  await expect(txHashDisplay).toBeVisible({ timeout: 10_000 })
-
-  // The displayed hash should be the short form of our mocked txHash.
-  await expect(txHashDisplay).toContainText('0xdeadbe')
-
-  // "Continue to feed" navigates to /.
-  const ctaBtn = page.locator('button', { hasText: /continue|feed|home/i })
-  await expect(ctaBtn).toBeVisible()
-  await ctaBtn.click()
-
-  // Should land on the home/feed page.
-  await expect(page).toHaveURL(/^\/(home|$|\?|en\/|#)/, { timeout: 10_000 })
+  // A successful auth response opens post-mint onboarding for this username.
+  const verified = page.waitForResponse(response => response.url().endsWith('/api/auth/verify'))
+  await page.getByRole('button', { name: 'Continue', exact: true }).click()
+  expect((await verified).status()).toBe(200)
+  await expect(page).toHaveURL(/\/welcome\/alice_test(?:[?#]|$)/)
 })
 
 // ---------------------------------------------------------------------------
 // Test 2 — Already mid-flow guard
 // ---------------------------------------------------------------------------
 
-test('onboarding mid-flow guard: revisiting /onboarding does not reset to step 1', async ({ page }) => {
+test('onboarding: reopening the invite starts with an empty username', async ({ page }) => {
   // Navigate to the onboarding page and advance past the first step.
   await page.goto(`/onboarding?code=${INVITE_CODE}`)
+  await page.getByRole('button', { name: /choose your username/i }).click()
 
-  // Fill the username and proceed to deposit step.
+  // Fill the username and proceed to the vault password step.
   await page.locator('input[type="text"]').first().fill('midflow_test')
-  await page.waitForTimeout(700)
   const nextBtn = page.locator('button', { hasText: /next/i })
   await expect(nextBtn).toBeEnabled({ timeout: 5_000 })
   await nextBtn.click()
 
-  // We are now on DepositStep. Navigate away and back.
+  // We are now on the vault password step. Navigate away and back.
   // React state is in-memory so navigating away and back resets it —
   // BUT if the component guards against replaying a duplicate mount (e.g.,
   // via a session-storage flag or URL ?step= param), the guard kicks in.
@@ -136,6 +120,7 @@ test('onboarding mid-flow guard: revisiting /onboarding does not reset to step 1
   // a future persistent-state change doesn't regress silently.
   await page.goto('/')
   await page.goto(`/onboarding?code=${INVITE_CODE}`)
+  await page.getByRole('button', { name: /choose your username/i }).click()
 
   // After a hard navigation back, the component starts fresh on 'username'.
   // This is the documented (and acceptable) current behaviour.

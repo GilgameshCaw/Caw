@@ -8,6 +8,7 @@
 import React from 'react'
 import { describe, it, expect, vi, beforeEach } from 'vitest'
 import { render, screen } from '@testing-library/react'
+import { MemoryRouter } from 'react-router-dom'
 import { IdentitySection } from './IdentitySection'
 
 // ─── Mocks ────────────────────────────────────────────────────────────────────
@@ -26,7 +27,8 @@ vi.mock('~/hooks/useWalletPopulation', () => ({
   }),
 }))
 
-vi.mock('wagmi', () => ({
+vi.mock('wagmi', async importOriginal => ({
+  ...await importOriginal<typeof import('wagmi')>(),
   useAccount: () => ({ address: WALLET_ADDR }),
   usePublicClient: () => null,
 }))
@@ -36,6 +38,14 @@ let mockQueryResult: { data: unknown; isLoading: boolean } = {
   data: { enrolled: [], pending: [], ecdsaFallbackAddress: undefined },
   isLoading: false,
 }
+
+vi.mock('~/hooks/useSmartEoaExecute', () => ({
+  useSmartEoaExecute: () => ({ execute: vi.fn(), account: undefined }),
+}))
+
+vi.mock('~/hooks/useSmartEoaManagement', () => ({
+  useSmartEoaManagement: () => ({ signManagement: vi.fn(), signManagementWithRecoveryKey: vi.fn() }),
+}))
 
 vi.mock('@tanstack/react-query', () => ({
   useQuery: vi.fn(() => ({ ...mockQueryResult, refetch: vi.fn() })),
@@ -70,7 +80,7 @@ vi.mock('./RemovePasskeyDialog', () => ({
 // ─── Helpers ──────────────────────────────────────────────────────────────────
 
 function renderSection() {
-  return render(<IdentitySection username="testuser" inMemoryPrivateKey={null} />)
+  return render(<IdentitySection username="testuser" inMemoryPrivateKey={null} />, { wrapper: MemoryRouter })
 }
 
 // ─── Tests ────────────────────────────────────────────────────────────────────

@@ -236,7 +236,7 @@ describe('useWalletPopulation', () => {
     localStorage.setItem('caw:passkey-credential-id:1', JSON.stringify('cred-1'))
     useTokenDataStore.setState({
       hasHydrated: true,
-      lastAddress: passkeyOwner,
+      lastAddress: popAOwner,
       activeTokenId: 7,
       tokensByAddress: {
         [passkeyOwner]: [{ tokenId: 1, owner: passkeyOwner, address: passkeyOwner, username: 'pk', withdrawable: 0n, ownerBalance: 0n, stakedAmount: 0n, cawonce: 0 }],
@@ -343,8 +343,8 @@ describe('useWalletPopulation', () => {
     localStorage.setItem('caw:passkey-credential-id:99', JSON.stringify('cred-p2'))
     useTokenDataStore.setState({
       hasHydrated: true,
-      // lastAddress still points at P1 (stale/global) — must not matter.
-      lastAddress: p1,
+      // Selecting the transferred profile switches the owner scope to P2.
+      lastAddress: p2,
       activeTokenId: 99,
       tokensByAddress: {
         [p1]: [{ tokenId: 1, owner: p1, address: p1, username: 'pk1', withdrawable: 0n, ownerBalance: 0n, stakedAmount: 0n, cawonce: 0 }],

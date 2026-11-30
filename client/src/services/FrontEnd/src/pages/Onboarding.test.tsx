@@ -16,11 +16,15 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
 import { render, screen, fireEvent, act } from '@testing-library/react'
 import React from 'react'
+import { MemoryRouter } from 'react-router-dom'
+import { WagmiProvider } from 'wagmi'
+import { wagmiConfig } from '~/config/wagmiConfig'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 
 // ─── Module mocks ─────────────────────────────────────────────────────────────
 
-vi.mock('wagmi', () => ({
+vi.mock('wagmi', async importOriginal => ({
+  ...await importOriginal<typeof import('wagmi')>(),
   useAccount: vi.fn(() => ({ address: undefined, isConnected: false })),
   usePublicClient: vi.fn(() => null),
   useReadContract: vi.fn(() => ({
@@ -28,6 +32,37 @@ vi.mock('wagmi', () => ({
     isLoading: false,
     error: null,
   })),
+}))
+
+vi.mock('~/components/identity/IdentitySigningProvider', () => ({
+  useIdentitySigning: () => ({ startSigning: vi.fn(), stopSigning: vi.fn() }),
+}))
+
+vi.mock('~/hooks/useSessionKey', async importOriginal => ({
+  ...await importOriginal<typeof import('~/hooks/useSessionKey')>(),
+  useNetworkTipTargetAsCAW: () => ({ tipCeilingCaw: undefined, tipCeilingFallbackCaw: 0n }),
+}))
+
+vi.mock('~/hooks/useXSignupVerification', () => {
+  const result = { ok: true, qualified: true, token: 'test-qualified-token' }
+  return { useXSignupVerification: () => ({ result, busy: false, start: vi.fn() }) }
+})
+
+vi.mock('~/utils/inAppBrowser', async importOriginal => ({
+  ...await importOriginal<typeof import('~/utils/inAppBrowser')>(),
+  evaluatePasskeyGate: vi.fn().mockResolvedValue({ blocked: false, messageKey: null }),
+}))
+
+const { giftCaw } = vi.hoisted(() => ({ giftCaw: { value: 10n ** 27n } }))
+
+vi.mock('~/api/client', async importOriginal => ({
+  ...await importOriginal<typeof import('~/api/client')>(),
+  apiFetch: vi.fn(async (url: string) => {
+    if (url.startsWith('/api/sponsor/code/')) {
+      return { valid: true, giftCaw: giftCaw.value.toString(), gasCaw: '0' }
+    }
+    return {}
+  }),
 }))
 
 vi.mock('~/hooks/useTheme', () => ({
@@ -41,15 +76,21 @@ vi.mock('~/i18n/I18nProvider', () => ({
   }),
 }))
 
-vi.mock('~/store/tokenDataStore', () => ({
-  usePriceStore: vi.fn(() => ({ priceMap: {} })),
+vi.mock('~/store/tokenDataStore', async importOriginal => ({
+  ...await importOriginal<typeof import('~/store/tokenDataStore')>(),
+  usePriceStore: Object.assign(
+    (selector: (state: { priceMap: Record<string, number> }) => unknown) => selector({ priceMap: {} }),
+    { getState: () => ({ priceMap: {} }) },
+  ),
 }))
 
-vi.mock('~/../../../abi/generated', () => ({
+vi.mock('~/../../../abi/generated', async importOriginal => ({
+  ...await importOriginal<typeof import('~/../../../abi/generated')>(),
   cawProfileMinterAbi: [],
 }))
 
-vi.mock('~/../../../abi/addresses', () => ({
+vi.mock('~/../../../abi/addresses', async importOriginal => ({
+  ...await importOriginal<typeof import('~/../../../abi/addresses')>(),
   CAW_NAMES_MINTER_ADDRESS: '0x0000000000000000000000000000000000000001',
 }))
 
@@ -109,7 +150,11 @@ function makeWrapper() {
     defaultOptions: { queries: { retry: false } },
   })
   return ({ children }: { children: React.ReactNode }) =>
-    React.createElement(QueryClientProvider, { client }, children)
+    <MemoryRouter initialEntries={['/onboarding?code=testinvitecode']}>
+      <WagmiProvider config={wagmiConfig}>
+        <QueryClientProvider client={client}>{children}</QueryClientProvider>
+      </WagmiProvider>
+    </MemoryRouter>
 }
 
 import * as wagmiMod from 'wagmi'
@@ -122,6 +167,7 @@ import Onboarding from './Onboarding'
 describe('Onboarding state machine', () => {
   beforeEach(() => {
     vi.clearAllMocks()
+    giftCaw.value = 10n ** 27n
     vi.useFakeTimers()
     // Default: username is available (idByUsername returns 0)
     mockUseReadContract.mockReturnValue({ data: 0, isLoading: false, error: null })
@@ -143,21 +189,10 @@ describe('Onboarding state machine', () => {
     })
   }
 
-  // Helper: navigate from username step to deposit step
-  async function navigateToDeposit() {
+  async function navigateToVault() {
     await typeUsernameAndFlush('alice')
     await act(async () => {
       fireEvent.click(screen.getByText('common.next'))
-    })
-  }
-
-  // Helper: navigate from username → deposit → vault-password
-  async function navigateToVault() {
-    await navigateToDeposit()
-    await act(async () => {
-      // Click the Next button on deposit (default 1M CAW is valid)
-      const nextBtns = screen.getAllByText('common.next')
-      fireEvent.click(nextBtns[0])
     })
   }
 
@@ -180,10 +215,10 @@ describe('Onboarding state machine', () => {
     expect(screen.getByText('onboarding.username.title')).toBeInTheDocument()
   })
 
-  it('username Next is disabled when availability is null (no check performed)', () => {
-    // useReadContract returns loading state so availability stays null
-    mockUseReadContract.mockReturnValue({ data: undefined, isLoading: true, error: null })
-    render(React.createElement(Onboarding), { wrapper: makeWrapper() })
+  it('username Next is disabled before entering a username', async () => {
+    await act(async () => {
+      render(React.createElement(Onboarding), { wrapper: makeWrapper() })
+    })
     const nextBtn = screen.getByText('common.next')
     expect(nextBtn).toBeDisabled()
   })
@@ -197,58 +232,21 @@ describe('Onboarding state machine', () => {
     expect(nextBtn).toBeDisabled()
   })
 
-  it('advances from username to deposit when availability is true', async () => {
+  it('advances from username to vault when the available name fits the gift', async () => {
     mockUseReadContract.mockReturnValue({ data: 0, isLoading: false, error: null })
     render(React.createElement(Onboarding), { wrapper: makeWrapper() })
     await typeUsernameAndFlush('alice')
     const nextBtn = screen.getByText('common.next')
     expect(nextBtn).not.toBeDisabled()
     await act(async () => { fireEvent.click(nextBtn) })
-    expect(screen.getByText('onboarding.deposit.title')).toBeInTheDocument()
-  })
-
-  it('deposit Next is disabled when amount is below minimum', async () => {
-    mockUseReadContract.mockReturnValue({ data: 0, isLoading: false, error: null })
-    render(React.createElement(Onboarding), { wrapper: makeWrapper() })
-    await navigateToDeposit()
-
-    // Find the text input (not the range slider) — both show 1000000 initially.
-    // The text input is inputMode="numeric", not type="range".
-    const allInputs = screen.getAllByDisplayValue('1000000')
-    const amountInput = allInputs.find(
-      (el): el is HTMLInputElement =>
-        el instanceof HTMLInputElement && el.type !== 'range'
-    )!
-    expect(amountInput).toBeDefined()
-
-    // Change to below-minimum — DON'T blur (blur snaps back to min).
-    // Validate disabled state while value is in-flight below minimum.
-    await act(async () => {
-      fireEvent.change(amountInput, { target: { value: '500000' } })
-    })
-
-    const nextBtns = screen.getAllByText('common.next')
-    expect(nextBtns[0]).toBeDisabled()
-  })
-
-  it('deposit Next is enabled when amount meets minimum', async () => {
-    mockUseReadContract.mockReturnValue({ data: 0, isLoading: false, error: null })
-    render(React.createElement(Onboarding), { wrapper: makeWrapper() })
-    await navigateToDeposit()
-
-    // Default initial value is 1M CAW (above minimum) — Next should be enabled
-    const nextBtns = screen.getAllByText('common.next')
-    expect(nextBtns[0]).not.toBeDisabled()
-  })
-
-  it('navigates deposit → vault-password step via Next', async () => {
-    mockUseReadContract.mockReturnValue({ data: 0, isLoading: false, error: null })
-    render(React.createElement(Onboarding), { wrapper: makeWrapper() })
-    await navigateToDeposit()
-    await act(async () => {
-      fireEvent.click(screen.getAllByText('common.next')[0])
-    })
     expect(screen.getByText('onboarding.vault.title')).toBeInTheDocument()
+  })
+
+  it('blocks a name that exceeds the sponsor gift', async () => {
+    giftCaw.value = 1n
+    render(React.createElement(Onboarding), { wrapper: makeWrapper() })
+    await typeUsernameAndFlush('alice')
+    expect(screen.getByText('common.next')).toBeDisabled()
   })
 
   it('vault Next is disabled when password is too short', async () => {
@@ -303,10 +301,10 @@ describe('Onboarding state machine', () => {
     expect(screen.getByText('onboarding.passkey.title')).toBeInTheDocument()
   })
 
-  it('back button on deposit returns to username step', async () => {
+  it('back button on vault returns to username step', async () => {
     mockUseReadContract.mockReturnValue({ data: 0, isLoading: false, error: null })
     render(React.createElement(Onboarding), { wrapper: makeWrapper() })
-    await navigateToDeposit()
+    await navigateToVault()
     await act(async () => {
       // Multiple back buttons exist (stepper chevron + step's own back btn); click the first
       fireEvent.click(screen.getAllByText('common.back')[0])
@@ -320,6 +318,7 @@ describe('Onboarding state machine', () => {
 describe('PasskeyStep', () => {
   beforeEach(() => {
     vi.clearAllMocks()
+    giftCaw.value = 10n ** 27n
     vi.useFakeTimers()
     mockUseReadContract.mockReturnValue({ data: 0, isLoading: false, error: null })
   })
@@ -339,8 +338,6 @@ describe('PasskeyStep', () => {
     })
     await act(async () => { fireEvent.click(screen.getByText('common.next')) })
 
-    // Deposit
-    await act(async () => { fireEvent.click(screen.getAllByText('common.next')[0]) })
 
     // Vault password
     await act(async () => {
@@ -360,7 +357,7 @@ describe('PasskeyStep', () => {
     expect(screen.getByText('onboarding.passkey.cta')).toBeInTheDocument()
   })
 
-  it('advances to backup step on successful passkey enrollment', async () => {
+  it('advances to account creation on successful passkey enrollment', async () => {
     const fakePubkey = {
       pubkeyX: '0xaabbcc' as `0x${string}`,
       pubkeyY: '0xddeeff' as `0x${string}`,
@@ -373,7 +370,7 @@ describe('PasskeyStep', () => {
       fireEvent.click(screen.getByText('onboarding.passkey.cta'))
     })
 
-    expect(screen.getByText('onboarding.backup.title')).toBeInTheDocument()
+    expect(screen.getByText('onboarding.create.title')).toBeInTheDocument()
   })
 
   it('shows error and retry button on passkey enrollment failure', async () => {
@@ -394,6 +391,7 @@ describe('PasskeyStep', () => {
 describe('CreateAccountStep error handling + backup → confirm flow', () => {
   beforeEach(() => {
     vi.clearAllMocks()
+    giftCaw.value = 10n ** 27n
     vi.useFakeTimers()
     mockUseReadContract.mockReturnValue({ data: 0, isLoading: false, error: null })
   })
@@ -420,6 +418,8 @@ describe('CreateAccountStep error handling + backup → confirm flow', () => {
     },
     ecdsaAddress: '0xabc123' as `0x${string}`,
     username: 'testuser',
+    depositAmountCAW: 0n,
+    signVerifyMessage: vi.fn().mockResolvedValue('0x1234'),
   }
 
   // #236 split the flow: the on-chain mint now lives in CreateAccountStep, and
@@ -436,8 +436,6 @@ describe('CreateAccountStep error handling + backup → confirm flow', () => {
       vi.advanceTimersByTime(600)
     })
     await act(async () => { fireEvent.click(screen.getByText('common.next')) })
-    // Deposit
-    await act(async () => { fireEvent.click(screen.getAllByText('common.next')[0]) })
     // Vault password
     await act(async () => {
       const pwInput = screen.getByPlaceholderText('onboarding.vault.password_placeholder')
@@ -462,7 +460,7 @@ describe('CreateAccountStep error handling + backup → confirm flow', () => {
     await act(async () => {
       fireEvent.click(screen.getByText('onboarding.create.cta_create'))
     })
-    expect(screen.getByText('onboarding.backup.title')).toBeInTheDocument()
+    expect(screen.getByText('onboarding.backup.ready_title')).toBeInTheDocument()
 
     // Download the recovery file, then finish → confirm step.
     await act(async () => {
@@ -500,7 +498,7 @@ describe('CreateAccountStep error handling + backup → confirm flow', () => {
       fireEvent.click(screen.getByText('onboarding.create.cta_create'))
     })
 
-    expect(screen.getByText('onboarding.backup.error_rate_limited')).toBeInTheDocument()
+    expect(screen.getByText(/onboarding\.backup\.error_rate_limited_detail/)).toBeInTheDocument()
     expect(screen.getByText('common.try_again')).toBeInTheDocument()
   })
 
@@ -552,6 +550,7 @@ const mockUseWalletPopulation = walletPopMod.useWalletPopulation as ReturnType<t
 describe('useSponsorDeposit population switch', () => {
   beforeEach(() => {
     vi.clearAllMocks()
+    giftCaw.value = 10n ** 27n
     ;(wagmiMod.usePublicClient as ReturnType<typeof vi.fn>).mockReturnValue(null)
     mockGetSponsorApiClient.mockReturnValue({
       sponsorDeposit: vi.fn().mockResolvedValue({ txHash: '0xabc' }),
@@ -611,6 +610,7 @@ describe('useSponsorDeposit population switch', () => {
 describe('useSponsorAuthenticate population switch', () => {
   beforeEach(() => {
     vi.clearAllMocks()
+    giftCaw.value = 10n ** 27n
     ;(wagmiMod.usePublicClient as ReturnType<typeof vi.fn>).mockReturnValue(null)
     mockGetSponsorApiClient.mockReturnValue({
       sponsorAuthenticate: vi.fn().mockResolvedValue({ txHash: '0xabc' }),

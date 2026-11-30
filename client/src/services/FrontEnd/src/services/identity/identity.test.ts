@@ -30,6 +30,7 @@ import { encryptBackupBlob, decryptBackupBlob, validateBackupBlobShape } from '.
 import { loadBackupBlobFromFile } from './cloudBackup'
 import { signAuthorizationTuple } from './eip7702'
 import { bootstrapNewUser } from './bootstrap'
+import { buildMintDepositPermitDigest } from './eip712Permits'
 
 // ─── argon2-browser mock ──────────────────────────────────────────────────────
 //
@@ -443,7 +444,9 @@ describe('bootstrapNewUser', () => {
       rpcProvider: stubRpc,
       passkeySigner: stubPasskeySigner,
       sponsorApi: stubSponsorApi,
-      permitDigest: `0x${'ff'.repeat(32)}` as `0x${string}`,
+      minterAddress: '0x1234567890123456789012345678901234567891',
+      permitNonce: 9n,
+      lzTokenAmount: 0n,
     })
 
     expect(result.txHash).toBe('0xdeadbeef')
@@ -479,7 +482,7 @@ describe('bootstrapNewUser', () => {
       getTransactionCount: vi.fn().mockResolvedValue(FAKE_NONCE),
     }
 
-    await bootstrapNewUser({
+    const result = await bootstrapNewUser({
       vaultPassword: 'pw!1234567',
       username: 'alice',
       depositAmountCAW: 1_000_000n,
@@ -491,7 +494,9 @@ describe('bootstrapNewUser', () => {
       rpcProvider: stubRpc,
       passkeySigner: stubPasskeySigner,
       sponsorApi: stubSponsorApi,
-      permitDigest: `0x${'ee'.repeat(32)}` as `0x${string}`,
+      minterAddress: '0x1234567890123456789012345678901234567891',
+      permitNonce: 9n,
+      lzTokenAmount: 0n,
     })
 
     expect(stubRpc.getChainId).toHaveBeenCalled()
@@ -499,6 +504,25 @@ describe('bootstrapNewUser', () => {
 
     // The submitted authTupleSignature must carry the RPC-read chainId.
     const submitted = capturedParams[0] as { authTupleSignature: { chainId: number } }
-    expect(submitted.authTupleSignature.chainId).toBe(FAKE_CHAIN_ID)
+    expect(submitted.authTupleSignature).toMatchObject({ chainId: FAKE_CHAIN_ID, nonce: FAKE_NONCE })
+    const expectedDigest = buildMintDepositPermitDigest({
+      minterAddress: '0x1234567890123456789012345678901234567891',
+      chainId: FAKE_CHAIN_ID,
+      networkId: 1,
+      recipient: result.ecdsaAddress,
+      username: 'alice',
+      depositAmount: 1_000_000n,
+      lzDestId: 40245,
+      lzTokenAmount: 0n,
+      nonce: 9n,
+      kycLevel: 0,
+      sponsorTokenId: 0,
+      repayAmount: 0n,
+    })
+    expect(stubPasskeySigner.mock.calls[0][0]).toBe(expectedDigest)
+    expect(submitted).toMatchObject({
+      ecdsaFallbackAddr: result.ecdsaAddress,
+      permitSig: `0x${'cc'.repeat(112)}`,
+    })
   })
 })

@@ -14,6 +14,7 @@
  */
 
 import type { CDPSession, Page } from '@playwright/test'
+import { decodeFunctionData, encodeFunctionResult, parseAbi, type Hex } from 'viem'
 
 // ────────────────────────────────────────────────────────────────────────────
 // Types
@@ -76,8 +77,15 @@ export async function installVirtualAuthenticator(
  *   POST /api/rpc/l2 (eth_getTransactionReceipt) → { status: 1 }
  */
 export async function mockOnboardingRoutes(page: Page): Promise<void> {
+  await page.route('**/api/sponsor/code/*', route => route.fulfill({
+    json: { valid: true, giftCaw: (10n ** 27n).toString(), gasCaw: '0' },
+  }))
+
+  let mintedOwner: string | undefined
+
   // Sponsor bootstrap: return a fake txHash immediately.
   await page.route('**/api/sponsor/bootstrap', async route => {
+    mintedOwner = route.request().postDataJSON().ecdsaFallbackAddr
     await route.fulfill({
       status: 200,
       contentType: 'application/json',
@@ -87,65 +95,54 @@ export async function mockOnboardingRoutes(page: Page): Promise<void> {
     })
   })
 
-  // eth_call for idByUsername: return 0 (username is available).
-  // The RPC proxy lives at /api/rpc/l1 or VITE_API_HOST/api/rpc/l1.
-  // wagmi's useReadContract hits /api/rpc/l1 via the configured transport.
-  // We match on the method name inside the body.
-  await page.route('**/api/rpc/l1', async route => {
-    const body = route.request().postDataJSON() as Record<string, unknown>
-    if (body.method === 'eth_call') {
-      // idByUsername returns uint32 — 0 means available.
-      await route.fulfill({
-        status: 200,
-        contentType: 'application/json',
-        body: JSON.stringify({
-          jsonrpc: '2.0',
-          id: body.id,
-          result:
-            '0x0000000000000000000000000000000000000000000000000000000000000000',
-        }),
-      })
-    } else {
-      // Let other L1 calls through (or default them to a noop).
-      await route.fulfill({
-        status: 200,
-        contentType: 'application/json',
-        body: JSON.stringify({ jsonrpc: '2.0', id: body.id, result: '0x1' }),
-      })
-    }
-  })
-
-  // L2 receipt: confirmed.
-  await page.route('**/api/rpc/l2', async route => {
-    const body = route.request().postDataJSON() as Record<string, unknown>
+  await page.route('**/api/auth/verify', async route => {
+    if (!mintedOwner) throw new Error('Wallet verification ran before the sponsor mint')
     await route.fulfill({
-      status: 200,
-      contentType: 'application/json',
-      body: JSON.stringify({
-        jsonrpc: '2.0',
-        id: body.id,
-        result: {
-          transactionHash:
-            '0xdeadbeef1234567890abcdef1234567890abcdef1234567890abcdef12345678',
-          status: '0x1',
-          blockNumber: '0x100',
-        },
-      }),
+      json: {
+        sessionToken: 'playwright-test-session',
+        authorizedTokenIds: [42],
+        authorizedAddresses: [mintedOwner],
+        recoveredAddress: mintedOwner,
+        recoveredTokenIds: [42],
+        expiresAt: Date.now() + 60_000,
+      },
     })
   })
 
-  // chainId reads (wagmi pre-flight).
-  await page.route('**/api/rpc/**', async route => {
-    const body = route.request().postDataJSON() as Record<string, unknown>
-    if (body.method === 'eth_chainId') {
-      await route.fulfill({
-        status: 200,
-        contentType: 'application/json',
-        body: JSON.stringify({ jsonrpc: '2.0', id: body.id, result: '0xaa36a7' }), // Sepolia
-      })
-    } else {
-      await route.continue()
+  const zeroWord = `0x${'0'.repeat(64)}` as Hex
+  await mockChainRpc(page, 'l1', zeroWord)
+  await mockChainRpc(page, 'l2', zeroWord)
+}
+
+const multicallAbi = parseAbi([
+  'function aggregate3((address target, bool allowFailure, bytes callData)[] calls) payable returns ((bool success, bytes returnData)[] returnData)',
+])
+
+export async function mockChainRpc(page: Page, chain: 'l1' | 'l2', callResult: Hex): Promise<void> {
+  await page.route(`**/api/rpc/${chain}`, async route => {
+    type RpcRequest = { id: number; method: string; params?: [{ data?: Hex }] }
+    const body = route.request().postDataJSON() as RpcRequest | RpcRequest[]
+    const response = ({ id, method, params }: RpcRequest) => {
+      const rpc = { jsonrpc: '2.0', id }
+      switch (method) {
+        case 'eth_call': {
+          const data = params?.[0]?.data
+          if (!data?.startsWith('0x82ad56cb')) return { ...rpc, result: callResult }
+          const { args: [calls] } = decodeFunctionData({ abi: multicallAbi, data })
+          const result = encodeFunctionResult({
+            abi: multicallAbi,
+            functionName: 'aggregate3',
+            result: calls.map(() => ({ success: true, returnData: callResult })),
+          })
+          return { ...rpc, result }
+        }
+        case 'eth_chainId': return { ...rpc, result: chain === 'l1' ? '0xaa36a7' : '0x14a34' }
+        case 'eth_getTransactionCount': return { ...rpc, result: '0x0' }
+        case 'eth_getBlockNumber': return { ...rpc, result: '0x100' }
+        default: return { ...rpc, error: { code: -32601, message: `Unhandled test RPC ${method}` } }
+      }
     }
+    await route.fulfill({ json: Array.isArray(body) ? body.map(response) : response(body) })
   })
 }
 
@@ -174,7 +171,7 @@ export async function buildValidBackupBlob(password: string): Promise<string> {
     ['deriveKey'],
   )
   const aesKey = await crypto.subtle.deriveKey(
-    { name: 'PBKDF2', salt, iterations: 600_000, hash: 'SHA-256' },
+    { name: 'PBKDF2', salt, iterations: 600_000, hash: 'SHA-512' },
     keyMaterial,
     { name: 'AES-GCM', length: 256 },
     false,
@@ -192,14 +189,14 @@ export async function buildValidBackupBlob(password: string): Promise<string> {
   const bytesToHex = (b: Uint8Array): string =>
     '0x' + Array.from(b).map(x => x.toString(16).padStart(2, '0')).join('')
 
-  // pubkeyAddress is not validated by validateBackupBlobShape beyond startsWith('0x')
+  // This is the address derived from the deterministic private key above.
   const blob = {
     version: 1,
     argon2: { memorySize: 0, iterations: 600_000, parallelism: 1 },
     salt: bytesToHex(salt),
     iv: bytesToHex(iv),
     ciphertext: bytesToHex(new Uint8Array(ciphertextBuffer)),
-    pubkeyAddress: '0xd8dA6BF26964aF9D7eEd9e03E53415D37aA96045',
+    pubkeyAddress: '0x17c5185167401eD00cF5F5b2fc97D9BBfDb7D025',
   }
   return JSON.stringify(blob)
 }

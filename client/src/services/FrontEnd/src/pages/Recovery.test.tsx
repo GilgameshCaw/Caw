@@ -28,6 +28,15 @@ vi.mock('react-router-dom', async () => {
   }
 })
 
+vi.mock('~/hooks/useVerifyWallet', () => ({
+  useVerifyWallet: () => ({ verify: vi.fn() }),
+}))
+
+vi.mock('@wagmi/core', async importOriginal => ({
+  ...await importOriginal<typeof import('@wagmi/core')>(),
+  readContract: vi.fn().mockResolvedValue([{ tokenId: 1n }]),
+}))
+
 vi.mock('~/hooks/useTheme', () => ({
   useTheme: vi.fn(() => ({ isDark: true })),
 }))
