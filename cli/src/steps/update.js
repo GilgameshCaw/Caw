@@ -905,37 +905,88 @@ export async function buildFrontend(installDir) {
   })
 }
 
+function detectApiPort(installDir) {
+  const configPath = path.join(installDir, 'client', 'config.json')
+  if (!fs.existsSync(configPath)) return null
+  const services = JSON.parse(fs.readFileSync(configPath, 'utf8'))
+  const api = services.find(service => service.service === 'Api')
+  if (!api) return null
+  const port = api.config?.port ?? 4000
+  if (!Number.isInteger(port) || port < 1 || port > 65535) {
+    throw new Error('Invalid API port in client/config.json')
+  }
+  return port
+}
+
+async function waitForApi(port) {
+  const deadline = performance.now() + 30_000
+  const origin = `http://127.0.0.1:${port}`
+  let endpoint = '/api/ready'
+  let lastResult = 'no response'
+
+  while (performance.now() < deadline) {
+    try {
+      const timeout = Math.max(1, Math.ceil(Math.min(2500, deadline - performance.now())))
+      const response = await fetch(origin + endpoint, {
+        redirect: 'manual',
+        signal: AbortSignal.timeout(timeout),
+      })
+      await response.body?.cancel()
+      if (response.status === 200) return endpoint
+      lastResult = `HTTP ${response.status}`
+      // Older API builds only expose the liveness endpoint.
+      if (endpoint === '/api/ready' && response.status === 404) {
+        endpoint = '/api/health'
+        continue
+      }
+    } catch (e) {
+      lastResult = e.name === 'TimeoutError' ? 'request timed out' : 'connection failed'
+    }
+    const remaining = deadline - performance.now()
+    if (remaining > 0) await new Promise(r => setTimeout(r, Math.min(250, remaining)))
+  }
+
+  throw new Error(`API ${endpoint} did not return HTTP 200 within 30 seconds (last probe: ${lastResult})`)
+}
+
 /**
- * Phase 6: pm2 restart with health check. We restart, wait 3 seconds,
- * then check the process is `online` and the restart counter didn't
- * jump (indicating a crash loop). Failure dumps the last 30 lines of
- * pm2 log so the operator sees why immediately.
+ * Restart PM2 and check for a crash loop. API installs must also start
+ * answering requests before the update is reported as complete.
  */
-export async function restartAndVerify(appName) {
+export async function restartAndVerify(appName, apiPort = null) {
   const before = pm2State(appName)
   const sp = ora(`Restarting ${appName}...`).start()
-  try {
-    runCapture(`pm2 restart ${appName} --update-env`, { stdio: 'pipe' })
-    sp.text = 'Restart issued — waiting 3s for health check...'
-    await new Promise(r => setTimeout(r, 3000))
+  const verifyProcess = () => {
     const after = pm2State(appName)
-    if (after.status !== 'online') {
-      sp.fail(`Process ${appName} is ${after.status} after restart`)
-      dumpRecentLogs(appName)
-      throw new Error('Restart failed: process not online')
+    if (after?.status !== 'online') {
+      throw new Error(`Process ${appName} is ${after?.status ?? 'missing'} after restart`)
     }
     if (before && after.restarts > before.restarts + 1) {
-      // +1 for the restart we just issued; >+1 means it's looping.
-      sp.fail(`Process ${appName} appears to be in a restart loop`)
-      dumpRecentLogs(appName)
-      throw new Error('Restart loop detected')
+      throw new Error(`Process ${appName} appears to be in a restart loop`)
     }
-    sp.succeed(`${appName} restarted cleanly`)
+  }
+
+  try {
+    runCapture(`pm2 restart ${appName} --update-env`, { stdio: 'pipe' })
+    sp.text = 'Restart issued — waiting 3s to check PM2...'
+    await new Promise(r => setTimeout(r, 3000))
+    verifyProcess()
+
+    if (apiPort !== null) {
+      sp.text = `Waiting for the API on port ${apiPort}...`
+      const endpoint = await waitForApi(apiPort)
+      verifyProcess()
+      sp.succeed(`${appName} restarted cleanly (API ${endpoint} returned HTTP 200)`)
+    } else {
+      sp.succeed(`${appName} restarted cleanly`)
+    }
   } catch (e) {
     sp.fail(`Restart failed: ${e.message?.split('\n')[0]}`)
+    dumpRecentLogs(appName)
     throw e
   }
 }
+
 
 function pm2State(appName) {
   try {
@@ -1188,7 +1239,7 @@ export async function runUpdate(installDir, opts = {}) {
   }
 
   if (appName && !opts.skipRestart) {
-    await restartAndVerify(appName)
+    await restartAndVerify(appName, detectApiPort(installDir))
   }
 
   // Re-establish the /usr/local/bin/caw symlink. Bootstraps operators who
