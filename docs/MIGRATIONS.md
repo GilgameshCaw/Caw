@@ -51,11 +51,32 @@ psql "$(grep ^DATABASE_URL= client/.env | cut -d= -f2-)" \
 
 # 3. Repeat for any other migration the verifier flagged.
 
-# 4. Re-run the update. The verifier should pass and pm2 will restart.
-caw update
+# 4. Re-run the update, then confirm the API comes back online.
+sudo caw update
 ```
 
 If you have many missing columns spread across several migrations, the simplest brute force is to rerun every migration's `migration.sql` in order — they're all safe to replay.
+
+### Retry when the code is already current
+
+An update can pull the new Git revision and then stop at schema verification.
+After you apply the missing SQL, a plain `caw update` can report
+`Already at latest` and exit before schema verification or the PM2 restart.
+If it does, set `API_BASE_URL` to the node's API address and rerun the
+post-pull steps.
+
+```bash
+sudo caw update --rebuild
+sudo caw status
+curl -fsS -w '\nHTTP %{http_code}\n' "$API_BASE_URL/api/health"
+```
+
+`--rebuild` reruns dependency installation, Prisma generation, and the
+frontend build as part of the update. Check that the schema verifier passes,
+PM2 shows the API online, and the health check returns HTTP 200. Set
+`API_BASE_URL` to the node's API address, and confirm that an existing post
+or profile is still readable.
+
 
 ### Escape hatch (use sparingly)
 
