@@ -1,3 +1,4 @@
+import type { Caw } from '@prisma/client'
 import { prisma } from '../../prismaClient'
 import { ethers, JsonRpcProvider, WebSocketProvider, Contract } from 'ethers'
 import { makeJsonRpcProvider, makeWebSocketProvider, getL2HttpRpcUrl } from '../../utils/rpcProvider'
@@ -423,13 +424,50 @@ async function cleanupPendingReplies() {
   }
 }
 
+async function failPendingCaw(
+  caw: Pick<Caw, 'id' | 'userId' | 'action' | 'originalCawId'>,
+  removeReply: boolean,
+): Promise<void> {
+  await prisma.$transaction(async tx => {
+    // Only the sweep that moves the post out of PENDING owns the rollback.
+    const claimed = await tx.caw.updateMany({
+      where: { id: caw.id, status: 'PENDING' },
+      data: { status: 'FAILED' },
+    })
+    if (claimed.count === 0) return
+
+    const ownReply = caw.originalCawId != null
+      ? await tx.reply.findFirst({
+          where: { cawId: caw.originalCawId, replyCawId: caw.id },
+          select: { id: true },
+        })
+      : null
+    await countManager.onStatusChanged(tx, 'caw', caw.id, 'PENDING', 'FAILED', {
+      userId: caw.userId, action: caw.action, originalCawId: null, isReply: ownReply != null,
+    })
+
+    // For quotes and recaws the existing recomputation counts confirmed rows.
+    if (caw.originalCawId && (caw.action === 'RECAW' || (caw.action === 'CAW' && !ownReply))) {
+      await countManager.recomputeParentRecawCount(tx, caw.originalCawId)
+    }
+
+    // Only the stale-post sweep removes the Reply row, as before.
+    if (!removeReply) return
+    const reply = await tx.reply.findFirst({ where: { replyCawId: caw.id } })
+    if (!reply) return
+    await tx.reply.delete({ where: { id: reply.id } })
+    const commentCount = await tx.reply.count({ where: { cawId: reply.cawId, pending: false } })
+    await tx.caw.update({ where: { id: reply.cawId }, data: { commentCount } })
+  })
+}
+
 /**
  * Clean up stale pending caws (posts)
  * - If a caw has been PENDING for 5+ minutes, check if the action exists on-chain
  * - If action exists, mark as SUCCESS
  * - If action doesn't exist and it's been > 30 minutes, mark as FAILED
  */
-async function cleanupPendingCaws() {
+export async function cleanupPendingCaws() {
   logger.log('Cleaning up stale pending caws...')
 
   try {
@@ -510,47 +548,7 @@ async function cleanupPendingCaws() {
             // No action found after 30 minutes, mark as FAILED
             logger.log(` Marking caw ${pendingCaw.id} as FAILED (pending > 30 min, user ${pendingCaw.userId}, cawonce: ${pendingCaw.cawonce})`)
 
-            await prisma.caw.update({
-              where: { id: pendingCaw.id },
-              data: { status: 'FAILED' }
-            })
-
-            // If this was a recaw, decrement the parent's recawCount
-            if (pendingCaw.action === 'RECAW' && pendingCaw.originalCawId) {
-              try {
-                const actualRecawCount = await prisma.caw.count({
-                  where: {
-                    originalCawId: pendingCaw.originalCawId,
-                    action: 'RECAW',
-                    status: 'SUCCESS'
-                  }
-                })
-                await prisma.caw.update({
-                  where: { id: pendingCaw.originalCawId },
-                  data: { recawCount: actualRecawCount }
-                })
-                logger.log(` Updated parent caw ${pendingCaw.originalCawId} recawCount to ${actualRecawCount}`)
-              } catch (err) {
-                logger.error(` Failed to update recawCount for parent caw ${pendingCaw.originalCawId}:`, err)
-              }
-            }
-
-            // Also clean up any reply records pointing to this caw as a reply
-            const replyRecord = await prisma.reply.findFirst({
-              where: { replyCawId: pendingCaw.id }
-            })
-            if (replyRecord) {
-              await prisma.reply.delete({ where: { id: replyRecord.id } })
-
-              const actualReplyCount = await prisma.reply.count({
-                where: { cawId: replyRecord.cawId, pending: false }
-              })
-              await prisma.caw.update({
-                where: { id: replyRecord.cawId },
-                data: { commentCount: actualReplyCount }
-              })
-              logger.log(` Cleaned up reply record for failed caw, updated parent comment count`)
-            }
+            await failPendingCaw(pendingCaw, true)
           } else {
             logger.log(` Caw still pending (${Math.floor((Date.now() - pendingCaw.createdAt.getTime()) / 60000)} minutes): caw ${pendingCaw.id} user ${pendingCaw.userId}`)
           }
@@ -574,7 +572,7 @@ const FAILED_TXQUEUE_MAX_PER_TICK = 500
  * - For CAW actions, mark the associated caw as FAILED
  * - For LIKE actions, remove the pending like
  */
-async function cleanupFailedTxQueue() {
+export async function cleanupFailedTxQueue() {
   logger.log('Cleaning up failed txqueue records...')
 
   try {
@@ -614,32 +612,7 @@ async function cleanupFailedTxQueue() {
             where: { userId: data.senderId, cawonce: data.cawonce, status: 'PENDING' }
           })
 
-          await prisma.caw.updateMany({
-            where: {
-              userId: data.senderId,
-              cawonce: data.cawonce,
-              status: 'PENDING' // Only update if still pending
-            },
-            data: {
-              status: 'FAILED'
-            }
-          })
-
-          // Decrement recawCount on parent if this was a pending recaw
-          if (pendingCaw && pendingCaw.action === 'RECAW' && pendingCaw.originalCawId) {
-            try {
-              const actualRecawCount = await prisma.caw.count({
-                where: { originalCawId: pendingCaw.originalCawId, action: 'RECAW', status: 'SUCCESS' }
-              })
-              await prisma.caw.update({
-                where: { id: pendingCaw.originalCawId },
-                data: { recawCount: actualRecawCount }
-              })
-              logger.log(` Updated parent caw ${pendingCaw.originalCawId} recawCount to ${actualRecawCount}`)
-            } catch (err) {
-              logger.error(` Failed to update recawCount:`, err)
-            }
-          }
+          if (pendingCaw) await failPendingCaw(pendingCaw, false)
         } else if (data.actionType === 1 || data.actionType === 'like') {
           // Note: like rollback is owned by markTxQueueFailed → cleanupOptimisticRows.
           // A second pass here used to race with confirmed-between-sweeps Likes
