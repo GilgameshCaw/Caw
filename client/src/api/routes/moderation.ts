@@ -14,32 +14,114 @@
 import { Router } from 'express'
 import { prisma } from '../../prismaClient'
 import { requireModerator } from '../middleware/auth'
+import { countManager } from '../../services/CountManager'
+import { recomputePinnedCount } from '../../utils/pinnedCount'
 
 const router = Router()
 
+const MAX_INT4 = 2_147_483_647
+
+function parsePositiveIntId(raw: string): number | null {
+  if (!/^\d+$/.test(raw)) return null
+  const id = Number(raw)
+  if (!Number.isSafeInteger(id) || id <= 0 || id > MAX_INT4) return null
+  return id
+}
+
 /**
  * POST /api/moderation/caws/:id/hide
- * Hide a caw. Idempotent — re-hiding an already-HIDDEN caw is a no-op
- * but still writes an audit row (so we have evidence the moderator
- * looked at it again).
+ * Hide a caw. Idempotent for caws already hidden by a moderator — re-hiding
+ * a moderator-hidden caw is a no-op on status/counts but still writes an audit
+ * row. Refuses non-SUCCESS caws (PENDING/FAILED) and author-deleted caws so
+ * a subsequent unhide cannot promote unconfirmed posts or resurrect an
+ * author's own deletion.
  */
 router.post('/caws/:id/hide', requireModerator, async (req, res) => {
   try {
-    const id = parseInt(req.params.id, 10)
-    if (!Number.isFinite(id) || id <= 0) {
+    const id = parsePositiveIntId(req.params.id)
+    if (id === null) {
       return res.status(400).json({ error: 'Invalid caw id' })
     }
     const reason = typeof req.body?.reason === 'string' ? req.body.reason.slice(0, 500) : null
 
     const caw = await prisma.caw.findUnique({
       where: { id },
-      select: { id: true, userId: true, status: true },
+      select: { id: true, userId: true, status: true, action: true },
     })
     if (!caw) return res.status(404).json({ error: 'Caw not found' })
 
+    if (caw.status === 'HIDDEN') {
+      // Only allow idempotent re-hide if a moderator hid this caw. Writing a
+      // hide_caw row for an author-deleted caw would later allow /unhide to
+      // resurrect the author's own deletion. Acquire a row-level lock on the
+      // Caw row first via conditional updateMany so concurrent /unhide calls
+      // serialize on the same row under PostgreSQL Read Committed isolation.
+      const rehid = await prisma.$transaction(async (tx) => {
+        const locked = await tx.caw.updateMany({
+          where: { id, status: 'HIDDEN' },
+          data: { status: 'HIDDEN' },
+        })
+        if (locked.count === 0) return 'changed' as const
+
+        const lastAction = await tx.moderatorAction.findFirst({
+          where: { targetCawId: id, type: { in: ['hide_caw', 'unhide_caw'] } },
+          orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
+          select: { type: true },
+        })
+        if (lastAction?.type !== 'hide_caw') return 'author_hidden' as const
+
+        await tx.moderatorAction.create({
+          data: {
+            actorTokenId: req.moderatorActorTokenId ?? null,
+            type: 'hide_caw',
+            targetCawId: id,
+            targetUserId: caw.userId,
+            reason,
+          },
+        })
+        return 'ok' as const
+      })
+
+      if (rehid === 'author_hidden') {
+        return res.status(409).json({ error: 'Caw was already hidden by its author' })
+      }
+      if (rehid === 'changed') {
+        return res.status(409).json({ error: 'Caw status changed concurrently' })
+      }
+      return res.json({ success: true })
+    }
+
+    if (caw.status !== 'SUCCESS') {
+      return res.status(409).json({ error: `Cannot hide caw with status ${caw.status}` })
+    }
+
     // Callback form — see admin-users.ts for why we don't use the array form.
-    await prisma.$transaction(async (tx) => {
-      await tx.caw.update({ where: { id }, data: { status: 'HIDDEN' } })
+    const transitioned = await prisma.$transaction(async (tx) => {
+      const updated = await tx.caw.updateMany({
+        where: { id, status: 'SUCCESS' },
+        data: { status: 'HIDDEN' },
+      })
+      if (updated.count === 0) return false
+
+      // Release any profile pin slot for this caw (same as on-chain handleHideAction)
+      // so the author's 3/3 pin cap isn't deadlocked on an invisible post.
+      const deletedPin = await tx.pinnedCaw.deleteMany({
+        where: { userId: caw.userId, cawId: id },
+      })
+      if (deletedPin.count > 0) {
+        await recomputePinnedCount(tx, caw.userId)
+      }
+
+      const isReply = (await tx.reply.findFirst({
+        where: { replyCawId: id },
+        select: { id: true },
+      })) !== null
+      await countManager.onCawHidden(tx, {
+        userId: caw.userId,
+        action: caw.action,
+        isReply,
+      })
+
       await tx.moderatorAction.create({
         data: {
           actorTokenId: req.moderatorActorTokenId ?? null,
@@ -49,7 +131,12 @@ router.post('/caws/:id/hide', requireModerator, async (req, res) => {
           reason,
         },
       })
+      return true
     })
+
+    if (!transitioned) {
+      return res.status(409).json({ error: 'Caw status changed concurrently' })
+    }
 
     return res.json({ success: true })
   } catch (err: any) {
@@ -63,46 +150,92 @@ router.post('/caws/:id/hide', requireModerator, async (req, res) => {
  * Reverse a previous hide. Doesn't restore the caw if it was hidden by
  * the author themselves on-chain (those flow through ActionProcessor
  * and we don't want to silently re-publish someone's deleted post).
- * We only unhide caws whose most-recent ModeratorAction is hide_caw.
+ * We only unhide HIDDEN caws whose most-recent ModeratorAction is hide_caw.
  */
 router.post('/caws/:id/unhide', requireModerator, async (req, res) => {
   try {
-    const id = parseInt(req.params.id, 10)
-    if (!Number.isFinite(id) || id <= 0) {
+    const id = parsePositiveIntId(req.params.id)
+    if (id === null) {
       return res.status(400).json({ error: 'Invalid caw id' })
     }
     const reason = typeof req.body?.reason === 'string' ? req.body.reason.slice(0, 500) : null
 
     const caw = await prisma.caw.findUnique({
       where: { id },
-      select: { id: true, userId: true, status: true },
+      select: { id: true, userId: true, status: true, action: true },
     })
     if (!caw) return res.status(404).json({ error: 'Caw not found' })
 
-    // Only proceed if the caw was hidden by a moderator (last action of
-    // either type for this caw is hide_caw). Otherwise this is the
-    // author's own delete — leave it alone.
-    const lastAction = await prisma.moderatorAction.findFirst({
-      where: { targetCawId: id, type: { in: ['hide_caw', 'unhide_caw'] } },
-      orderBy: { createdAt: 'desc' },
-      select: { type: true },
-    })
-    if (lastAction?.type !== 'hide_caw') {
-      return res.status(409).json({ error: 'Caw was not hidden by a moderator; refusing to unhide' })
+    if (caw.status !== 'HIDDEN') {
+      return res.status(409).json({ error: `Cannot unhide caw with status ${caw.status}` })
     }
 
-    await prisma.$transaction(async (tx) => {
-      await tx.caw.update({ where: { id }, data: { status: 'SUCCESS' } })
-      await tx.moderatorAction.create({
-        data: {
-          actorTokenId: req.moderatorActorTokenId ?? null,
-          type: 'unhide_caw',
-          targetCawId: id,
-          targetUserId: caw.userId,
-          reason,
-        },
+    class NotModHiddenError extends Error {}
+
+    let result: 'ok' | 'changed' | 'not_mod_hidden'
+    try {
+      result = await prisma.$transaction(async (tx) => {
+        // Acquire a row-level lock on the Caw row first via conditional
+        // updateMany so concurrent /hide or /unhide calls serialize on the
+        // same row under PostgreSQL Read Committed isolation, then verify
+        // lastAction and roll back if this caw was not hidden by a moderator.
+        const updated = await tx.caw.updateMany({
+          where: { id, status: 'HIDDEN' },
+          data: { status: 'SUCCESS' },
+        })
+        if (updated.count === 0) return 'changed' as const
+
+        const lastAction = await tx.moderatorAction.findFirst({
+          where: { targetCawId: id, type: { in: ['hide_caw', 'unhide_caw'] } },
+          orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
+          select: { type: true },
+        })
+        if (lastAction?.type !== 'hide_caw') {
+          throw new NotModHiddenError()
+        }
+
+        // Mirror countManager.onCawHidden in reverse: only top-level posts and
+        // quotes (action !== 'RECAW' and not a reply) decremented user.cawCount.
+        // Profile pins removed on hide are intentionally NOT restored here; the
+        // author can re-pin if they still want the post pinned.
+        if (caw.action !== 'RECAW') {
+          const isReply = (await tx.reply.findFirst({
+            where: { replyCawId: id },
+            select: { id: true },
+          })) !== null
+          if (!isReply) {
+            await tx.user.updateMany({
+              where: { tokenId: caw.userId },
+              data: { cawCount: { increment: 1 } },
+            })
+          }
+        }
+
+        await tx.moderatorAction.create({
+          data: {
+            actorTokenId: req.moderatorActorTokenId ?? null,
+            type: 'unhide_caw',
+            targetCawId: id,
+            targetUserId: caw.userId,
+            reason,
+          },
+        })
+        return 'ok' as const
       })
-    })
+    } catch (txErr) {
+      if (txErr instanceof NotModHiddenError) {
+        result = 'not_mod_hidden'
+      } else {
+        throw txErr
+      }
+    }
+
+    if (result === 'not_mod_hidden') {
+      return res.status(409).json({ error: 'Caw was not hidden by a moderator; refusing to unhide' })
+    }
+    if (result === 'changed') {
+      return res.status(409).json({ error: 'Caw status changed concurrently' })
+    }
 
     return res.json({ success: true })
   } catch (err: any) {
