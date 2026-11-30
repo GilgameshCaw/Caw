@@ -182,32 +182,26 @@ function runCapture(cmd, opts = {}) {
 }
 
 /**
- * Run a command as the install user (caw) when the CLI itself is running
- * as root. Idempotent for cases where pm2 / nginx / system files need
- * root but git / yarn / prisma should run unprivileged.
- *
- * SUDO_USER tells us who originally ran sudo. If we're running as root and
- * SUDO_USER is set, drop to that user via `sudo -u`. Otherwise just exec.
- *
- * Why the explicit HOME=: `-E` preserves root's HOME (e.g. /root), and
- * yarn then tries to read /root/.config/yarn as the unprivileged user
- * and fails with EACCES. Look up the target user's real home via getent
- * and override.
+ * The installer hands the tree to the service user. The sudo caller may be
+ * a different account. Keep the existing fallback for root-owned installs.
  */
-function runAsInstallUser(cmd, opts = {}) {
-  const isRoot = process.getuid && process.getuid() === 0
-  const installUser = process.env.SUDO_USER || 'caw'
-  if (isRoot && installUser !== 'root') {
-    // installUser comes from $SUDO_USER — validate it's a real username
-    // before it lands in a root-executed shell string (defense-in-depth
-    // against a spoofed/CI-injected SUDO_USER carrying shell metacharacters).
-    assertSafeUsername(installUser)
-    const home = userHome(installUser)
-    // -E preserves env (so DATABASE_URL flows to prisma); HOME= override
-    // points yarn / npm / git at the target user's config dir.
-    return run(`sudo -u ${installUser} -E env HOME=${home} ${cmd}`, opts)
-  }
-  return run(cmd, opts)
+function resolveInstallUser(installDir) {
+  const ownerUid = fs.statSync(installDir).uid
+  if (ownerUid === 0) return assertSafeUsername(process.env.SUDO_USER || 'caw')
+  const owner = execFileSync('id', ['-nu', String(ownerUid)], { encoding: 'utf8' }).trim()
+  return assertSafeUsername(owner)
+}
+
+function runAsInstallUser(installDir, cmd, opts = {}) {
+  if (process.getuid?.() !== 0) return run(cmd, opts)
+
+  const installUser = resolveInstallUser(installDir)
+  if (installUser === 'root') return run(cmd, opts)
+
+  // Preserve the environment for Prisma, with the install user's HOME for
+  // npm and Yarn configuration.
+  const args = ['-u', installUser, '-E', 'env', 'HOME=' + userHome(installUser), 'sh', '-c', cmd]
+  return execFileSync('sudo', args, { stdio: 'inherit', ...opts })
 }
 
 /**
@@ -456,7 +450,7 @@ export async function applyCodeUpdate(installDir, prevHead, { rebuild = false } 
     const sp = ora('Installing API dependencies...').start()
     try {
       sp.stop()
-      runAsInstallUser(`yarn install --frozen-lockfile`, { cwd: path.join(installDir, 'client') })
+      runAsInstallUser(installDir, `yarn install --frozen-lockfile`, { cwd: path.join(installDir, 'client') })
       console.log(success('  API dependencies up to date'))
     } catch (e) {
       sp.fail('yarn install (API) failed')
@@ -466,7 +460,7 @@ export async function applyCodeUpdate(installDir, prevHead, { rebuild = false } 
     // pre-x86-64-v2 vCPUs (image uploads then fail closed). Re-apply the
     // source-built fallback where needed; instant no-op on normal hosts.
     try {
-      runAsInstallUser(`node scripts/ensure-sharp.cjs`, { cwd: path.join(installDir, 'client') })
+      runAsInstallUser(installDir, `node scripts/ensure-sharp.cjs`, { cwd: path.join(installDir, 'client') })
     } catch (e) {
       console.log(warn(`  sharp CPU-compat check failed (non-fatal): ${e.message?.split('\n')[0]}`))
     }
@@ -478,7 +472,7 @@ export async function applyCodeUpdate(installDir, prevHead, { rebuild = false } 
     const sp = ora('Installing frontend dependencies...').start()
     try {
       sp.stop()
-      runAsInstallUser(`yarn install --frozen-lockfile`, {
+      runAsInstallUser(installDir, `yarn install --frozen-lockfile`, {
         cwd: path.join(installDir, 'client/src/services/FrontEnd'),
       })
       console.log(success('  Frontend dependencies up to date'))
@@ -494,7 +488,7 @@ export async function applyCodeUpdate(installDir, prevHead, { rebuild = false } 
     const sp = ora('Regenerating Prisma client...').start()
     try {
       sp.stop()
-      runAsInstallUser(`npx prisma generate`, { cwd: path.join(installDir, 'client') })
+      runAsInstallUser(installDir, `npx prisma generate`, { cwd: path.join(installDir, 'client') })
       console.log(success('  Prisma client regenerated'))
     } catch (e) {
       sp.fail('prisma generate failed')
@@ -522,7 +516,7 @@ export async function applyMigrations(installDir) {
   const sp = ora('Applying database migrations...').start()
   sp.stop()
   try {
-    deployMigrations(clientDir)
+    deployMigrations(installDir, clientDir)
     console.log(success('  Migrations applied'))
     return
   } catch (e) {
@@ -553,13 +547,13 @@ export async function applyMigrations(installDir) {
     console.log(warn(`  P3005 detected — DB schema exists but no migration history.`))
     console.log(dim(`  Auto-baselining against ${initName} and retrying...`))
     try {
-      runAsInstallUser(`npx prisma migrate resolve --applied ${initName}`, { cwd: clientDir })
+      runAsInstallUser(installDir, `npx prisma migrate resolve --applied ${initName}`, { cwd: clientDir })
     } catch (resolveErr) {
       console.log(err('  Auto-baseline failed — service NOT restarted'))
       throw resolveErr
     }
     try {
-      deployMigrations(clientDir)
+      deployMigrations(installDir, clientDir)
       console.log(success('  Migrations applied (after auto-baseline)'))
     } catch (retryErr) {
       console.log(err('  Migration retry after baseline still failed — service NOT restarted'))
@@ -568,17 +562,15 @@ export async function applyMigrations(installDir) {
   }
 }
 
-function deployMigrations(clientDir) {
+function deployMigrations(installDir, clientDir) {
   // Capture stdout/stderr so we can pattern-match P3005 above. We still
   // print the output to the operator on success so they see what got
   // applied — not silent.
-  const installUser = process.env.SUDO_USER || 'caw'
-  const sudoNeeded = process.getuid && process.getuid() === 0 && installUser !== 'root'
-  if (sudoNeeded) assertSafeUsername(installUser)
-  const cmd = sudoNeeded
-    ? `sudo -u ${installUser} -E env HOME=${userHome(installUser)} npx prisma migrate deploy`
-    : `npx prisma migrate deploy`
-  const out = execSync(cmd, { cwd: clientDir, encoding: 'utf8', stdio: ['pipe', 'pipe', 'pipe'] })
+  const out = runAsInstallUser(installDir, 'npx prisma migrate deploy', {
+    cwd: clientDir,
+    encoding: 'utf8',
+    stdio: 'pipe',
+  })
   if (out) for (const line of out.split('\n')) if (line.trim()) console.log(dim(`    ${line}`))
 }
 
@@ -879,11 +871,10 @@ export async function buildFrontend(installDir) {
   // right before every build so drift never accumulates into a failure.
   // No-op (and cheap) when not running as root or already correctly owned.
   const isRoot = process.getuid && process.getuid() === 0
-  const installUser = process.env.SUDO_USER || 'caw'
+  const installUser = isRoot ? resolveInstallUser(installDir) : undefined
   const frontendDir = path.join(installDir, 'client', 'src', 'services', 'FrontEnd')
-  if (isRoot && installUser !== 'root' && fs.existsSync(frontendDir)) {
+  if (installUser && installUser !== 'root' && fs.existsSync(frontendDir)) {
     try {
-      assertSafeUsername(installUser)
       // argv-form: installUser + frontendDir are discrete args, never
       // interpolated into a root-executed shell string.
       execFileSync('chown', ['-R', `${installUser}:${installUser}`, frontendDir], { stdio: 'pipe' })
@@ -896,7 +887,7 @@ export async function buildFrontend(installDir) {
     const sp = ora('Building frontend...').start()
     try {
       sp.stop()
-      runAsInstallUser(`yarn build`, { cwd: frontendDir })
+      runAsInstallUser(installDir, `yarn build`, { cwd: frontendDir })
       console.log(success('  Frontend built — dist/ ready'))
     } catch (e) {
       sp.fail('Frontend build failed')
