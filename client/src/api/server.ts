@@ -386,6 +386,31 @@ export function createApp() {
   // Health check — used by the watchdog's HTTP probe
   app.get('/api/health', (_req, res) => { res.json({ status: 'ok' }) })
 
+  // Share a probe while Prisma is still waiting on the database.
+  let readinessCheck: Promise<boolean> | undefined
+  app.get('/api/ready', async (_req, res) => {
+    res.set('Cache-Control', 'no-store')
+    if (!readinessCheck) {
+      let timer: ReturnType<typeof setTimeout>
+      const deadline = new Promise<boolean>(resolve => {
+        timer = setTimeout(() => resolve(false), 2_000)
+      })
+      const query = prisma.$queryRaw`SELECT 1`.then(
+        () => true,
+        () => false,
+      ).finally(() => {
+        clearTimeout(timer)
+        readinessCheck = undefined
+      })
+      readinessCheck = Promise.race([query, deadline])
+    }
+    if (await readinessCheck) {
+      res.json({ status: 'ready' })
+    } else {
+      res.status(503).json({ status: 'not_ready' })
+    }
+  })
+
   // API routes
   // Auth endpoints return session tokens, authorizedTokenIds, and expiry — none
   // of which should ever be stored by a shared cache or bfcache. Apply
