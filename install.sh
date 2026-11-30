@@ -43,6 +43,7 @@ step() { echo; echo -e "${GOLD}▸${RESET} $*"; }
 
 # Elevate before opening the install log. With bash -c, $0 names Bash
 # itself and the installer source is held in BASH_EXECUTION_STRING.
+# Set root HOME so PM2 uses the same state as later sudo caw commands.
 if [[ $EUID -ne 0 ]]; then
   if ! command -v sudo >/dev/null 2>&1; then
     err "Not running as root and sudo is not available."
@@ -51,9 +52,9 @@ if [[ $EUID -ne 0 ]]; then
   fi
   log "Re-running with sudo (you may be prompted for your password)..."
   if [[ -n ${BASH_EXECUTION_STRING:-} ]]; then
-    exec sudo -E bash -c "$BASH_EXECUTION_STRING" "$0" "$@"
+    exec sudo -H -E bash -c "$BASH_EXECUTION_STRING" "$0" "$@"
   fi
-  exec sudo -E bash "$0" "$@"
+  exec sudo -H -E bash "$0" "$@"
 fi
 
 # Run a command quietly. Stdout goes to /tmp/caw-install.log (so apt's
