@@ -92,6 +92,7 @@ export function reportServiceDrift(installDir, { fix = false } = {}) {
   const genConfig = {
     network: env.L1_CHAIN_ID === '1' ? 'mainnet' : 'testnet',
     networkId: env.NETWORK_ID ? Number(env.NETWORK_ID) : undefined,
+    checkInterval: Number(env.VALIDATOR_CHECK_INTERVAL),
     validatorId: env.VALIDATOR_ID ? Number(env.VALIDATOR_ID) : undefined,
   }
 
