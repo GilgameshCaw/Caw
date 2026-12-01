@@ -26,7 +26,7 @@
   }
 }
 
-import { Command } from 'commander'
+import { Command, Option } from 'commander'
 import { execSync } from 'child_process'
 import fs from 'fs'
 import path from 'path'
@@ -625,7 +625,9 @@ program
   .description('Add any newly-canonical services to client/config.json that aren\'t already there — preserves operator-customized entries')
   .option('--dir <path>', 'Installation directory', ROOT_DIR)
   .option('--env <path>', 'Path to existing .env (default: <dir>/client/.env)')
-  .option('--node-type <type>', 'Node type: full | frontend-api | api-only | validator | frontend-only', 'full')
+  .addOption(new Option('--node-type <type>', 'Node type')
+    .choices(['full', 'frontend-api', 'api-only', 'validator', 'frontend-only'])
+    .default('full'))
   .option('--dry-run', 'Show what would be added without writing the file')
   .action(async (opts) => {
     try {
