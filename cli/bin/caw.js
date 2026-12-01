@@ -650,12 +650,11 @@ program
         )
         process.exit(1)
       }
-      const { buildServiceList } = await import('../src/steps/generate.js')
+      const { buildServiceList, readApiConfigFromEnv } = await import('../src/steps/generate.js')
       const config = {
         network: env.NETWORK || 'testnet',
         networkId: Number(env.NETWORK_ID || 1),
-        domain: (env.HOST_DOMAIN || env.SHORTURL_DOMAIN)?.replace(/^https?:\/\//, ''),
-        apiPort: Number(env.PORT) || 4000,
+        ...readApiConfigFromEnv(env),
         redisUrl: env.REDIS_URL,
         validatorId: Number(env.VALIDATOR_ID) || 1,
         checkInterval: Number(env.VALIDATOR_CHECK_INTERVAL) || 30000,
