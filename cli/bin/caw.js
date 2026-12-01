@@ -678,7 +678,20 @@ program
       const backupPath = `${configPath}.bak.${Date.now()}`
       fs.copyFileSync(configPath, backupPath)
       console.log(dim(`  Backed up old config to ${backupPath}`))
-      fs.writeFileSync(configPath, JSON.stringify(merged, null, 2) + '\n')
+      const target = fs.realpathSync(configPath)
+      fs.accessSync(target, fs.constants.W_OK)
+      const { uid, gid, mode } = fs.statSync(target)
+      const tempDir = fs.mkdtempSync(path.join(path.dirname(target), '.config-'))
+      const tempPath = path.join(tempDir, 'config.json')
+      try {
+        fs.writeFileSync(tempPath, JSON.stringify(merged, null, 2) + '\n', { mode: 0o600 })
+        const temp = fs.statSync(tempPath)
+        if (temp.uid !== uid || temp.gid !== gid) fs.chownSync(tempPath, uid, gid)
+        fs.chmodSync(tempPath, mode & 0o7777)
+        fs.renameSync(tempPath, target)
+      } finally {
+        fs.rmSync(tempDir, { recursive: true, force: true })
+      }
       console.log(success(`  Wrote ${configPath}. Restart services to pick up the new entries (pm2 restart all).`))
     } catch (e) {
       console.error('regen-config failed:', e.message)
