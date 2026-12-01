@@ -93,6 +93,7 @@ export function reportServiceDrift(installDir, { fix = false } = {}) {
     network: env.L1_CHAIN_ID === '1' ? 'mainnet' : 'testnet',
     networkId: env.NETWORK_ID ? Number(env.NETWORK_ID) : undefined,
     validatorId: env.VALIDATOR_ID ? Number(env.VALIDATOR_ID) : undefined,
+    redisUrl: env.REDIS_URL,
   }
 
   const { nodeType, missing } = diffServices(actual, genConfig)
@@ -110,6 +111,9 @@ export function reportServiceDrift(installDir, { fix = false } = {}) {
     return { ran: true, nodeType, missing, fixed: true }
   }
   console.log(brand('  Action needed: run `caw doctor --fix` to append them (values below), then restart.'))
-  for (const m of missing) console.log(dim('    ' + JSON.stringify(m)))
+  for (const m of missing) {
+    const preview = JSON.stringify(m, (key, value) => key === 'redisUrl' ? '[configured Redis URL]' : value)
+    console.log(dim('    ' + preview))
+  }
   return { ran: true, nodeType, missing, fixed: false }
 }
