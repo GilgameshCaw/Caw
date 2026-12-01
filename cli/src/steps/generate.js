@@ -331,6 +331,13 @@ function parseLzEids(txt) {
   return result
 }
 
+export function readApiConfigFromEnv(env) {
+  return {
+    domain: (env.HOST_DOMAIN || env.SHORTURL_DOMAIN)?.replace(/^https?:\/\//, ''),
+    apiPort: Number(env.PORT) || 4000,
+  }
+}
+
 export function buildServiceList(nodeType, config) {
   const services = []
   const net = NETWORKS[config.network || 'testnet']

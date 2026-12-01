@@ -15,7 +15,7 @@
 
 import fs from 'fs'
 import path from 'path'
-import { buildServiceList } from './generate.js'
+import { buildServiceList, readApiConfigFromEnv } from './generate.js'
 import { success, warn, dim, brand } from '../utils/ui.js'
 
 const NODE_TYPES = ['full', 'frontend-api', 'api-only', 'validator', 'frontend-only']
@@ -90,6 +90,7 @@ export function reportServiceDrift(installDir, { fix = false } = {}) {
 
   const env = fs.existsSync(envPath) ? parseDotenv(fs.readFileSync(envPath, 'utf8')) : {}
   const genConfig = {
+    ...readApiConfigFromEnv(env),
     network: env.L1_CHAIN_ID === '1' ? 'mainnet' : 'testnet',
     networkId: env.NETWORK_ID ? Number(env.NETWORK_ID) : undefined,
     validatorId: env.VALIDATOR_ID ? Number(env.VALIDATOR_ID) : undefined,
