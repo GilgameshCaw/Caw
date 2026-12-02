@@ -22,7 +22,7 @@ import { getPasskeyCredential, isPasskeyAddress } from '~/constants/passkeyStora
 import { buildPrfSalt, markPrfCapable } from '~/services/identity/prf'
 import { wrapSessionKeyWithPrf, unwrapSessionKeyWithPrf, saveSessionRoamMeta } from '~/services/identity/sessionPrf'
 import { validatePrfBackupBlobShape } from '~/services/identity/backupBlob'
-import { readContract } from '@wagmi/core'
+import { readContract, multicall } from '@wagmi/core'
 import { CAW_ACTIONS_ADDRESS } from '~/../../../abi/addresses'
 import { cawActionsAbi } from '~/../../../abi/generated'
 
@@ -115,45 +115,111 @@ type SessionMessageBinding = { chainId: number; ledger: string }
 
 // The ledger's SESSION_MESSAGE_VERSION that expects the "Chain and contract:" line.
 const SESSION_MESSAGE_BINDING_VERSION = 2n
+const SESSION_MESSAGE_LEGACY_VERSION = 1n
+
+export type SessionMessageCapability =
+  | { kind: 'bound'; binding: SessionMessageBinding }
+  | { kind: 'legacy' }
+
+type MulticallEntry<T> =
+  | { status: 'success'; result: T; error?: undefined }
+  | { status: 'failure'; error: Error; result?: undefined }
+
+// Some RPC providers report a missing function selector inside Multicall3 as
+// ContractFunctionRevertedError (empty revert data) rather than ContractFunctionZeroDataError.
+// Both are accepted here only when eip712DomainHash succeeded in the same multicall.
+function isMissingGetterError(err: unknown): boolean {
+  if (!err || typeof err !== 'object') return false
+  const e = err as { name?: string; walk?: (fn: (inner: any) => boolean) => unknown }
+  if (typeof e.walk === 'function') {
+    return Boolean(
+      e.walk(
+        (inner: any) =>
+          inner?.name === 'ContractFunctionZeroDataError' ||
+          inner?.name === 'ContractFunctionRevertedError',
+      ),
+    )
+  }
+  return e.name === 'ContractFunctionZeroDataError' || e.name === 'ContractFunctionRevertedError'
+}
+
+/**
+ * Pure 3-state classifier for the paired Multicall3 result of
+ * (SESSION_MESSAGE_VERSION, eip712DomainHash):
+ *  - Confirmed v2 (bound): version call succeeded with 2n
+ *  - Confirmed legacy: version call succeeded with 1n, OR version call reverted
+ *    as missing-getter in the SAME EVM execution where eip712DomainHash succeeded
+ *  - Indeterminate / unsupported: throws so callers never fall back to legacy on
+ *    partial RPC failures or unknown future versions (e.g. 0n, 3n).
+ */
+export function classifySessionMessageCapability(
+  versionCall: MulticallEntry<bigint>,
+  domainHashCall: MulticallEntry<`0x${string}`>,
+  binding: SessionMessageBinding,
+): SessionMessageCapability {
+  if (domainHashCall.status !== 'success') {
+    throw domainHashCall.error
+  }
+
+  if (versionCall.status === 'success') {
+    const version: unknown = versionCall.result
+    if (typeof version !== 'bigint') {
+      throw new Error(`Invalid ledger SESSION_MESSAGE_VERSION result type: ${typeof version}`)
+    }
+    if (version === SESSION_MESSAGE_BINDING_VERSION) {
+      return { kind: 'bound', binding }
+    }
+    if (version === SESSION_MESSAGE_LEGACY_VERSION) {
+      return { kind: 'legacy' }
+    }
+    throw new Error(
+      `Unsupported ledger SESSION_MESSAGE_VERSION: ${version.toString()}`,
+    )
+  }
+
+  if (!isMissingGetterError(versionCall.error)) {
+    throw versionCall.error
+  }
+
+  return { kind: 'legacy' }
+}
 
 // Remembered for the page load only when the ledger wants the bound message; a failure, or "old ledger", is read again next time.
 let sessionMessageBindingPromise: Promise<SessionMessageBinding | null> | null = null
 
 /**
  * Does the ledger this node points at want its Quick Sign message bound to the deployment?
- * A ledger from before that has no SESSION_MESSAGE_VERSION. Calling a function a contract does
- * not have comes back as a revert, which viem reports as ContractFunctionRevertedError (or
- * ContractFunctionZeroDataError when the node answers "0x"). viem reports a node's transient
- * internal error (-32603) as the same ContractFunctionRevertedError and keeps no code, so that
- * error alone does not say "this ledger is old". Before taking it as "old", read something every
- * ledger has (eip712DomainHash): if that answers, the ledger is reachable and the version getter
- * is really missing. If it does not, the node is in trouble: throw, so the user is never asked
- * to sign a message in the wrong form and nothing is remembered.
+ * Uses a single Multicall3 eth_call (allowFailure: true) to query SESSION_MESSAGE_VERSION
+ * and eip712DomainHash atomically in the same block and EVM execution. If the RPC fails,
+ * the multicall itself throws (no partial-RPC misclassification). If eip712DomainHash
+ * succeeds while SESSION_MESSAGE_VERSION reverts as a missing getter, the deployment is
+ * confirmed legacy. Any unsupported version value (e.g. 0 or 3) throws instead of falling
+ * back to legacy.
  */
 async function resolveSessionMessageBinding(): Promise<SessionMessageBinding | null> {
-  try {
-    const version = await readContract(wagmiConfig, {
-      address: CAW_NAMES_L2_ADDRESS,
-      abi: cawProfileLedgerAbi,
-      functionName: 'SESSION_MESSAGE_VERSION',
-      chainId: baseSepolia.id,
-    })
-    return version === SESSION_MESSAGE_BINDING_VERSION
-      ? { chainId: baseSepolia.id, ledger: CAW_NAMES_L2_ADDRESS }
-      : null
-  } catch (err: any) {
-    const noAnswer = typeof err?.walk === 'function'
-      && err.walk((e: any) => e?.name === 'ContractFunctionZeroDataError' || e?.name === 'ContractFunctionRevertedError')
-    if (!noAnswer) throw err
-    // Reachable? (Throws if not, and that error is what the caller sees.)
-    await readContract(wagmiConfig, {
-      address: CAW_NAMES_L2_ADDRESS,
-      abi: cawProfileLedgerAbi,
-      functionName: 'eip712DomainHash',
-      chainId: baseSepolia.id,
-    })
-    return null
-  }
+  const [versionCall, domainHashCall] = await multicall(wagmiConfig, {
+    chainId: baseSepolia.id,
+    allowFailure: true,
+    contracts: [
+      {
+        address: CAW_NAMES_L2_ADDRESS,
+        abi: cawProfileLedgerAbi,
+        functionName: 'SESSION_MESSAGE_VERSION',
+      },
+      {
+        address: CAW_NAMES_L2_ADDRESS,
+        abi: cawProfileLedgerAbi,
+        functionName: 'eip712DomainHash',
+      },
+    ],
+  })
+
+  const capability = classifySessionMessageCapability(
+    versionCall as MulticallEntry<bigint>,
+    domainHashCall as MulticallEntry<`0x${string}`>,
+    { chainId: baseSepolia.id, ledger: CAW_NAMES_L2_ADDRESS },
+  )
+  return capability.kind === 'bound' ? capability.binding : null
 }
 
 function getSessionMessageBinding(): Promise<SessionMessageBinding | null> {
