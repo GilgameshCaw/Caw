@@ -22,7 +22,7 @@ import { getPasskeyCredential, isPasskeyAddress } from '~/constants/passkeyStora
 import { buildPrfSalt, markPrfCapable } from '~/services/identity/prf'
 import { wrapSessionKeyWithPrf, unwrapSessionKeyWithPrf, saveSessionRoamMeta } from '~/services/identity/sessionPrf'
 import { validatePrfBackupBlobShape } from '~/services/identity/backupBlob'
-import { readContract } from '@wagmi/core'
+import { readContract, multicall } from '@wagmi/core'
 import { CAW_ACTIONS_ADDRESS } from '~/../../../abi/addresses'
 import { cawActionsAbi } from '~/../../../abi/generated'
 
@@ -110,7 +110,145 @@ function formatTipCeilingForMessage(tipCeiling: bigint, cawPrice: number): strin
   return cawStr
 }
 
-function buildSessionMessage(sessionKeyAddress: string, spendLimit: bigint, expiryTimestamp: number, tipCeiling: bigint = 0n, cawPrice: number = 0): string {
+/** Which deployment a Quick Sign message is for: the chain and the CawProfileLedger. */
+type SessionMessageBinding = { chainId: number; ledger: string }
+
+// The ledger's SESSION_MESSAGE_VERSION that expects the "Chain and contract:" line.
+const SESSION_MESSAGE_BINDING_VERSION = 2n
+const SESSION_MESSAGE_LEGACY_VERSION = 1n
+
+export type SessionMessageCapability =
+  | { kind: 'bound'; binding: SessionMessageBinding }
+  | { kind: 'legacy' }
+
+type MulticallEntry<T> =
+  | { status: 'success'; result: T; error?: undefined }
+  | { status: 'failure'; error: Error; result?: undefined }
+
+// Some RPC providers report a missing function selector inside Multicall3 as
+// ContractFunctionRevertedError (empty revert data) rather than ContractFunctionZeroDataError.
+// Both are accepted here only when eip712DomainHash succeeded in the same multicall.
+function isMissingGetterError(err: unknown): boolean {
+  if (!err || typeof err !== 'object') return false
+  const e = err as { name?: string; walk?: (fn: (inner: any) => boolean) => unknown }
+  if (typeof e.walk === 'function') {
+    return Boolean(
+      e.walk(
+        (inner: any) =>
+          inner?.name === 'ContractFunctionZeroDataError' ||
+          inner?.name === 'ContractFunctionRevertedError',
+      ),
+    )
+  }
+  return e.name === 'ContractFunctionZeroDataError' || e.name === 'ContractFunctionRevertedError'
+}
+
+/**
+ * Pure 3-state classifier for the paired Multicall3 result of
+ * (SESSION_MESSAGE_VERSION, eip712DomainHash):
+ *  - Confirmed v2 (bound): version call succeeded with 2n
+ *  - Confirmed legacy: version call succeeded with 1n, OR version call reverted
+ *    as missing-getter in the SAME EVM execution where eip712DomainHash succeeded
+ *  - Indeterminate / unsupported: throws so callers never fall back to legacy on
+ *    partial RPC failures or unknown future versions (e.g. 0n, 3n).
+ */
+export function classifySessionMessageCapability(
+  versionCall: MulticallEntry<bigint>,
+  domainHashCall: MulticallEntry<`0x${string}`>,
+  binding: SessionMessageBinding,
+): SessionMessageCapability {
+  if (domainHashCall.status !== 'success') {
+    throw domainHashCall.error
+  }
+
+  if (versionCall.status === 'success') {
+    const version: unknown = versionCall.result
+    if (typeof version !== 'bigint') {
+      throw new Error(`Invalid ledger SESSION_MESSAGE_VERSION result type: ${typeof version}`)
+    }
+    if (version === SESSION_MESSAGE_BINDING_VERSION) {
+      return { kind: 'bound', binding }
+    }
+    if (version === SESSION_MESSAGE_LEGACY_VERSION) {
+      return { kind: 'legacy' }
+    }
+    throw new Error(
+      `Unsupported ledger SESSION_MESSAGE_VERSION: ${version.toString()}`,
+    )
+  }
+
+  if (!isMissingGetterError(versionCall.error)) {
+    throw versionCall.error
+  }
+
+  return { kind: 'legacy' }
+}
+
+// Remembered for the page load only when the ledger wants the bound message; a failure, or "old ledger", is read again next time.
+let sessionMessageBindingPromise: Promise<SessionMessageBinding | null> | null = null
+
+/**
+ * Does the ledger this node points at want its Quick Sign message bound to the deployment?
+ * Uses a single Multicall3 eth_call (allowFailure: true) to query SESSION_MESSAGE_VERSION
+ * and eip712DomainHash atomically in the same block and EVM execution. If the RPC fails,
+ * the multicall itself throws (no partial-RPC misclassification). If eip712DomainHash
+ * succeeds while SESSION_MESSAGE_VERSION reverts as a missing getter, the deployment is
+ * confirmed legacy. Any unsupported version value (e.g. 0 or 3) throws instead of falling
+ * back to legacy.
+ */
+async function resolveSessionMessageBinding(): Promise<SessionMessageBinding | null> {
+  const [versionCall, domainHashCall] = await multicall(wagmiConfig, {
+    chainId: baseSepolia.id,
+    allowFailure: true,
+    contracts: [
+      {
+        address: CAW_NAMES_L2_ADDRESS,
+        abi: cawProfileLedgerAbi,
+        functionName: 'SESSION_MESSAGE_VERSION',
+      },
+      {
+        address: CAW_NAMES_L2_ADDRESS,
+        abi: cawProfileLedgerAbi,
+        functionName: 'eip712DomainHash',
+      },
+    ],
+  })
+
+  const capability = classifySessionMessageCapability(
+    versionCall as MulticallEntry<bigint>,
+    domainHashCall as MulticallEntry<`0x${string}`>,
+    { chainId: baseSepolia.id, ledger: CAW_NAMES_L2_ADDRESS },
+  )
+  return capability.kind === 'bound' ? capability.binding : null
+}
+
+function getSessionMessageBinding(): Promise<SessionMessageBinding | null> {
+  if (!sessionMessageBindingPromise) {
+    // Only a positive answer (the ledger wants the bound message) is remembered. "Old ledger"
+    // is not: it is read again next time, so a node error that looked like a missing getter
+    // cannot pin the 13-line message until the page is reloaded. The cost is one eth_call.
+    sessionMessageBindingPromise = resolveSessionMessageBinding().then(
+      (binding) => {
+        if (!binding) sessionMessageBindingPromise = null
+        return binding
+      },
+      (err) => {
+        sessionMessageBindingPromise = null
+        throw err
+      },
+    )
+  }
+  return sessionMessageBindingPromise
+}
+
+function buildSessionMessage(
+  sessionKeyAddress: string,
+  spendLimit: bigint,
+  expiryTimestamp: number,
+  tipCeiling: bigint = 0n,
+  cawPrice: number = 0,
+  binding: SessionMessageBinding | null = null,
+): string {
   const d = new Date(expiryTimestamp * 1000)
   const day = d.getUTCDate()
   const month = MONTHS[d.getUTCMonth()]
@@ -134,6 +272,12 @@ function buildSessionMessage(sessionKeyAddress: string, spendLimit: bigint, expi
     'CAW Key:',
     sessionKeyAddress,
   ]
+
+  // The deployment line. Without it the same signature would register this key on every
+  // deployment of the ledger. A ledger that expects it refuses a message without it.
+  if (binding) {
+    lines.push('', 'Chain and contract:', `${binding.chainId} ${binding.ledger.toLowerCase()}`)
+  }
 
   return lines.join('\n')
 }
@@ -295,7 +439,8 @@ export function useCreateSession() {
     const privateKey = generatePrivateKey()
     const sessionAccount = privateKeyToAccount(privateKey)
 
-    const message = buildSessionMessage(sessionAccount.address, spendLimit, expiry, tipCeiling)
+    const binding = await getSessionMessageBinding()
+    const message = buildSessionMessage(sessionAccount.address, spendLimit, expiry, tipCeiling, 0, binding)
 
     console.log('[QuickSign] message:', message)
 
@@ -929,7 +1074,8 @@ export async function registerSponsoredSession(opts: {
   const privateKey = generatePrivateKey()
   const sessionAccount = privateKeyToAccount(privateKey)
 
-  const message = buildSessionMessage(sessionAccount.address, spendLimit, expiry, tipCeiling)
+  const binding = await getSessionMessageBinding()
+  const message = buildSessionMessage(sessionAccount.address, spendLimit, expiry, tipCeiling, 0, binding)
   onProgress?.('Sign to authorize key...')
   const signature = await signMessage(message)
 
