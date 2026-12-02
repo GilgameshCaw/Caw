@@ -151,7 +151,7 @@ Set these before running the script to skip the corresponding prompt:
 #### API probes
 
 - `GET /api/health` reports whether the API process can respond. The watchdog uses this endpoint.
-- `GET /api/ready` checks PostgreSQL using a dedicated Prisma connection. Concurrent requests share one probe. A timed-out probe is closed before the next one starts. It returns HTTP 200 when PostgreSQL responds and HTTP 503 if the probe fails or reaches its two-second deadline.
+- `GET /api/ready` checks PostgreSQL using a dedicated Prisma connection. Concurrent requests share one probe and reuse its worker between checks. A timed-out worker is closed before a replacement starts. Readiness returns HTTP 503 while the worker establishes a connection. It returns HTTP 200 when PostgreSQL responds and HTTP 503 if the probe fails or reaches its two-second deadline.
 
 ### Manual install
 

@@ -1,6 +1,5 @@
 // Run from client with an isolated PostgreSQL cluster and permission to pause
 // its backend process: pg_virtualenv node test/api-ready-stalled.integration.cjs
-// Use the baseline argument with the original #540 source to check red behavior.
 const assert=require('node:assert/strict')
 const net=require('node:net')
 const fs=require('node:fs')
@@ -8,32 +7,23 @@ const {spawn,execFileSync}=require('node:child_process')
 const {once}=require('node:events')
 const {setTimeout:delay}=require('node:timers/promises')
 const path=require('node:path')
-const target = process.argv[2] || 'candidate'
-const baseline = target === 'baseline'
 const readiness = path.resolve(__dirname, '../src/api/readiness.ts')
 const endpoint = `
   const app = require('express')()
+  const readiness = require(process.argv[1]).createReadinessCheck()
+  const check = typeof readiness === 'function' ? readiness : readiness.check
   app.get('/api/health', (_req, res) => res.json({status:'ok'}))
-  if (process.env.VARIANT === 'baseline') {
-    const fs = require('node:fs')
-    const source = fs.readFileSync('src/api/server.ts','utf8')
-    const from = source.indexOf('  let readinessCheck:')
-    const to = source.indexOf('  // API routes',from)
-    const {PrismaClient} = require('@prisma/client')
-    const ts = require('typescript')
-    new Function('app','prisma',ts.transpile(source.slice(from,to)))(app,new PrismaClient())
-  } else {
-    const check = require(process.argv[1]).createReadinessCheck()
-    app.get('/api/ready', async (_req,res) => {
-      res.status((await check()) ? 200 : 503).end()
-    })
-  }
-  const server = app.listen(0,'127.0.0.1',()=>process.send(server.address().port))
+  app.get('/api/ready', async (_req, res) => {
+    res.status((await check()) ? 200 : 503).end()
+  })
+  const server = app.listen(0, '127.0.0.1', () => process.send(server.address().port))
+  if (readiness.stop) server.once('close', readiness.stop)
+  process.on('message', () => server.close(() => process.send('closed')))
 `
 const pg=Number(process.env.PGPORT)
 function sql(q){return execFileSync('psql',['-X','-Atc',q],{encoding:'utf8'}).trim()}
-async function test(variant){
- let selects=0,armed=false,paused, peak=0
+async function test(){
+ let selects=0,armed=false,paused, peak=0, opened=0
  const sockets=new Set()
  const server=net.createServer(client=>{
    const db=net.connect(pg,'127.0.0.1')
@@ -53,6 +43,7 @@ async function test(variant){
      }
    })
    sockets.add(client)
+   opened++
    peak=Math.max(peak,sockets.size)
    client.on('data',buf=>{
      const probes=(buf.toString('latin1').match(/SELECT 1\x00/g)||[]).length
@@ -81,7 +72,7 @@ async function test(variant){
  u.search='?sslmode=disable&connection_limit=1&statement_cache_size=0'
  const child=spawn(process.execPath,['-r','tsx/cjs','-e',endpoint,readiness],{
    cwd:path.resolve(__dirname,'..'),
-   env:{...process.env,DATABASE_URL:u.href,VARIANT:variant},
+   env:{...process.env,DATABASE_URL:u.href},
    stdio:['ignore','ignore','pipe','ipc'],
  })
  let stderr=''
@@ -94,30 +85,50 @@ async function test(variant){
     await res.arrayBuffer()
     return [res.status,Date.now()-start]
   }
-  assert.equal((await request())[0],200)
-  const count=selects
-  armed=true
-  const first=await Promise.all(Array.from({length:8},()=>request()))
-  assert.ok(first.every(([code,ms])=>code===503&&ms>=1700&&ms<5000),JSON.stringify(first))
-  assert.ok(paused)
-  assert.equal(selects-count,1)
-  if(variant==='candidate') {
-    for(let i=0;i<20&&sockets.size>0;i++) await delay(50)
-    assert.equal(sockets.size,0,'timed-out frontend socket still open')
+  const waitForReady = async () => {
+    const statuses = []
+    const deadline = Date.now() + 12_000
+    do {
+      statuses.push((await request())[0])
+      if (statuses.at(-1) === 200) return statuses
+      await delay(200)
+    } while (Date.now() < deadline)
+    assert.fail(`Readiness never returned 200: ${statuses.join(', ')}`)
   }
-  const next=await request()
-  assert.equal(next[0],200,'readiness should recover before the old backend resumes')
-  assert.match(fs.readFileSync('/proc/'+paused+'/status','utf8'),/^State:\s+T/m)
-  assert.equal((await request('health'))[0],200)
-  assert.equal(selects-count,2)
-  assert.equal(peak,1)
-  console.log(JSON.stringify({variant,httpPid:child.pid,stallStatuses:first.map(x=>x[0]),stallLatencyMs:[Math.min(...first.map(x=>x[1])),Math.max(...first.map(x=>x[1]))],nextWhileOldBackendPaused:next,newQueriesSincePause:selects-count,peakClientSockets:peak,health:200}))
-  process.kill(paused,'SIGCONT')
-  paused=undefined
-  let final
-  for(let i=0;i<20;i++){final=await request();if(final[0]===200)break;await delay(100)}
-  assert.equal(final[0],200)
-  assert.equal(child.exitCode,null)
+
+  const startup = await waitForReady()
+  const warmedConnections = opened
+  for (let i = 0; i < 3; i++) assert.equal((await request())[0], 200, 'a warmed probe should stay ready')
+  assert.equal(opened, warmedConnections, 'healthy probes should reuse one connection')
+  assert.equal(startup[0], 503, 'startup without a connected worker should return 503')
+  assert.equal(sockets.size, 1)
+
+  const count = selects
+  armed = true
+  const first = await Promise.all(Array.from({length:8}, () => request()))
+  assert.ok(first.every(([code, ms]) => code === 503 && ms >= 1700 && ms < 5000), JSON.stringify(first))
+  assert.ok(paused)
+  assert.equal(selects - count, 1)
+  for (let i = 0; i < 20 && sockets.size > 0; i++) await delay(50)
+  assert.equal(sockets.size, 0, 'timed-out frontend socket still open')
+
+  const recovery = await waitForReady()
+  assert.match(fs.readFileSync('/proc/' + paused + '/status', 'utf8'), /^State:\s+T/m)
+  assert.equal(opened, warmedConnections + 1)
+  assert.equal(selects - count, 2)
+  assert.equal(peak, 1)
+  assert.equal((await request('health'))[0], 200)
+  assert.equal(child.exitCode, null)
+  console.log(JSON.stringify({pid:child.pid,startup,recovery,probeCount:selects-count,peakClientSockets:peak}))
+
+  process.kill(paused, 'SIGCONT')
+  paused = undefined
+  const closed = once(child, 'message')
+  child.send('stop')
+  assert.equal((await closed)[0], 'closed')
+  for (let i = 0; i < 20 && sockets.size > 0; i++) await delay(50)
+  assert.equal(sockets.size, 0, 'API shutdown should close the readiness connection')
+  console.log('API shutdown closed the readiness connection.')
  }catch(e){
   console.error(stderr.split('\n').filter(l=>!l.includes('://')).slice(0,15).join('\n'));throw e
  }finally{
@@ -130,6 +141,6 @@ async function test(variant){
 ;(async()=>{
   assert.match(sql('SHOW hba_file'), /\/regress[^/]*\/pg_hba\.conf$/)
   console.log('PostgreSQL '+sql('SHOW server_version'))
-  await test(baseline ? 'baseline' : 'candidate')
+  await test()
   process.exit(0)
 })().catch(e=>{console.error(e);process.exit(1)})
