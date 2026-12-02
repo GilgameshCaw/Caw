@@ -36,7 +36,16 @@ This happens when an operator (or an AI helper) tells Prisma a migration is done
 
 ### Fix it by hand
 
-Every CAW migration is written to be idempotent (`IF NOT EXISTS` / `ADD VALUE IF NOT EXISTS`) so re-running its SQL on top of a partially-applied DB is safe.
+Historical migrations vary in whether they can be reapplied. For example,
+`20260428200000_add_pending_quicksign_hash` adds a column without an existence
+check. PostgreSQL returns `42701` (duplicate column) if that column already
+exists.
+
+Back up the database before repairing drift. Compare the affected objects
+against both the live schema and the migration SQL, and test the repair on a
+database copy. If only part of a migration is missing, apply only the statements
+needed to repair that drift. The example below applies to a database where all
+statements in the selected migration have been checked and can be run safely.
 
 ```bash
 cd /var/www/<your-domain>
@@ -45,8 +54,8 @@ cd /var/www/<your-domain>
 grep -rl "xBadgeVisible" client/prisma/migrations/
 # → client/prisma/migrations/20260503000000_wallet_x_link/migration.sql
 
-# 2. Apply it directly. DATABASE_URL is in client/.env.
-psql "$(grep ^DATABASE_URL= client/.env | cut -d= -f2-)" \
+# 2. Apply the reviewed migration. DATABASE_URL is in client/.env.
+psql -v ON_ERROR_STOP=1 "$(grep ^DATABASE_URL= client/.env | cut -d= -f2-)" \
   -f client/prisma/migrations/20260503000000_wallet_x_link/migration.sql
 
 # 3. Repeat for any other migration the verifier flagged.
@@ -55,7 +64,7 @@ psql "$(grep ^DATABASE_URL= client/.env | cut -d= -f2-)" \
 sudo caw update
 ```
 
-If you have many missing columns spread across several migrations, the simplest brute force is to rerun every migration's `migration.sql` in order — they're all safe to replay.
+Review each affected migration individually. Avoid replaying the migration directory over an existing database.
 
 ### Retry when the code is already current
 
@@ -91,9 +100,12 @@ guard. Keep the old database available for rollback and build a separate
 database from the checked-in migrations.
 
 1. **Prepare a consistent backup.** Record the installed Git revision and keep a
-   secure copy of `client/.env`. Pause API writes and background workers or
-   indexers before taking the final backup. Keep writers paused until the
-   restored database has been verified and the node has switched over. Take a
+   secure copy of `client/.env`. As the operator, suspend API writes and
+   stop or drain background workers and indexers before taking the final backup.
+   Confirm writes have stopped and maintain that suspension through restoration,
+   verification and cutover. The backup and update commands do not establish
+   this write barrier. Account for the PM2 restart during update so writers
+   stay suspended until cutover checks are complete. Take a
    full backup of the old database with `pg_dump` and verify that
    `pg_restore --list` can read it. Also create a data-only archive for the
    restore. Set `BACKUP_DIR` to an absolute path in a directory accessible only
