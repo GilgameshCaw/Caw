@@ -50,12 +50,16 @@ async function deploy(k, n, args = [], links = {}) {
   await c.waitForDeployment();
   return c;
 }
-async function start(k, port, url, block) {
+async function start(k, port, url, block, expectedHash) {
   const proc = spawn(
     process.env.ANVIL_BIN || "anvil",
     [
       "--port",
       String(port),
+      "--fork-chain-id",
+      k === "mainnetL1" ? "1" : "8453",
+      "--accounts",
+      "3",
       "--host",
       "127.0.0.1",
       "--fork-url",
@@ -79,6 +83,7 @@ async function start(k, port, url, block) {
       const client = await rpc.send("web3_clientVersion", []);
       assert.match(client, /anvil/i);
       assert.equal(await rpc.getBlockNumber(), block);
+      assert.equal((await rpc.getBlock(block)).hash, expectedHash);
       wallets[k] = await rpc.getSigner();
       return;
     } catch (err) {
@@ -148,8 +153,8 @@ async function main() {
   const A = "mainnetL1",
     B = "mainnetL2";
   await Promise.all([
-    start(A, 19465, "https://eth.drpc.org", 26521028),
-    start(B, 19466, "https://base-rpc.publicnode.com", 63831317),
+    start(A, 19465, process.env.ETHEREUM_ARCHIVE_RPC || "https://eth.drpc.org", 26521028, "0x10d34e9e0d48239100b656ed01a972fab1fda6e2c3c5a4cb4e3dd3eab87ac412"),
+    start(B, 19466, process.env.BASE_ARCHIVE_RPC || "https://base-rpc.publicnode.com", 63831317, "0x9c6630641dcd83d31623c9547731b2499b5dcba52eb29949c68d4078f0f19cb7"),
   ]);
   const x = {};
   for (const k of [A, B]) {
@@ -289,7 +294,9 @@ async function main() {
   assert.equal(await ledger.cawBalanceOf(1), 0n);
   assert.equal(await p.withdrawable(1), amount);
   const before = await token.balanceOf(address);
-  await assert.rejects(p.withdraw.staticCall(1, 1, 0, 0));
+  await assert.rejects(p.withdraw.staticCall(1, 1, 0, 0, { value }), (error) =>
+    error.data === p.interface.getError("NotOwner").selector
+  );
   const profileEthBefore = await RPC[A].getBalance(p.target);
   const holderEthBefore = await RPC[A].getBalance(address);
   assert.equal(await p.accruedFees(operatorAddress), 0n);
@@ -338,7 +345,9 @@ async function main() {
   }
   const after = await token.balanceOf(address);
   assert.equal(after - before, amount);
-  await assert.rejects(p.connect(holder).withdraw.staticCall(1, 1, 0, 0));
+  await assert.rejects(p.connect(holder).withdraw.staticCall(1, 1, 0, 0, { value }), (error) =>
+    error.data === p.interface.getError("NothingToWithdraw").selector
+  );
   assert.equal(await p.withdrawable(1), 0n);
   assert.equal(await p.totalCaw(), 0n);
   assert.equal(await token.balanceOf(p.target), 0n);
