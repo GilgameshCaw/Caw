@@ -114,3 +114,68 @@ test "$exit_code" = 0
 grep 'Schema verified' legacy.log
 grep 'legacy API /api/health returned HTTP 200, liveness only' legacy.log
 echo 'Update retry integration test passed.'
+
+rm legacy-api
+before_build_pid=$(api_pid)
+previous=$(git -C installed rev-parse HEAD)
+mkdir -p origin/client/src/services/FrontEnd
+echo 'frontend change' > origin/client/src/services/FrontEnd/fixture.txt
+git -C origin add client/src/services/FrontEnd/fixture.txt
+git -C origin commit -qm frontend-update
+git -C installed pull -q --ff-only
+printf '%s\n' "$previous" > "$pending"
+
+# Hold the first build open until the other CLI has attempted to resume.
+export CAW_PREBUILD_STOP_CONTAINERS=
+export TEST_BUILD_LOG="$fixture/build.log" TEST_RELEASE="$fixture/release-build"
+mkdir "$fixture/bin"
+export PATH="$fixture/bin:$PATH"
+cat > "$fixture/bin/yarn" <<'YARN'
+#!/bin/sh
+set -eu
+test "$1" = build
+echo entered >> "$TEST_BUILD_LOG"
+for i in $(seq 1 60); do
+  if test -e "$TEST_RELEASE"; then exit "${TEST_BUILD_EXIT:-0}"; fi
+  sleep 0.5
+done
+exit 77
+YARN
+chmod +x "$fixture/bin/yarn"
+TEST_BUILD_EXIT=42 node "$cli" update --yes --dir "$fixture/installed" > concurrent-first.log 2>&1 &
+first_update=$!
+for _ in {1..60}; do
+  if test -s "$TEST_BUILD_LOG"; then break; fi
+  sleep 0.5
+done
+test -s "$TEST_BUILD_LOG"
+node "$cli" update --yes --dir "$fixture/installed" > concurrent-second.log 2>&1 &
+second_update=$!
+for _ in {1..60}; do
+  if ! kill -0 "$second_update" 2>/dev/null || test "$(wc -l < "$TEST_BUILD_LOG")" -gt 1; then break; fi
+  sleep 0.5
+done
+touch "$TEST_RELEASE"
+first_exit=0
+second_exit=0
+wait "$first_update" || first_exit=$?
+wait "$second_update" || second_exit=$?
+if test "$(wc -l < "$TEST_BUILD_LOG")" != 1; then
+  echo 'Both update processes entered the frontend build.' >&2
+  exit 1
+fi
+test "$first_exit" = 1
+grep 'Frontend build failed' concurrent-first.log
+test "$second_exit" = 1
+grep 'Another caw update is already running' concurrent-second.log
+test "$(cat "$pending")" = "$previous"
+test "$(api_pid)" = "$before_build_pid"
+
+update unlocked
+test "$exit_code" = 0
+grep 'Frontend built' unlocked.log
+grep '/api/ready returned HTTP 200' unlocked.log
+test "$(wc -l < "$TEST_BUILD_LOG")" = 2
+test "$(api_pid)" != "$before_build_pid"
+test ! -e "$pending"
+echo 'Concurrent update blocked; following update resumed after the build failure.'

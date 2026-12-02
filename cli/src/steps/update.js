@@ -1027,14 +1027,37 @@ function dumpRecentLogs(appName) {
  * the confirmation flow. Called from cli/bin/caw.js as `caw update`.
  */
 export async function runUpdate(installDir, opts = {}) {
-  section(`Updating install at ${dim(installDir)}`)
-
   // The install dir is owned by `caw` (set by startServices' chown) but the
   // CLI runs as root via sudo. Modern Git refuses to operate on repos owned
   // by other users unless the path is in safe.directory. Add it for root's
   // global config — idempotent, cheap, and saves the operator a googling
   // detour the first time they run `caw update`.
   ensureGitSafeDirectory(installDir)
+
+  const gitDir = execFileSync('git', ['rev-parse', '--absolute-git-dir'], {
+    cwd: installDir,
+    encoding: 'utf8',
+  }).trim()
+  const lockFd = fs.openSync(gitDir, 'r')
+  try {
+    // The parent and flock share the open file description, so the lock
+    // survives the flock command and is released when the descriptor closes.
+    try {
+      execFileSync('flock', ['--exclusive', '--nonblock', '--conflict-exit-code', '75', '3'], {
+        stdio: ['ignore', 'ignore', 'pipe', lockFd],
+      })
+    } catch (error) {
+      if (error.status === 75) throw new Error('Another caw update is already running for this checkout')
+      throw error
+    }
+    await runLockedUpdate(installDir, gitDir, opts)
+  } finally {
+    fs.closeSync(lockFd)
+  }
+}
+
+async function runLockedUpdate(installDir, gitDir, opts) {
+  section(`Updating install at ${dim(installDir)}`)
 
   const appName = detectAppName(installDir)
   if (!appName && !opts.skipRestart) {
@@ -1045,10 +1068,6 @@ export async function runUpdate(installDir, opts = {}) {
   const prevHead = runCapture(`git -C ${installDir} rev-parse HEAD`, { stdio: 'pipe' })
   const { incoming, dirty, upstream } = await previewUpdate(installDir)
 
-  const gitDir = execFileSync('git', ['rev-parse', '--absolute-git-dir'], {
-    cwd: installDir,
-    encoding: 'utf8',
-  }).trim()
   const pendingPath = path.join(gitDir, 'caw-update-pending')
   const pendingHead = fs.existsSync(pendingPath) ? fs.readFileSync(pendingPath, 'utf8').trim() : null
   if (pendingHead !== null && !/^[a-f0-9]{40}$/.test(pendingHead)) {
