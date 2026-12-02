@@ -1110,24 +1110,19 @@ const LINKING_STEPS = [
 
 
   // -----------------------------------------------------------------
-  // Phase 6: LZ DVN config — mainnet only, 3-of-3 required DVN set
-  // (LayerZero Labs + Nethermind + Google Cloud) on every cross-chain
-  // pathway. See scripts/lz-dvn-config.js for the rationale + address
-  // provenance. Idempotent: reads on-chain config first and only sends
-  // tx if a pathway is misconfigured.
+  // Phase 6: pin libraries, the 2-of-3 policy and explicit source confirmations.
+  // An existing incompatible route must stop the handover.
   //
   // `chain: 'L1'` is just where the runner chooses to begin — the
   // custom handler itself hops across all relevant chains internally
   // via deployer.initChain(chainKey).
   // -----------------------------------------------------------------
   {
-    name: 'Configure LZ DVN set (3-of-3: LayerZero Labs + Nethermind + Google Cloud)',
+    name: 'Pin and verify LayerZero libraries, verifiers and source confirmations',
+    fatalOnFailure: true,
     chain: 'L1',
     phase: 6,
-    // Mainnet-only: testnet/dev rely on LayerZero's default DVN config and
-    // there's no `configureLzDvns` implementation here. Without this guard
-    // every testnet run reports "Failed: configureLzDvns is not defined"
-    // even though nothing went wrong.
+    // Testnet and dev deployments use the LayerZero defaults.
     condition: (_state, _deployer, env) => env === 'mainnet',
     custom: async (state, deployer, chainConfig) => {
       await configureLzDvns(state, deployer, chainConfig, CHAINS, L2_CHAIN_KEYS);
@@ -2317,6 +2312,7 @@ class MultiChainDeployer {
               await this.executeLink(step);
             } catch (e) {
               if (e instanceof FatalDeployError) throw e;  // abort — do not swallow
+              if (step.fatalOnFailure) throw new FatalDeployError(`${step.name}: ${e.message}`);
               console.error(`Failed: ${step.name} - ${e.message}`);
               // Continue with other steps on this chain
             }
