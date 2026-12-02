@@ -1033,12 +1033,20 @@ export async function runUpdate(installDir, opts = {}) {
   const prevHead = runCapture(`git -C ${installDir} rev-parse HEAD`, { stdio: 'pipe' })
   const { incoming, dirty, upstream } = await previewUpdate(installDir)
 
-  // --rebuild: re-run the full post-pull pipeline (yarn install, prisma
-  // generate, FE build, pm2 restart) even when there are no new commits.
-  // Recovers from a previous run that pulled the code but bailed before
-  // the dependent steps finished — common when the first run fails
-  // mid-deploy and the second sees "Already at latest" and short-circuits.
-  if (incoming.length === 0 && !opts.rebuild) {
+  const gitDir = execFileSync('git', ['rev-parse', '--absolute-git-dir'], {
+    cwd: installDir,
+    encoding: 'utf8',
+  }).trim()
+  const pendingPath = path.join(gitDir, 'caw-update-pending')
+  const pendingHead = fs.existsSync(pendingPath) ? fs.readFileSync(pendingPath, 'utf8').trim() : null
+  if (pendingHead !== null && !/^[a-f0-9]{40}$/.test(pendingHead)) {
+    throw new Error('Invalid pending update revision')
+  }
+  if (pendingHead) console.log(dim('  Resuming unfinished update'))
+
+  // --rebuild also reruns the post-pull pipeline on a current checkout
+  // without a pending update record.
+  if (incoming.length === 0 && !opts.rebuild && !pendingHead) {
     console.log(success(`  Already at latest (${dim(upstream)})`))
     return
   }
@@ -1078,9 +1086,9 @@ export async function runUpdate(installDir, opts = {}) {
 
   // Confirmation gate. --yes skips for headless runs.
   if (!opts.yes) {
-    const message = incoming.length > 0
-      ? 'Apply these updates?'
-      : 'Re-run yarn install + build + restart?'
+    let message = 'Re-run yarn install + build + restart?'
+    if (pendingHead) message = 'Resume the unfinished update?'
+    else if (incoming.length > 0) message = 'Apply these updates?'
     const { confirm } = await inquirer.prompt([{
       type: 'confirm', name: 'confirm',
       message,
@@ -1093,7 +1101,9 @@ export async function runUpdate(installDir, opts = {}) {
   }
 
   // ---- Apply phase ----
-  const codeResult = await applyCodeUpdate(installDir, prevHead, { rebuild: !!opts.rebuild })
+  // Save the pre-pull revision so a retry can detect the same changed files.
+  if (!pendingHead) fs.writeFileSync(pendingPath, prevHead + '\n', { flag: 'wx', mode: 0o600 })
+  const codeResult = await applyCodeUpdate(installDir, pendingHead ?? prevHead, { rebuild: !!opts.rebuild })
 
   // Re-plan migrations: the pull may have added new ones we haven't seen.
   // We don't currently surface "new since the pull" separately — the
@@ -1248,5 +1258,6 @@ export async function runUpdate(installDir, opts = {}) {
   ensureCliSymlink()
 
   console.log()
+  fs.unlinkSync(pendingPath)
   console.log(success(`  Update complete (${codeResult.newHead.slice(0, 7)})`))
 }
