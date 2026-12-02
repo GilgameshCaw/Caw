@@ -57,13 +57,14 @@ import { cawPath, parseCawIdSlug } from './util/cawUrl'
 import { parseLocaleFromPath, withLocalePrefix } from './util/localePrefix'
 import { extractSession } from './middleware/auth'
 import { prisma } from '../prismaClient'
+import { createReadinessCheck } from './readiness'
 import { Prisma } from '@prisma/client'
 import { Sentry, sentryEnabled } from '../sentry'
 
 /**
  * natstat: build and configure Express app
  */
-export function createApp() {
+export function createApp(readiness = createReadinessCheck()) {
   const app = express()
 
   // We sit behind nginx on the VPS — trust the X-Forwarded-For from the
@@ -386,6 +387,15 @@ export function createApp() {
   // Health check — used by the watchdog's HTTP probe
   app.get('/api/health', (_req, res) => { res.json({ status: 'ok' }) })
 
+  app.get('/api/ready', async (_req, res) => {
+    res.set('Cache-Control', 'no-store')
+    if (await readiness.check()) {
+      res.json({ status: 'ready' })
+    } else {
+      res.status(503).json({ status: 'not_ready' })
+    }
+  })
+
   // API routes
   // Auth endpoints return session tokens, authorizedTokenIds, and expiry — none
   // of which should ever be stored by a shared cache or bfcache. Apply
@@ -600,8 +610,10 @@ export function createApp() {
  * natstat: start the HTTP server
  */
 export function startApi(port = Number(process.env.API_PORT) || 4000) {
-  const app    = createApp()
+  const readiness = createReadinessCheck()
+  const app = createApp(readiness)
   const server = http.createServer(app)
+  server.once('close', readiness.stop)
 
   // Bind localhost-only by default. nginx (the production fronting layer)
   // talks to this via proxy_pass http://127.0.0.1:<port>, which means
