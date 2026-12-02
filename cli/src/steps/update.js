@@ -918,13 +918,18 @@ function detectApiPort(installDir) {
   return port
 }
 
-async function waitForApi(port) {
+export async function waitForApi(port, allowLegacyHealth = false) {
   const deadline = performance.now() + 30_000
   const origin = `http://127.0.0.1:${port}`
-  let endpoint = '/api/ready'
+  let lastEndpoint = '/api/ready'
+  let checkLegacyHealth = false
+  let sawReadiness = false
   let lastResult = 'no response'
 
   while (performance.now() < deadline) {
+    const endpoint = checkLegacyHealth ? '/api/health' : '/api/ready'
+    checkLegacyHealth = false
+    lastEndpoint = endpoint
     try {
       const timeout = Math.max(1, Math.ceil(Math.min(2500, deadline - performance.now())))
       const response = await fetch(origin + endpoint, {
@@ -934,10 +939,13 @@ async function waitForApi(port) {
       await response.body?.cancel()
       if (response.status === 200) return endpoint
       lastResult = `HTTP ${response.status}`
-      // Older API builds only expose the liveness endpoint.
-      if (endpoint === '/api/ready' && response.status === 404) {
-        endpoint = '/api/health'
-        continue
+      if (endpoint === '/api/ready') {
+        // Once the API has answered a readiness check, keep waiting for readiness.
+        sawReadiness ||= response.status !== 404
+        if (allowLegacyHealth && !sawReadiness && response.status === 404) {
+          checkLegacyHealth = true
+          continue
+        }
       }
     } catch (e) {
       lastResult = e.name === 'TimeoutError' ? 'request timed out' : 'connection failed'
@@ -946,14 +954,14 @@ async function waitForApi(port) {
     if (remaining > 0) await new Promise(r => setTimeout(r, Math.min(250, remaining)))
   }
 
-  throw new Error(`API ${endpoint} did not return HTTP 200 within 30 seconds (last probe: ${lastResult})`)
+  throw new Error(`API ${lastEndpoint} did not return HTTP 200 within 30 seconds (last probe: ${lastResult})`)
 }
 
 /**
  * Restart PM2 and check for a crash loop. API installs must also start
  * answering requests before the update is reported as complete.
  */
-export async function restartAndVerify(appName, apiPort = null) {
+export async function restartAndVerify(appName, apiPort = null, allowLegacyHealth = false) {
   const before = pm2State(appName)
   const sp = ora(`Restarting ${appName}...`).start()
   const verifyProcess = () => {
@@ -974,9 +982,13 @@ export async function restartAndVerify(appName, apiPort = null) {
 
     if (apiPort !== null) {
       sp.text = `Waiting for the API on port ${apiPort}...`
-      const endpoint = await waitForApi(apiPort)
+      const endpoint = await waitForApi(apiPort, allowLegacyHealth)
       verifyProcess()
-      sp.succeed(`${appName} restarted cleanly (API ${endpoint} returned HTTP 200)`)
+      if (endpoint === '/api/health') {
+        sp.succeed(`${appName} restarted cleanly (legacy API /api/health returned HTTP 200, liveness only)`)
+      } else {
+        sp.succeed(`${appName} restarted cleanly (API /api/ready returned HTTP 200)`)
+      }
     } else {
       sp.succeed(`${appName} restarted cleanly`)
     }
@@ -1249,7 +1261,7 @@ export async function runUpdate(installDir, opts = {}) {
   }
 
   if (appName && !opts.skipRestart) {
-    await restartAndVerify(appName, detectApiPort(installDir))
+    await restartAndVerify(appName, detectApiPort(installDir), opts.allowLegacyHealth)
   }
 
   // Re-establish the /usr/local/bin/caw symlink. Bootstraps operators who

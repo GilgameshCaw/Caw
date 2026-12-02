@@ -37,8 +37,10 @@ PRISMA
 port=$(node -e 'const s=require("node:net").createServer();s.listen(0,"127.0.0.1",()=>{console.log(s.address().port);s.close()})')
 cat > http.cjs <<'JS'
 const http = require('node:http')
+const { existsSync } = require('node:fs')
 http.createServer((req, res) => {
-  res.writeHead(req.url === '/api/ready' ? 200 : 404)
+  const expected = existsSync(__dirname + '/legacy-api') ? '/api/health' : '/api/ready'
+  res.writeHead(req.url === expected ? 200 : 404)
   res.end(String(process.pid))
 }).listen(Number(process.argv[2]), '127.0.0.1')
 JS
@@ -71,15 +73,15 @@ test -s pid-before
 
 update() {
   exit_code=0
-  node "$cli" update --yes --dir "$fixture/installed" > "$1.log" 2>&1 || exit_code=$?
+  node "$cli" update --yes --dir "$fixture/installed" "${@:2}" > "$1.log" 2>&1 || exit_code=$?
 }
 pending=installed/.git/caw-update-pending
-update first
+update first --allow-legacy-health
 test "$exit_code" = 1
 test "$(git -C installed rev-parse HEAD)" = "$target"
 grep 'UpdateResumeFixture.requiredFlag' first.log
 
-update retry
+update retry --allow-legacy-health
 if test "$exit_code" != 1; then
   echo "Expected retry to fail schema verification, got exit code $exit_code." >&2
   cat retry.log >&2
@@ -103,4 +105,12 @@ update current
 test "$exit_code" = 0
 grep 'Already at latest' current.log
 test "$(api_pid)" = "$after_pid"
+touch legacy-api
+printf 'Second test update\n' > origin/README.md
+git -C origin add README.md
+git -C origin commit -qm legacy-update
+update legacy --allow-legacy-health
+test "$exit_code" = 0
+grep 'Schema verified' legacy.log
+grep 'legacy API /api/health returned HTTP 200, liveness only' legacy.log
 echo 'Update retry integration test passed.'
