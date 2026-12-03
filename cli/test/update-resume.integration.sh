@@ -76,6 +76,41 @@ update() {
   node "$cli" update --yes --dir "$fixture/installed" "${@:2}" > "$1.log" 2>&1 || exit_code=$?
 }
 pending=installed/.git/caw-update-pending
+mkdir -p installed/client/src/services/FrontEnd
+export CAW_PREBUILD_STOP_CONTAINERS=
+export TEST_BUILD_LOG="$fixture/build.log" TEST_RELEASE="$fixture/release-build"
+export TEST_UPDATE_STEPS="$fixture/update-steps.log"
+mkdir "$fixture/bin"
+export PATH="$fixture/bin:$PATH"
+cat > "$fixture/bin/yarn" <<'YARN'
+#!/bin/sh
+set -eu
+if test "$1" = install; then
+  if test "$(basename "$PWD")" = FrontEnd; then
+    echo frontend-deps >> "$TEST_UPDATE_STEPS"
+  else
+    echo api-deps >> "$TEST_UPDATE_STEPS"
+  fi
+  exit 0
+fi
+test "$1" = build
+echo frontend-build >> "$TEST_UPDATE_STEPS"
+echo entered >> "$TEST_BUILD_LOG"
+if test "${TEST_BLOCK_BUILD:-}" != 1; then exit 0; fi
+for i in $(seq 1 60); do
+  if test -e "$TEST_RELEASE"; then exit "${TEST_BUILD_EXIT:-0}"; fi
+  sleep 0.5
+done
+exit 77
+YARN
+cat > "$fixture/bin/npx" <<'NPX'
+#!/bin/sh
+set -eu
+test "$*" = 'prisma generate'
+echo prisma-generate >> "$TEST_UPDATE_STEPS"
+NPX
+chmod +x "$fixture/bin/yarn" "$fixture/bin/npx"
+
 update first --allow-legacy-health
 test "$exit_code" = 1
 test "$(git -C installed rev-parse HEAD)" = "$target"
@@ -120,28 +155,17 @@ before_build_pid=$(api_pid)
 previous=$(git -C installed rev-parse HEAD)
 mkdir -p origin/client/src/services/FrontEnd
 echo 'frontend change' > origin/client/src/services/FrontEnd/fixture.txt
-git -C origin add client/src/services/FrontEnd/fixture.txt
+printf '{"name":"fixture-api"}\n' > origin/client/package.json
+printf '{"name":"fixture-frontend"}\n' > origin/client/src/services/FrontEnd/package.json
+printf '// schema revision fixture\n' >> origin/client/prisma/schema.prisma
+git -C origin add client
 git -C origin commit -qm frontend-update
 git -C installed pull -q --ff-only
 printf '%s\n' "$previous" > "$pending"
 
 # Hold the first build open until the other CLI has attempted to resume.
-export CAW_PREBUILD_STOP_CONTAINERS=
-export TEST_BUILD_LOG="$fixture/build.log" TEST_RELEASE="$fixture/release-build"
-mkdir "$fixture/bin"
-export PATH="$fixture/bin:$PATH"
-cat > "$fixture/bin/yarn" <<'YARN'
-#!/bin/sh
-set -eu
-test "$1" = build
-echo entered >> "$TEST_BUILD_LOG"
-for i in $(seq 1 60); do
-  if test -e "$TEST_RELEASE"; then exit "${TEST_BUILD_EXIT:-0}"; fi
-  sleep 0.5
-done
-exit 77
-YARN
-chmod +x "$fixture/bin/yarn"
+export TEST_BLOCK_BUILD=1
+: > "$TEST_BUILD_LOG"
 TEST_BUILD_EXIT=42 node "$cli" update --yes --dir "$fixture/installed" > concurrent-first.log 2>&1 &
 first_update=$!
 for _ in {1..60}; do
@@ -179,3 +203,39 @@ test "$(wc -l < "$TEST_BUILD_LOG")" = 2
 test "$(api_pid)" != "$before_build_pid"
 test ! -e "$pending"
 echo 'Concurrent update blocked; following update resumed after the build failure.'
+
+unset TEST_BLOCK_BUILD
+wrong_ancestor=$(git -C installed rev-parse HEAD)
+echo 'unrelated update' > origin/README.md
+git -C origin add README.md
+git -C origin commit -qm notes-after-frontend
+git -C installed pull -q --ff-only
+git -C installed merge-base --is-ancestor "$wrong_ancestor" HEAD
+
+missing_commit=0000000000000000000000000000000000000001
+! git -C installed cat-file -e "$missing_commit^{commit}" 2>/dev/null
+expected_steps=api-deps,frontend-deps,prisma-generate,frontend-build
+failed=0
+for variant in correct wrong missing; do
+  case "$variant" in
+    correct) recorded_revision="$previous" ;;
+    wrong) recorded_revision="$wrong_ancestor" ;;
+    missing) recorded_revision="$missing_commit" ;;
+  esac
+  printf '%s\n' "$recorded_revision" > "$pending"
+  : > "$TEST_UPDATE_STEPS"
+  before_retry_pid=$(api_pid)
+  update "record-$variant"
+  test "$exit_code" = 0
+  grep 'Schema verified' "record-$variant.log"
+  grep '/api/ready returned HTTP 200' "record-$variant.log"
+  test "$(api_pid)" != "$before_retry_pid"
+  test ! -e "$pending"
+  actual_steps=$(paste -sd, "$TEST_UPDATE_STEPS")
+  echo "record $variant: exit=$exit_code; steps=${actual_steps:-none}"
+  if test "$actual_steps" != "$expected_steps"; then
+    echo "Missing required build steps on $variant resume." >&2
+    failed=1
+  fi
+done
+test "$failed" = 0

@@ -1132,9 +1132,13 @@ async function runLockedUpdate(installDir, gitDir, opts) {
   }
 
   // ---- Apply phase ----
-  // Save the pre-pull revision so a retry can detect the same changed files.
+  // Record the pre-pull revision before changing the checkout.
   if (!pendingHead) fs.writeFileSync(pendingPath, prevHead + '\n', { flag: 'wx', mode: 0o600 })
-  const codeResult = await applyCodeUpdate(installDir, pendingHead ?? prevHead, { rebuild: !!opts.rebuild })
+  // An unfinished update can have partially applied any post-pull step.
+  // Rerun all build steps even when the saved revision cannot identify them.
+  const codeResult = await applyCodeUpdate(installDir, prevHead, {
+    rebuild: !!opts.rebuild || pendingHead !== null,
+  })
 
   // Re-plan migrations: the pull may have added new ones we haven't seen.
   // We don't currently surface "new since the pull" separately — the
