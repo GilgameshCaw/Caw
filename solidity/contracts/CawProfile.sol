@@ -360,8 +360,7 @@ contract CawProfile is
       (uint256 mintFee, address mintFeeAddr) = networkManager.getMintFeeAndAddress(cawNetworkId);
       totalFeesPaid += payFee(mintFee, mintFeeAddr);
 
-      (uint256 depositFee, address depositFeeAddr) = networkManager.getDepositFeeAndAddress(cawNetworkId);
-      totalFeesPaid += payFee(depositFee, depositFeeAddr);
+      totalFeesPaid += _payDepositFee(cawNetworkId);
 
       (uint256 authFee, address authFeeAddr) = networkManager.getAuthFeeAndAddress(cawNetworkId);
       totalFeesPaid += payFee(authFee, authFeeAddr);
@@ -672,8 +671,7 @@ contract CawProfile is
     // recipient), so the user-visible behavior is unchanged — but if a
     // future NetworkManager upgrade splits them per fee, this path
     // already routes correctly. Audit fix (H-1).
-    (uint256 depositFee, address depositFeeAddr) = networkManager.getDepositFeeAndAddress(cawNetworkId);
-    uint256 totalFeesPaid = payFee(depositFee, depositFeeAddr);
+    uint256 totalFeesPaid = _payDepositFee(cawNetworkId);
 
     if (!authenticated[cawNetworkId][tokenId]) {
       (uint256 authFee, address authFeeAddr) = networkManager.getAuthFeeAndAddress(cawNetworkId);
@@ -1004,6 +1002,11 @@ contract CawProfile is
         }
       }
     }
+  }
+
+  function _payDepositFee(uint32 cawNetworkId) internal returns (uint256) {
+    (uint256 fee, address feeAddr) = networkManager.consumeDepositFeeAndAddress(cawNetworkId);
+    return payFee(fee, feeAddr);
   }
 
   // Overriding this internal function because inherited LZ code requires msg.value == _nativeFee,

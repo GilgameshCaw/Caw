@@ -335,6 +335,21 @@ contract CawNetworkManager {
     return (network.depositFee, network.feeAddress);
   }
 
+  /// @notice CawProfile-gated: read the deposit fee and atomically consume any
+  ///         pending Layer 2 sponsor exemption for `networkId`. Clearing on the
+  ///         first read ensures a reentrant depositFor/mintAndDeposit triggered
+  ///         from an LZ ETH refund callback cannot reuse the exemption.
+  function consumeDepositFeeAndAddress(uint32 networkId) external returns (uint256, address) {
+    require(_networkExists(networkId), "Network does not exist");
+    CawNetwork storage network = networks[networkId];
+    if (_feeExemptNetworkPlusOne == uint256(networkId) + 1) {
+      require(msg.sender == cawProfile, "Not CawProfile");
+      _feeExemptNetworkPlusOne = 0;
+      return (0, network.feeAddress);
+    }
+    return (network.depositFee, network.feeAddress);
+  }
+
   function getWithdrawFeeAndAddress(uint32 networkId) public view returns (uint256, address) {
     require(_networkExists(networkId), "Network does not exist");
     CawNetwork storage network = networks[networkId];
