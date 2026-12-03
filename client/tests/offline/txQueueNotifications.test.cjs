@@ -53,6 +53,7 @@ function setup(batchId = null) {
         state.scheduled = data.status;
         return {count: 1};
       }},
+      async $queryRaw() {},
       notification: {async findFirst() {return notifications.length ? {id: 1} : null;}},
     };
   }

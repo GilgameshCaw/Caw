@@ -56,21 +56,8 @@ export async function markTxQueueFailed(
   // reason (the sanitized one rewrites this phrase).
   if (rawForChecks.includes('Cawonce already used')) return
 
-  // Batched failure: only the FIRST row in the group emits a notification.
-  // Subsequent rows in the same batch silently fail (their state is still
-  // updated above; only the user-facing notification is skipped).
-  if (batchId != null) {
-    const groupKey = `action_failed_batch_${batchId}`
-    const existing = await prisma.notification.findFirst({
-      where: { userId: senderId, type: 'ACTION_FAILED', groupKey },
-      select: { id: true },
-    })
-    if (existing) return
-    await createActionFailedNotification(prisma, senderId, txQueueId, actionData, reason, groupKey)
-    return
-  }
-
-  await createActionFailedNotification(prisma, senderId, txQueueId, actionData, reason)
+  const groupKey = batchId == null ? undefined : `action_failed_batch_${batchId}`
+  await createActionFailedNotification(prisma, senderId, txQueueId, actionData, reason, groupKey)
 }
 
 /**
@@ -313,7 +300,7 @@ export async function createActionFailedNotification(
     // (each ACTION_FAILED row becomes its own singleton group since
     // targetKey is null for this type — failures aren't useful to
     // roll up across attempts).
-    await createNotificationWithGroup(prisma, {
+    const notification: Prisma.NotificationUncheckedCreateInput = {
       userId: senderId,
       actorId: senderId,
       type: 'ACTION_FAILED',
@@ -328,7 +315,23 @@ export async function createActionFailedNotification(
         originalTxQueueId: txQueueId,
         reason,
       } as any,
-    })
+    }
+
+    if (groupKey === undefined) {
+      await createNotificationWithGroup(prisma, notification)
+      return
+    }
+
+    // Lock only notification creation for this sender and batch. The caller
+    // has already committed the failed queue and optimistic rows.
+    await prisma.$transaction(async tx => {
+      await tx.$queryRaw`SELECT pg_advisory_xact_lock(hashtext(${groupKey}), ${senderId}::integer)::text`
+      const existing = await tx.notification.findFirst({
+        where: { userId: senderId, type: 'ACTION_FAILED', groupKey },
+        select: { id: true },
+      })
+      if (!existing) await createNotificationWithGroup(tx, notification)
+    }, { isolationLevel: 'ReadCommitted' })
   } catch (err: any) {
     console.warn(`[markTxQueueFailed] Failed to create ACTION_FAILED notification for tx ${txQueueId}:`, err.message)
   }
