@@ -86,7 +86,7 @@ npm run web
 ```
 
 ### 6. Access the Application
-- Frontend: http://localhost:5173
+- Frontend: http://localhost:5274
 - API: http://localhost:4000
 - API Documentation: http://localhost:4000/docs
 
@@ -162,8 +162,8 @@ npx prisma migrate deploy
 
 ### Port Already in Use
 ```bash
-# Kill process on port 5173 (frontend)
-lsof -ti:5173 | xargs kill -9
+# Kill process on port 5274 (frontend)
+lsof -ti:5274 | xargs kill -9  
 
 # Kill process on port 4000 (API)
 lsof -ti:4000 | xargs kill -9

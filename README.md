@@ -242,7 +242,7 @@ npm run dev
 ```
 
 This starts all services:
-- Frontend at http://localhost:5173
+- Frontend at http://localhost:5274
 - API at http://localhost:4000
 - Validator, event processors, and background services
 
