@@ -42,14 +42,11 @@ contract ArchiveSlashGasHarness is CawActionsArchive {
     ) external {
         _lzReceive(origin, bytes32(uint256(1)), payload, address(0), extraData);
     }
-
-    function harnessSetLegacyReopensAt(uint32 networkId, uint256 cp, uint64 reopensAt) external {
-        _checkpointClaimReopensAt[networkId][cp] = reopensAt;
-    }
 }
 
-contract ArchiveSlashGasTest is Test {
+abstract contract ArchiveSlashGasBase is Test {
     ArchiveSlashGasHarness archive;
+    CawChallengeRelay relay;
     MockLayerZeroEndpoint lzEp;
     address pathwayExpander = makeAddr("pathwayExpander");
     address attacker = makeAddr("attacker");
@@ -57,23 +54,35 @@ contract ArchiveSlashGasTest is Test {
     uint32 constant NETWORK_ID = 1;
     uint32 constant L2_EID = 40245;
 
-    function setUp() public {
+    function _baseSetUp() internal {
         lzEp = new MockLayerZeroEndpoint(L2_EID);
         archive = new ArchiveSlashGasHarness(address(lzEp), pathwayExpander);
+        relay = new CawChallengeRelay(address(lzEp), address(1), pathwayExpander);
         vm.deal(attacker, 1 ether);
         vm.prank(attacker);
         archive.deposit{value: 0.05 ether}();
     }
+}
 
-    function test_nonExistence_slashes_8_checkpoints_within_NONEXIST_GAS() public {
+/// @notice Cold-storage gas measurement for an 8-checkpoint non-existence slash.
+///         Submissions are populated in setUp() so the slash runs against cold slots.
+contract ArchiveSlashGas8CpColdTest is ArchiveSlashGasBase {
+    function setUp() public {
+        _baseSetUp();
         archive.harnessInjectSubmissionWithClaims(1, attacker, NETWORK_ID, 11, 18);
+    }
+
+    function test_nonExistence_slashes_8_checkpoints_within_NONEXIST_GAS_cold() public {
+        uint256 gasLimit = relay.NONEXIST_GAS();
         Origin memory origin = Origin({srcEid: L2_EID, sender: bytes32(uint256(1)), nonce: 1});
         bytes memory payload = abi.encode(uint8(2), uint256(1), NETWORK_ID, uint256(5), relayer);
 
         uint256 g0 = gasleft();
-        archive.harnessSimulateLzReceive{gas: 500_000}(origin, payload, "");
-        emit log_named_uint("8 cp gasUsed (lazy release)", g0 - gasleft());
+        archive.harnessSimulateLzReceive{gas: gasLimit}(origin, payload, "");
+        uint256 gasUsed = g0 - gasleft();
+        emit log_named_uint("8 cp cold gasUsed (lazy release)", gasUsed);
 
+        assertLt(gasUsed, gasLimit, "8 cp cold slash must fit inside relay.NONEXIST_GAS()");
         (, , , , , , CawActionsArchive.Status status, ) = archive.submissions(1);
         assertEq(uint8(status), uint8(CawActionsArchive.Status.SLASHED));
         assertEq(archive.stakes(attacker), 0);
@@ -86,21 +95,30 @@ contract ArchiveSlashGasTest is Test {
         vm.warp(block.timestamp + archive.CLAIM_COOLDOWN());
         assertTrue(archive.isRangeAvailable(NETWORK_ID, 11, 18));
     }
+}
 
-    function test_nonExistence_slashes_16_full_submissions_4096_cp_within_NONEXIST_GAS() public {
+/// @notice Cold-storage gas measurement for the worst-case 16 full submissions (4,096 cp).
+///         Submissions are populated in setUp() so the slash runs against cold slots.
+contract ArchiveSlashGas16FullColdTest is ArchiveSlashGasBase {
+    function setUp() public {
+        _baseSetUp();
         for (uint256 i = 1; i <= 16; i++) {
             uint64 startCp = uint64((i - 1) * 256 + 1);
             archive.harnessInjectSubmissionWithClaims(i, attacker, NETWORK_ID, startCp, startCp + 255);
         }
+    }
+
+    function test_nonExistence_slashes_16_full_submissions_4096_cp_within_NONEXIST_GAS_cold() public {
+        uint256 gasLimit = relay.NONEXIST_GAS();
         Origin memory origin = Origin({srcEid: L2_EID, sender: bytes32(uint256(1)), nonce: 1});
         bytes memory payload = abi.encode(uint8(2), uint256(1), NETWORK_ID, uint256(0), relayer);
 
         uint256 g0 = gasleft();
-        archive.harnessSimulateLzReceive{gas: 500_000}(origin, payload, "");
+        archive.harnessSimulateLzReceive{gas: gasLimit}(origin, payload, "");
         uint256 gasUsed = g0 - gasleft();
-        emit log_named_uint("16 full submissions (4096 cp) gasUsed (lazy release)", gasUsed);
+        emit log_named_uint("16 full submissions (4096 cp) cold gasUsed (lazy release)", gasUsed);
 
-        assertLt(gasUsed, 500_000, "Worst-case 16 full submissions must fit inside NONEXIST_GAS");
+        assertLt(gasUsed, gasLimit, "Worst-case 16 full submissions (cold) must fit inside relay.NONEXIST_GAS()");
         for (uint256 i = 1; i <= 16; i++) {
             (, , , , , , CawActionsArchive.Status status, ) = archive.submissions(i);
             assertEq(uint8(status), uint8(CawActionsArchive.Status.SLASHED));
@@ -112,6 +130,12 @@ contract ArchiveSlashGasTest is Test {
 
         vm.warp(block.timestamp + archive.CLAIM_COOLDOWN());
         assertTrue(archive.isRangeAvailable(NETWORK_ID, 1, 10));
+    }
+}
+
+contract ArchiveSlashGasTest is ArchiveSlashGasBase {
+    function setUp() public {
+        _baseSetUp();
     }
 
     function test_reclaim_after_slash_cooldown_by_another_validator() public {
@@ -127,7 +151,7 @@ contract ArchiveSlashGasTest is Test {
         // 2. Validator A is slashed
         Origin memory origin = Origin({srcEid: L2_EID, sender: bytes32(uint256(1)), nonce: 1});
         bytes memory payload = abi.encode(uint8(2), uint256(1), NETWORK_ID, uint256(0), relayer);
-        archive.harnessSimulateLzReceive{gas: 500_000}(origin, payload, "");
+        archive.harnessSimulateLzReceive{gas: relay.NONEXIST_GAS()}(origin, payload, "");
 
         // Minimal valid packedActions for 1 checkpoint (uint16 count + 32 actions * 25 zero bytes)
         bytes memory oneCpPacked = abi.encodePacked(uint16(32), new bytes(32 * 25));
@@ -165,10 +189,11 @@ contract ArchiveSlashGasTest is Test {
         bytes memory oneCpPacked = abi.encodePacked(uint16(32), new bytes(32 * 25));
         bytes32[] memory oneCpR = new bytes32[](32);
         Origin memory origin = Origin({srcEid: L2_EID, sender: bytes32(uint256(1)), nonce: 1});
+        uint256 gasLimit = relay.NONEXIST_GAS();
 
         // Round 1: Validator A claims cp 1 -> slashed
         archive.harnessInjectSubmissionWithClaims(1, attacker, NETWORK_ID, 1, 1);
-        archive.harnessSimulateLzReceive{gas: 500_000}(
+        archive.harnessSimulateLzReceive{gas: gasLimit}(
             origin,
             abi.encode(uint8(2), uint256(1), NETWORK_ID, uint256(0), relayer),
             ""
@@ -182,7 +207,7 @@ contract ArchiveSlashGasTest is Test {
         assertGt(sidB, 0);
 
         uint64 secondSlashReopen = uint64(block.timestamp + archive.CLAIM_COOLDOWN());
-        archive.harnessSimulateLzReceive{gas: 500_000}(
+        archive.harnessSimulateLzReceive{gas: gasLimit}(
             origin,
             abi.encode(uint8(2), sidB, NETWORK_ID, uint256(0), relayer),
             ""
@@ -200,50 +225,5 @@ contract ArchiveSlashGasTest is Test {
         archive.submitReplication(NETWORK_ID, 1, 1, oneCpPacked, oneCpR, bytes32(uint256(3)), bytes32(0));
         uint256 sidC = archive.checkpointClaimed(NETWORK_ID, 1);
         assertGt(sidC, sidB);
-    }
-
-    function test_legacy_reopensAt_preserved_and_enforced() public {
-        address validatorB = makeAddr("validatorB");
-        vm.deal(validatorB, 1 ether);
-        vm.prank(validatorB);
-        archive.deposit{value: 0.05 ether}();
-
-        bytes memory oneCpPacked = abi.encodePacked(uint16(32), new bytes(32 * 25));
-        bytes32[] memory oneCpR = new bytes32[](32);
-
-        // Simulate a legacy _checkpointClaimReopensAt slot longer than CLAIM_COOLDOWN
-        uint64 legacyDeadline = uint64(block.timestamp + archive.CLAIM_COOLDOWN() * 2);
-        archive.harnessSetLegacyReopensAt(NETWORK_ID, 5, legacyDeadline);
-
-        assertEq(archive.checkpointClaimReopensAt(NETWORK_ID, 5), legacyDeadline);
-        assertFalse(archive.isRangeAvailable(NETWORK_ID, 5, 5));
-
-        vm.prank(validatorB);
-        vm.expectRevert("Claim cooldown");
-        archive.submitReplication(NETWORK_ID, 5, 5, oneCpPacked, oneCpR, bytes32(uint256(4)), bytes32(0));
-
-        // Even after a shorter new slash cooldown on cp 5, legacyDeadline is not shortened
-        archive.harnessInjectSubmissionWithClaims(9, attacker, NETWORK_ID, 5, 5);
-        Origin memory origin = Origin({srcEid: L2_EID, sender: bytes32(uint256(1)), nonce: 1});
-        archive.harnessSimulateLzReceive{gas: 500_000}(
-            origin,
-            abi.encode(uint8(2), uint256(9), NETWORK_ID, uint256(0), relayer),
-            ""
-        );
-        assertEq(archive.checkpointClaimReopensAt(NETWORK_ID, 5), legacyDeadline);
-
-        // Still blocked after CLAIM_COOLDOWN (before legacyDeadline)
-        vm.warp(block.timestamp + archive.CLAIM_COOLDOWN());
-        assertFalse(archive.isRangeAvailable(NETWORK_ID, 5, 5));
-        vm.prank(validatorB);
-        vm.expectRevert("Claim cooldown");
-        archive.submitReplication(NETWORK_ID, 5, 5, oneCpPacked, oneCpR, bytes32(uint256(4)), bytes32(0));
-
-        // Succeeds once legacyDeadline is reached
-        vm.warp(legacyDeadline);
-        assertTrue(archive.isRangeAvailable(NETWORK_ID, 5, 5));
-        vm.prank(validatorB);
-        archive.submitReplication(NETWORK_ID, 5, 5, oneCpPacked, oneCpR, bytes32(uint256(4)), bytes32(0));
-        assertGt(archive.checkpointClaimed(NETWORK_ID, 5), 0);
     }
 }

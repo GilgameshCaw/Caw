@@ -144,13 +144,6 @@ contract CawActionsArchive is ReentrancyGuard, OnlyOnce, OApp {
   // is challengeable as soon as the source produces the real hash (in-window).
   mapping(uint32 => uint256) public lastFinalizedCheckpoint;
 
-  /// @notice networkId => checkpointId => earliest timestamp at which the checkpoint can be
-  ///         re-claimed. Set to block.timestamp + CLAIM_COOLDOWN on every slash so attacker
-  ///         bots cannot immediately re-claim within 1-2 blocks after a slash.
-  // Legacy per-checkpoint cooldown map retained for storage layout compatibility;
-  // post-slash cooldowns are now stored O(1) per submission in Submission.finalizedAt.
-  mapping(uint32 => mapping(uint256 => uint64)) internal _checkpointClaimReopensAt;
-
   /// @notice submissionId => checkpointId => correctHash from LZ
   mapping(uint256 => mapping(uint256 => bytes32)) public challengeHash;
   mapping(uint256 => mapping(uint256 => bool)) public challengeDelivered;
@@ -330,7 +323,6 @@ contract CawActionsArchive is ReentrancyGuard, OnlyOnce, OApp {
         require(prev.status == Status.SLASHED, "Checkpoint already claimed");
         require(block.timestamp >= prev.finalizedAt, "Claim cooldown");
       }
-      require(block.timestamp >= _checkpointClaimReopensAt[networkId][cp], "Claim cooldown");
       unchecked { ++cp; }
     }
 
@@ -809,13 +801,11 @@ contract CawActionsArchive is ReentrancyGuard, OnlyOnce, OApp {
   }
 
   function checkpointClaimReopensAt(uint32 networkId, uint256 cp) public view returns (uint64) {
-    uint64 stored = _checkpointClaimReopensAt[networkId][cp];
     uint256 sid = _checkpointClaimed[networkId][cp];
     if (sid != 0 && submissions[sid].status == Status.SLASHED) {
-      uint64 slashReopen = submissions[sid].finalizedAt;
-      return slashReopen > stored ? slashReopen : stored;
+      return submissions[sid].finalizedAt;
     }
-    return stored;
+    return 0;
   }
 
   function isRangeAvailable(uint32 networkId, uint256 start, uint256 end) external view returns (bool) {
