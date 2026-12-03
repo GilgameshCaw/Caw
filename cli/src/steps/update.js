@@ -905,37 +905,100 @@ export async function buildFrontend(installDir) {
   })
 }
 
+function detectApiPort(installDir) {
+  const configPath = path.join(installDir, 'client', 'config.json')
+  if (!fs.existsSync(configPath)) return null
+  const services = JSON.parse(fs.readFileSync(configPath, 'utf8'))
+  const api = services.find(service => service.service === 'Api')
+  if (!api) return null
+  const port = api.config?.port ?? 4000
+  if (!Number.isInteger(port) || port < 1 || port > 65535) {
+    throw new Error('Invalid API port in client/config.json')
+  }
+  return port
+}
+
+export async function waitForApi(port, allowLegacyHealth = false) {
+  const deadline = performance.now() + 30_000
+  const origin = `http://127.0.0.1:${port}`
+  let lastEndpoint = '/api/ready'
+  let checkLegacyHealth = false
+  let sawReadiness = false
+  let lastResult = 'no response'
+
+  while (performance.now() < deadline) {
+    const endpoint = checkLegacyHealth ? '/api/health' : '/api/ready'
+    checkLegacyHealth = false
+    lastEndpoint = endpoint
+    try {
+      const timeout = Math.max(1, Math.ceil(Math.min(2500, deadline - performance.now())))
+      const response = await fetch(origin + endpoint, {
+        redirect: 'manual',
+        signal: AbortSignal.timeout(timeout),
+      })
+      await response.body?.cancel()
+      if (response.status === 200) return endpoint
+      lastResult = `HTTP ${response.status}`
+      if (endpoint === '/api/ready') {
+        // Once the API has answered a readiness check, keep waiting for readiness.
+        sawReadiness ||= response.status !== 404
+        if (allowLegacyHealth && !sawReadiness && response.status === 404) {
+          checkLegacyHealth = true
+          continue
+        }
+      }
+    } catch (e) {
+      lastResult = e.name === 'TimeoutError' ? 'request timed out' : 'connection failed'
+    }
+    const remaining = deadline - performance.now()
+    if (remaining > 0) await new Promise(r => setTimeout(r, Math.min(250, remaining)))
+  }
+
+  throw new Error(`API ${lastEndpoint} did not return HTTP 200 within 30 seconds (last probe: ${lastResult})`)
+}
+
 /**
- * Phase 6: pm2 restart with health check. We restart, wait 3 seconds,
- * then check the process is `online` and the restart counter didn't
- * jump (indicating a crash loop). Failure dumps the last 30 lines of
- * pm2 log so the operator sees why immediately.
+ * Restart PM2 and check for a crash loop. API installs must also start
+ * answering requests before the update is reported as complete.
  */
-export async function restartAndVerify(appName) {
+export async function restartAndVerify(appName, apiPort = null, allowLegacyHealth = false) {
   const before = pm2State(appName)
   const sp = ora(`Restarting ${appName}...`).start()
-  try {
-    runCapture(`pm2 restart ${appName} --update-env`, { stdio: 'pipe' })
-    sp.text = 'Restart issued — waiting 3s for health check...'
-    await new Promise(r => setTimeout(r, 3000))
+  const verifyProcess = () => {
     const after = pm2State(appName)
-    if (after.status !== 'online') {
-      sp.fail(`Process ${appName} is ${after.status} after restart`)
-      dumpRecentLogs(appName)
-      throw new Error('Restart failed: process not online')
+    if (after?.status !== 'online') {
+      throw new Error(`Process ${appName} is ${after?.status ?? 'missing'} after restart`)
     }
     if (before && after.restarts > before.restarts + 1) {
-      // +1 for the restart we just issued; >+1 means it's looping.
-      sp.fail(`Process ${appName} appears to be in a restart loop`)
-      dumpRecentLogs(appName)
-      throw new Error('Restart loop detected')
+      throw new Error(`Process ${appName} appears to be in a restart loop`)
     }
-    sp.succeed(`${appName} restarted cleanly`)
+  }
+
+  try {
+    runCapture(`pm2 restart ${appName} --update-env`, { stdio: 'pipe' })
+    sp.text = 'Restart issued — waiting 3s to check PM2...'
+    await new Promise(r => setTimeout(r, 3000))
+    verifyProcess()
+
+    if (apiPort !== null) {
+      sp.text = `Waiting for the API on port ${apiPort}...`
+      const endpoint = await waitForApi(apiPort, allowLegacyHealth)
+      verifyProcess()
+      if (endpoint === '/api/health') {
+        sp.succeed(`${appName} restarted cleanly (legacy API /api/health returned HTTP 200, liveness only)`)
+      } else {
+        sp.succeed(`${appName} restarted cleanly (API /api/ready returned HTTP 200)`)
+      }
+    } else {
+      sp.succeed(`${appName} restarted cleanly`)
+    }
   } catch (e) {
     sp.fail(`Restart failed: ${e.message?.split('\n')[0]}`)
+    dumpRecentLogs(appName)
     throw e
   }
 }
+
 
 function pm2State(appName) {
   try {
@@ -964,14 +1027,37 @@ function dumpRecentLogs(appName) {
  * the confirmation flow. Called from cli/bin/caw.js as `caw update`.
  */
 export async function runUpdate(installDir, opts = {}) {
-  section(`Updating install at ${dim(installDir)}`)
-
   // The install dir is owned by `caw` (set by startServices' chown) but the
   // CLI runs as root via sudo. Modern Git refuses to operate on repos owned
   // by other users unless the path is in safe.directory. Add it for root's
   // global config — idempotent, cheap, and saves the operator a googling
   // detour the first time they run `caw update`.
   ensureGitSafeDirectory(installDir)
+
+  const gitDir = execFileSync('git', ['rev-parse', '--absolute-git-dir'], {
+    cwd: installDir,
+    encoding: 'utf8',
+  }).trim()
+  const lockFd = fs.openSync(gitDir, 'r')
+  try {
+    // The parent and flock share the open file description, so the lock
+    // survives the flock command and is released when the descriptor closes.
+    try {
+      execFileSync('flock', ['--exclusive', '--nonblock', '--conflict-exit-code', '75', '3'], {
+        stdio: ['ignore', 'ignore', 'pipe', lockFd],
+      })
+    } catch (error) {
+      if (error.status === 75) throw new Error('Another caw update is already running for this checkout')
+      throw error
+    }
+    await runLockedUpdate(installDir, gitDir, opts)
+  } finally {
+    fs.closeSync(lockFd)
+  }
+}
+
+async function runLockedUpdate(installDir, gitDir, opts) {
+  section(`Updating install at ${dim(installDir)}`)
 
   const appName = detectAppName(installDir)
   if (!appName && !opts.skipRestart) {
@@ -982,12 +1068,16 @@ export async function runUpdate(installDir, opts = {}) {
   const prevHead = runCapture(`git -C ${installDir} rev-parse HEAD`, { stdio: 'pipe' })
   const { incoming, dirty, upstream } = await previewUpdate(installDir)
 
-  // --rebuild: re-run the full post-pull pipeline (yarn install, prisma
-  // generate, FE build, pm2 restart) even when there are no new commits.
-  // Recovers from a previous run that pulled the code but bailed before
-  // the dependent steps finished — common when the first run fails
-  // mid-deploy and the second sees "Already at latest" and short-circuits.
-  if (incoming.length === 0 && !opts.rebuild) {
+  const pendingPath = path.join(gitDir, 'caw-update-pending')
+  const pendingHead = fs.existsSync(pendingPath) ? fs.readFileSync(pendingPath, 'utf8').trim() : null
+  if (pendingHead !== null && !/^[a-f0-9]{40}$/.test(pendingHead)) {
+    throw new Error('Invalid pending update revision')
+  }
+  if (pendingHead) console.log(dim('  Resuming unfinished update'))
+
+  // --rebuild also reruns the post-pull pipeline on a current checkout
+  // without a pending update record.
+  if (incoming.length === 0 && !opts.rebuild && !pendingHead) {
     console.log(success(`  Already at latest (${dim(upstream)})`))
     return
   }
@@ -1027,9 +1117,9 @@ export async function runUpdate(installDir, opts = {}) {
 
   // Confirmation gate. --yes skips for headless runs.
   if (!opts.yes) {
-    const message = incoming.length > 0
-      ? 'Apply these updates?'
-      : 'Re-run yarn install + build + restart?'
+    let message = 'Re-run yarn install + build + restart?'
+    if (pendingHead) message = 'Resume the unfinished update?'
+    else if (incoming.length > 0) message = 'Apply these updates?'
     const { confirm } = await inquirer.prompt([{
       type: 'confirm', name: 'confirm',
       message,
@@ -1042,7 +1132,13 @@ export async function runUpdate(installDir, opts = {}) {
   }
 
   // ---- Apply phase ----
-  const codeResult = await applyCodeUpdate(installDir, prevHead, { rebuild: !!opts.rebuild })
+  // Record the pre-pull revision before changing the checkout.
+  if (!pendingHead) fs.writeFileSync(pendingPath, prevHead + '\n', { flag: 'wx', mode: 0o600 })
+  // An unfinished update can have partially applied any post-pull step.
+  // Rerun all build steps even when the saved revision cannot identify them.
+  const codeResult = await applyCodeUpdate(installDir, prevHead, {
+    rebuild: !!opts.rebuild || pendingHead !== null,
+  })
 
   // Re-plan migrations: the pull may have added new ones we haven't seen.
   // We don't currently surface "new since the pull" separately — the
@@ -1188,7 +1284,7 @@ export async function runUpdate(installDir, opts = {}) {
   }
 
   if (appName && !opts.skipRestart) {
-    await restartAndVerify(appName)
+    await restartAndVerify(appName, detectApiPort(installDir), opts.allowLegacyHealth)
   }
 
   // Re-establish the /usr/local/bin/caw symlink. Bootstraps operators who
@@ -1197,5 +1293,6 @@ export async function runUpdate(installDir, opts = {}) {
   ensureCliSymlink()
 
   console.log()
+  fs.unlinkSync(pendingPath)
   console.log(success(`  Update complete (${codeResult.newHead.slice(0, 7)})`))
 }

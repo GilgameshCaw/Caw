@@ -528,6 +528,7 @@ program
   .option('--force', 'Allow destructive migrations (DROP TABLE, DROP COLUMN, etc) — USE WITH CARE')
   .option('--rebuild', 'Re-run yarn install + prisma generate + FE build + restart even if there are no new commits (recovery from a partial previous run)')
   .option('--no-migrations', 'Skip the migration apply phase')
+  .option('--allow-legacy-health', 'Allow liveness-only verification for a known legacy API without /api/ready')
   .option('--no-restart', 'Skip the pm2 restart phase')
   .option('--skip-verify-schema', 'Skip the schema-drift check (escape hatch — fix and remove ASAP)')
   .action(async (opts) => {
@@ -539,6 +540,7 @@ program
         rebuild: opts.rebuild,
         skipMigrations: opts.migrations === false,
         skipRestart: opts.restart === false,
+        allowLegacyHealth: opts.allowLegacyHealth,
         skipVerifySchema: opts.skipVerifySchema,
       })
     } catch (e) {
