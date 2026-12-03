@@ -129,7 +129,7 @@ contract CawActionsArchive is ReentrancyGuard, OnlyOnce, OApp {
   mapping(uint256 => uint256) internal validatorSubmissionsIndexPlusOne;
 
   /// @notice networkId => checkpointId => submissionId that covers it
-  mapping(uint32 => mapping(uint256 => uint256)) public checkpointClaimed;
+  mapping(uint32 => mapping(uint256 => uint256)) internal _checkpointClaimed;
 
   // ── Bounded-lookahead per network ───────────────────────────────────────────
   // Highest checkpoint id finalized so far for a network. A submission may not
@@ -148,7 +148,9 @@ contract CawActionsArchive is ReentrancyGuard, OnlyOnce, OApp {
   /// @notice networkId => checkpointId => earliest timestamp at which the checkpoint can be
   ///         re-claimed. Set to block.timestamp + CLAIM_COOLDOWN on every slash so attacker
   ///         bots cannot immediately re-claim within 1-2 blocks after a slash.
-  mapping(uint32 => mapping(uint256 => uint64)) public checkpointClaimReopensAt;
+  // Legacy per-checkpoint cooldown map retained for storage layout compatibility;
+  // post-slash cooldowns are now stored O(1) per submission in Submission.finalizedAt.
+  mapping(uint32 => mapping(uint256 => uint64)) internal _checkpointClaimReopensAt;
 
   /// @notice submissionId => checkpointId => correctHash from LZ
   mapping(uint256 => mapping(uint256 => bytes32)) public challengeHash;
@@ -323,8 +325,13 @@ contract CawActionsArchive is ReentrancyGuard, OnlyOnce, OApp {
 
     // Ensure no checkpoint in the range is already claimed or within its post-slash cooldown
     for (uint256 cp = startCheckpointId; cp <= endCheckpointId; ) {
-      require(checkpointClaimed[networkId][cp] == 0, "Checkpoint already claimed");
-      require(block.timestamp >= checkpointClaimReopensAt[networkId][cp], "Claim cooldown");
+      uint256 prevId = _checkpointClaimed[networkId][cp];
+      if (prevId != 0) {
+        Submission storage prev = submissions[prevId];
+        require(prev.status == Status.SLASHED, "Checkpoint already claimed");
+        require(block.timestamp >= prev.finalizedAt, "Claim cooldown");
+      }
+      require(block.timestamp >= _checkpointClaimReopensAt[networkId][cp], "Claim cooldown");
       unchecked { ++cp; }
     }
 
@@ -351,7 +358,7 @@ contract CawActionsArchive is ReentrancyGuard, OnlyOnce, OApp {
     });
 
     for (uint256 cp = startCheckpointId; cp <= endCheckpointId; ) {
-      checkpointClaimed[networkId][cp] = submissionId;
+      _checkpointClaimed[networkId][cp] = submissionId;
       unchecked { ++cp; }
     }
 
@@ -610,16 +617,15 @@ contract CawActionsArchive is ReentrancyGuard, OnlyOnce, OApp {
     stakes[validator] = 0;
 
     uint256[] storage subIds = validatorSubmissions[validator];
+    uint64 reopensAt = uint64(block.timestamp + CLAIM_COOLDOWN);
     for (uint256 i = 0; i < subIds.length; ) {
       uint256 sid = subIds[i];
       Submission storage s = submissions[sid];
       if (s.status == Status.PENDING) {
         s.status = Status.SLASHED;
-        for (uint256 cp = s.startCheckpointId; cp <= s.endCheckpointId; ) {
-          checkpointClaimed[s.networkId][cp] = 0;
-          checkpointClaimReopensAt[s.networkId][cp] = uint64(block.timestamp + CLAIM_COOLDOWN);
-          unchecked { ++cp; }
-        }
+        // Reuse finalizedAt (unused once SLASHED) to record the post-slash claim
+        // cooldown O(1) per submission instead of O(checkpoints) SSTOREs.
+        s.finalizedAt = reopensAt;
       }
       unchecked { ++i; }
     }
@@ -797,9 +803,26 @@ contract CawActionsArchive is ReentrancyGuard, OnlyOnce, OApp {
   // VIEW HELPERS
   // ============================================
 
+  function checkpointClaimed(uint32 networkId, uint256 cp) public view returns (uint256) {
+    uint256 sid = _checkpointClaimed[networkId][cp];
+    if (sid != 0 && submissions[sid].status == Status.SLASHED) return 0;
+    return sid;
+  }
+
+  function checkpointClaimReopensAt(uint32 networkId, uint256 cp) public view returns (uint64) {
+    uint64 stored = _checkpointClaimReopensAt[networkId][cp];
+    uint256 sid = _checkpointClaimed[networkId][cp];
+    if (sid != 0 && submissions[sid].status == Status.SLASHED) {
+      uint64 slashReopen = submissions[sid].finalizedAt;
+      return slashReopen > stored ? slashReopen : stored;
+    }
+    return stored;
+  }
+
   function isRangeAvailable(uint32 networkId, uint256 start, uint256 end) external view returns (bool) {
     for (uint256 cp = start; cp <= end; ) {
-      if (checkpointClaimed[networkId][cp] != 0) return false;
+      if (checkpointClaimed(networkId, cp) != 0) return false;
+      if (block.timestamp < checkpointClaimReopensAt(networkId, cp)) return false;
       unchecked { ++cp; }
     }
     return true;

@@ -66,7 +66,7 @@
     "type": "t_mapping(t_uint256,t_uint256)"
   },
   {
-    "label": "checkpointClaimed",
+    "label": "_checkpointClaimed",
     "slot": "11",
     "offset": 0,
     "type": "t_mapping(t_uint32,t_mapping(t_uint256,t_uint256))"
@@ -78,7 +78,7 @@
     "type": "t_mapping(t_uint32,t_uint256)"
   },
   {
-    "label": "checkpointClaimReopensAt",
+    "label": "_checkpointClaimReopensAt",
     "slot": "13",
     "offset": 0,
     "type": "t_mapping(t_uint32,t_mapping(t_uint256,t_uint64))"
