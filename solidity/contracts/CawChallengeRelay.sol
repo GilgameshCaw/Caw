@@ -44,9 +44,10 @@ contract CawChallengeRelay is OnlyOnce, OApp {
   ///         highest existing checkpoint from networkActionCount.
   uint256 public constant CHECKPOINT_INTERVAL = 32;
 
-  /// @notice Gas for the archive's non-existence resolve (a single status read +
-  ///         slash loop; sized like one challenge cp's worth of work + base).
-  uint128 public constant NONEXIST_GAS = 200_000;
+  /// @notice LZ executor gas budget for non-existence proofs. With O(submissions)
+  ///         lazy checkpoint release in CawActionsArchive._executeSlash, even the
+  ///         worst-case 16 pending submissions fit comfortably within 500_000 gas.
+  uint128 public constant NONEXIST_GAS = 500_000;
 
   // Message-type discriminator prefixed to every LZ payload so the
   // archive can distinguish a normal fraud proof (MSG_CHALLENGE) from a

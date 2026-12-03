@@ -60,8 +60,9 @@ contract CawActionsArchive is ReentrancyGuard, OnlyOnce, OApp {
   // ============================================
 
   uint256 public constant CHALLENGE_PERIOD = 2 days;
-  // After a slash zeroes checkpointClaimed, an adversary could re-claim the freed
-  // checkpoint within 1-2 blocks (~2s on fast L2s). A 10-minute cooldown lets honest
+  // After a slash marks a submission SLASHED (lazily releasing its checkpoint claims),
+  // an adversary could re-claim the freed checkpoint within 1-2 blocks (~2s on fast L2s).
+  // A 10-minute cooldown (stored in Submission.finalizedAt on slash) lets honest
   // validators reliably win the post-slash re-claim race with periodic re-submission.
   uint64 public constant CLAIM_COOLDOWN = 10 minutes;
   // Stake sizing vs. selective-censorship griefing: at 0.01 ETH per grief cycle a ~$50K
@@ -71,12 +72,10 @@ contract CawActionsArchive is ReentrancyGuard, OnlyOnce, OApp {
   uint256 public constant MIN_STAKE = 0.05 ether;
   uint256 public constant CHECKPOINT_INTERVAL = 32;
   uint256 public constant MAX_CHECKPOINTS_PER_SUBMISSION = 256;
-  /// @notice Cap pending submissions per validator so the slash loop (which iterates
-  ///         validatorSubmissions[]) can never exceed L2 block gas. Worst case is
-  ///         16 pending × 256 checkpoints = 4096 checkpoints, and the slash loop writes
-  ///         two SSTOREs per checkpoint (checkpointClaimed = 0 and
-  ///         checkpointClaimReopensAt), so ~8192 SSTOREs worst case — comfortably within
-  ///         an L2 block. (Audit finding H-6 / ARC-GAS-1.)
+  /// @notice Cap pending submissions per validator so the O(submissions) slash loop
+  ///         (which iterates validatorSubmissions[] and updates each submission's
+  ///         status/finalizedAt in O(1)) stays well within L2 and LZ gas budgets.
+  ///         (Audit finding H-6 / ARC-GAS-1.)
   uint256 public constant MAX_PENDING_PER_VALIDATOR = 16;
 
   /// @notice Max checkpoints a submission may reach past the highest finalized
@@ -129,7 +128,7 @@ contract CawActionsArchive is ReentrancyGuard, OnlyOnce, OApp {
   mapping(uint256 => uint256) internal validatorSubmissionsIndexPlusOne;
 
   /// @notice networkId => checkpointId => submissionId that covers it
-  mapping(uint32 => mapping(uint256 => uint256)) public checkpointClaimed;
+  mapping(uint32 => mapping(uint256 => uint256)) internal _checkpointClaimed;
 
   // ── Bounded-lookahead per network ───────────────────────────────────────────
   // Highest checkpoint id finalized so far for a network. A submission may not
@@ -144,11 +143,6 @@ contract CawActionsArchive is ReentrancyGuard, OnlyOnce, OApp {
   // submission challengeable. A small fabricated lookahead is still possible but
   // is challengeable as soon as the source produces the real hash (in-window).
   mapping(uint32 => uint256) public lastFinalizedCheckpoint;
-
-  /// @notice networkId => checkpointId => earliest timestamp at which the checkpoint can be
-  ///         re-claimed. Set to block.timestamp + CLAIM_COOLDOWN on every slash so attacker
-  ///         bots cannot immediately re-claim within 1-2 blocks after a slash.
-  mapping(uint32 => mapping(uint256 => uint64)) public checkpointClaimReopensAt;
 
   /// @notice submissionId => checkpointId => correctHash from LZ
   mapping(uint256 => mapping(uint256 => bytes32)) public challengeHash;
@@ -323,8 +317,12 @@ contract CawActionsArchive is ReentrancyGuard, OnlyOnce, OApp {
 
     // Ensure no checkpoint in the range is already claimed or within its post-slash cooldown
     for (uint256 cp = startCheckpointId; cp <= endCheckpointId; ) {
-      require(checkpointClaimed[networkId][cp] == 0, "Checkpoint already claimed");
-      require(block.timestamp >= checkpointClaimReopensAt[networkId][cp], "Claim cooldown");
+      uint256 prevId = _checkpointClaimed[networkId][cp];
+      if (prevId != 0) {
+        Submission storage prev = submissions[prevId];
+        require(prev.status == Status.SLASHED, "Checkpoint already claimed");
+        require(block.timestamp >= prev.finalizedAt, "Claim cooldown");
+      }
       unchecked { ++cp; }
     }
 
@@ -351,7 +349,7 @@ contract CawActionsArchive is ReentrancyGuard, OnlyOnce, OApp {
     });
 
     for (uint256 cp = startCheckpointId; cp <= endCheckpointId; ) {
-      checkpointClaimed[networkId][cp] = submissionId;
+      _checkpointClaimed[networkId][cp] = submissionId;
       unchecked { ++cp; }
     }
 
@@ -610,16 +608,15 @@ contract CawActionsArchive is ReentrancyGuard, OnlyOnce, OApp {
     stakes[validator] = 0;
 
     uint256[] storage subIds = validatorSubmissions[validator];
+    uint64 reopensAt = uint64(block.timestamp + CLAIM_COOLDOWN);
     for (uint256 i = 0; i < subIds.length; ) {
       uint256 sid = subIds[i];
       Submission storage s = submissions[sid];
       if (s.status == Status.PENDING) {
         s.status = Status.SLASHED;
-        for (uint256 cp = s.startCheckpointId; cp <= s.endCheckpointId; ) {
-          checkpointClaimed[s.networkId][cp] = 0;
-          checkpointClaimReopensAt[s.networkId][cp] = uint64(block.timestamp + CLAIM_COOLDOWN);
-          unchecked { ++cp; }
-        }
+        // Reuse finalizedAt (unused once SLASHED) to record the post-slash claim
+        // cooldown O(1) per submission instead of O(checkpoints) SSTOREs.
+        s.finalizedAt = reopensAt;
       }
       unchecked { ++i; }
     }
@@ -797,9 +794,24 @@ contract CawActionsArchive is ReentrancyGuard, OnlyOnce, OApp {
   // VIEW HELPERS
   // ============================================
 
+  function checkpointClaimed(uint32 networkId, uint256 cp) public view returns (uint256) {
+    uint256 sid = _checkpointClaimed[networkId][cp];
+    if (sid != 0 && submissions[sid].status == Status.SLASHED) return 0;
+    return sid;
+  }
+
+  function checkpointClaimReopensAt(uint32 networkId, uint256 cp) public view returns (uint64) {
+    uint256 sid = _checkpointClaimed[networkId][cp];
+    if (sid != 0 && submissions[sid].status == Status.SLASHED) {
+      return submissions[sid].finalizedAt;
+    }
+    return 0;
+  }
+
   function isRangeAvailable(uint32 networkId, uint256 start, uint256 end) external view returns (bool) {
     for (uint256 cp = start; cp <= end; ) {
-      if (checkpointClaimed[networkId][cp] != 0) return false;
+      if (checkpointClaimed(networkId, cp) != 0) return false;
+      if (block.timestamp < checkpointClaimReopensAt(networkId, cp)) return false;
       unchecked { ++cp; }
     }
     return true;
