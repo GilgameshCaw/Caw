@@ -242,9 +242,9 @@ contract CawCapOracle {
 
     uint192 currentRatio = cawActions.capStateRatio();
 
-    if (!fresh) {
-      // Oracle stale or under-populated. If CawActions has a live ratio,
-      // clear it so the cap goes dormant. Otherwise no-op.
+    if (!fresh || newRatio == 0) {
+      // Oracle stale, under-populated, or zero TWAP (e.g. empty/frozen pool).
+      // Clear a live ratio so the cap goes dormant (consistent with capForAction).
       if (currentRatio != 0) {
         cawActions.setCapRatio(0);
         lastSuccessfulCapPushAt = uint64(block.timestamp);
@@ -292,8 +292,8 @@ contract CawCapOracle {
 
     (, uint192 currentTipRatio) = cawActions.tipState();
 
-    if (!fresh) {
-      // Oracle stale or under-populated. Clear if CawActions has a live tip ratio.
+    if (!fresh || newRatio == 0) {
+      // Oracle stale, under-populated, or zero TWAP. Clear if CawActions has a live tip ratio.
       if (currentTipRatio != 0) {
         cawActions.setTipRatio(0);
         lastSuccessfulTipPushAt = uint64(block.timestamp);
