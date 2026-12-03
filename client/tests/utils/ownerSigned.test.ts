@@ -35,17 +35,32 @@ describe('ownerSigned', function () {
       restores.push(() => { if (had) model[method] = prev; else delete model[method] })
     }
     stub('tokenOwnerSince', 'findUnique', async (a: any) => table.get(a.where.tokenId) ?? null)
-    stub('tokenOwnerSince', 'upsert', async (a: any) => {
-      upserts++
-      const cur = table.get(a.where.tokenId)
-      const next = cur ? { ...cur, ...a.update } : { ...a.create }
-      table.set(a.where.tokenId, next)
-      return next
-    })
+    const prevExecRaw = (prisma as any).$executeRaw
+    ;(prisma as any).$executeRaw = async (_strings: TemplateStringsArray, tokenId: number, ownerLc: string, block: bigint, logIndex: number) => {
+      const cur = table.get(tokenId)
+      if (!cur) {
+        upserts++
+        table.set(tokenId, { tokenId, owner: ownerLc, previousOwner: null, sinceBlock: block, sinceLogIndex: logIndex })
+        return 1
+      }
+      const newer = block > cur.sinceBlock || (block === cur.sinceBlock && logIndex > cur.sinceLogIndex)
+      if (newer && cur.owner !== ownerLc) {
+        upserts++
+        table.set(tokenId, { tokenId, owner: ownerLc, previousOwner: cur.owner, sinceBlock: block, sinceLogIndex: logIndex })
+        return 1
+      }
+      return 0
+    }
+    restores.push(() => { (prisma as any).$executeRaw = prevExecRaw })
     stub('action', 'findFirst', async (a: any) => {
       actionCalls.push(a)
       const c = a.where.rawEvent?.blockNumber
-      const hit = actionBlocks.find(b => !c || (c.gt !== undefined && b > c.gt) || (c.lte !== undefined && b <= c.lte))
+      const hit = actionBlocks.find(b =>
+        !c
+        || (c.gt !== undefined && b > c.gt)
+        || (c.lt !== undefined && b < c.lt)
+        || (c.lte !== undefined && b <= c.lte),
+      )
       return hit === undefined ? null : { id: 1 }
     })
     restore = () => restores.forEach(r => r())
@@ -122,6 +137,12 @@ describe('ownerSigned', function () {
       await recordOwnerSet(7, '0xaaaa000000000000000000000000000000000001', 300, 0)
       actionBlocks = [150n]
       expect(await ownerHasSigned(7)).to.equal(true)
+    })
+
+    it('same-block action does not count even on the first observed OwnerSet (F-03)', async () => {
+      await recordOwnerSet(7, '0xaaaa000000000000000000000000000000000001', 300, 0)
+      actionBlocks = [300n]
+      expect(await ownerHasSigned(7)).to.equal(false)
     })
 
     it('a re-stamp of the same owner after a mint does not move the boundary', async () => {

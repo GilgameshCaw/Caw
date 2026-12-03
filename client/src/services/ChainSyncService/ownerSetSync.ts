@@ -12,7 +12,19 @@ const CHUNK_SIZE = 2000 // blocks per getLogs call, as in the L2 session loop
 // getLogs calls per run; a node far behind the head catches up over several runs.
 const MAX_CHUNKS_PER_RUN = 25
 
-let running = false
+let generation = 0
+let inFlight: Promise<void> | null = null
+
+/**
+ * Advance the sync generation and detach any in-flight run.
+ * Called on ChainSyncService start/stop so a stalled RPC from a prior
+ * service generation can never write TokenOwnerSince rows or advance the
+ * cursor after a same-process restart.
+ */
+export function resetOwnerSetSync(): void {
+  generation++
+  inFlight = null
+}
 
 // Public RPCs drop old history ("pruned history unavailable"). A range that will
 // never be answered would hold the cursor for good, so it is skipped (its events
@@ -58,44 +70,65 @@ export async function syncOwnerSetEvents(
   makeContract: (provider: any) => { filters: { OwnerSet(): any }; queryFilter(f: any, from: number, to: number): Promise<any[]> } =
     p => new Contract(CAW_NAMES_L2_ADDRESS, OWNER_SET_ABI as any, p) as any,
 ): Promise<void> {
-  if (!l2Provider || running) return
-  running = true
-  try {
+  if (!l2Provider) return
+  // If a prior tick is still in flight (e.g. a stalled RPC), await it rather
+  // than returning immediately so ChainSyncService does not beat the loop's
+  // heartbeat while no synchronization progress is being made.
+  if (inFlight) return inFlight
+
+  const myGen = generation
+  const isStale = () => myGen !== generation
+
+  const run = (async () => {
     const contract = makeContract(l2Provider)
     const latest = await l2Provider.getBlockNumber()
+    if (isStale()) return
     let from = await getCursor()
+    if (isStale()) return
     if (from === null) {
-      from = await firstActionBlock(Number((await l2Provider.getNetwork()).chainId))
-      if (from === null) return
+      const network = await l2Provider.getNetwork()
+      if (isStale()) return
+      from = await firstActionBlock(Number(network.chainId))
+      if (isStale() || from === null) return
       console.log(`[ChainSync:OwnerSet] Bootstrapping from block ${from}, the earliest indexed action`)
     }
     let cursor = from + 1
     let seen = 0
     let chunks = 0
     while (cursor <= latest && chunks < MAX_CHUNKS_PER_RUN) {
+      if (isStale()) return
       chunks++
       const to = Math.min(cursor + CHUNK_SIZE - 1, latest)
       let events: any[]
       try {
         events = await contract.queryFilter(contract.filters.OwnerSet(), cursor, to)
       } catch (err: any) {
+        if (isStale()) return
         if (!isPrunedHistory(err)) throw err
         console.warn(`[ChainSync:OwnerSet] Blocks ${cursor}-${to} are pruned on this RPC; skipping them`)
         events = []
       }
+      if (isStale()) return
       events.sort((a: any, b: any) => (a.blockNumber - b.blockNumber) || ((a.index ?? a.logIndex ?? 0) - (b.index ?? b.logIndex ?? 0)))
       for (const ev of events as any[]) {
+        if (isStale()) return
         const args = ev.args
         if (!args) continue
         await recordOwnerSet(Number(args.tokenId), String(args.newOwner), ev.blockNumber, ev.index ?? ev.logIndex ?? 0)
       }
+      if (isStale()) return
       seen += events.length
       await setCursor(to)
       cursor = to + 1
     }
     if (seen > 0) console.log(`[ChainSync:OwnerSet] Indexed ${seen} event(s) through block ${cursor - 1}`)
+  })()
+
+  inFlight = run
+  try {
+    await run
   } finally {
-    running = false
+    if (inFlight === run) inFlight = null
   }
 }
 

@@ -10,6 +10,7 @@ describe('syncOwnerSetEvents', function () {
 
   let sync: (p: any, f?: any) => Promise<void>
   let run: (p: any, onError?: (e: unknown) => void, f?: any) => Promise<void>
+  let resetSync: () => void
   let failDb = false
   let chainData: Map<string, any>
   let owners: Map<number, any>
@@ -39,6 +40,7 @@ describe('syncOwnerSetEvents', function () {
     const mod = await import('../../../src/services/ChainSyncService/ownerSetSync')
     sync = mod.syncOwnerSetEvents
     run = mod.runOwnerSetSync
+    resetSync = mod.resetOwnerSetSync
     const restores: Array<() => void> = []
     const stub = (m: string, method: string, fn: (a: any) => any) => {
       const model: any = (prisma as any)[m]
@@ -55,11 +57,21 @@ describe('syncOwnerSetEvents', function () {
     })
     stub('chainData', 'upsert', async (a: any) => { chainData.set(a.where.key, { value: a.update.value }); return {} })
     stub('tokenOwnerSince', 'findUnique', async (a: any) => owners.get(a.where.tokenId) ?? null)
-    stub('tokenOwnerSince', 'upsert', async (a: any) => {
-      const cur = owners.get(a.where.tokenId)
-      owners.set(a.where.tokenId, cur ? { ...cur, ...a.update } : { ...a.create })
-      return {}
-    })
+    const prevExecRaw = (prisma as any).$executeRaw
+    ;(prisma as any).$executeRaw = async (_strings: TemplateStringsArray, tokenId: number, ownerLc: string, block: bigint, logIndex: number) => {
+      const cur = owners.get(tokenId)
+      if (!cur) {
+        owners.set(tokenId, { tokenId, owner: ownerLc, previousOwner: null, sinceBlock: block, sinceLogIndex: logIndex })
+        return 1
+      }
+      const newer = block > cur.sinceBlock || (block === cur.sinceBlock && logIndex > cur.sinceLogIndex)
+      if (newer && cur.owner !== ownerLc) {
+        owners.set(tokenId, { tokenId, owner: ownerLc, previousOwner: cur.owner, sinceBlock: block, sinceLogIndex: logIndex })
+        return 1
+      }
+      return 0
+    }
+    restores.push(() => { (prisma as any).$executeRaw = prevExecRaw })
     restore = () => restores.forEach(r => r())
   })
 
@@ -213,6 +225,33 @@ describe('syncOwnerSetEvents', function () {
       expect(seen).to.have.length(0)
       expect(owners.get(7)?.owner).to.equal(A)
       await quiet(() => run(provider(5500), undefined, factory([], 4000)))
+    })
+
+    it('does not resolve overlapping ticks while an RPC call is stalled, and ignores stale generations after reset (F-01)', async () => {
+      chainData.set('l2_owner_set_last_synced_block', { value: { block: 1000 } })
+      let releaseRpc!: (events: any[]) => void
+      const stalledFactory = () => ({
+        filters: { OwnerSet: () => 'f' },
+        queryFilter: () => new Promise<any[]>(resolve => { releaseRpc = resolve }),
+      })
+
+      let tick2Resolved = false
+      const p1 = run(provider(1500), undefined, stalledFactory)
+      // Allow p1 to reach queryFilter
+      await new Promise(r => setTimeout(r, 20))
+      const p2 = run(provider(1500), undefined, stalledFactory).then(() => { tick2Resolved = true })
+      await new Promise(r => setTimeout(r, 20))
+      // Overlapping tick must NOT resolve (and therefore must not beat heartbeat) while p1 is stalled
+      expect(tick2Resolved).to.equal(false)
+
+      // Simulate same-process service restart: advance generation before the stalled RPC returns
+      resetSync()
+      releaseRpc([ev(7, A, 1200)])
+      await Promise.all([p1, p2])
+
+      // Stale generation must not have written owners or advanced the cursor
+      expect(owners.get(7)).to.equal(undefined)
+      expect(chainData.get('l2_owner_set_last_synced_block').value.block).to.equal(1000)
     })
   })
 })

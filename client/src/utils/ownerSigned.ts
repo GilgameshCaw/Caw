@@ -11,27 +11,42 @@ import { prisma } from '../prismaClient'
  * indexed the rows.
  */
 
-/** Record an OwnerSet event. An older event (a replay) or the same owner again (a re-stamp) is ignored. */
+/**
+ * Record an OwnerSet event atomically in PostgreSQL.
+ * An older event (replay or out-of-order concurrent write) or a re-stamp of
+ * the same owner is ignored via the WHERE guard on ON CONFLICT DO UPDATE.
+ */
 export async function recordOwnerSet(tokenId: number, owner: string, blockNumber: number, logIndex: number): Promise<void> {
   const ownerLc = owner.toLowerCase()
   const block = BigInt(blockNumber)
-  const row = await prisma.tokenOwnerSince.findUnique({ where: { tokenId } })
-  if (row) {
-    if (block < row.sinceBlock || (block === row.sinceBlock && logIndex <= row.sinceLogIndex)) return
-    if (row.owner === ownerLc) return
-  }
-  await prisma.tokenOwnerSince.upsert({
-    where: { tokenId },
-    update: { owner: ownerLc, previousOwner: row?.owner ?? null, sinceBlock: block, sinceLogIndex: logIndex },
-    create: { tokenId, owner: ownerLc, previousOwner: null, sinceBlock: block, sinceLogIndex: logIndex },
-  })
+  await prisma.$executeRaw`
+    INSERT INTO "TokenOwnerSince" ("tokenId", "owner", "previousOwner", "sinceBlock", "sinceLogIndex", "updatedAt")
+    VALUES (${tokenId}, ${ownerLc}, NULL, ${block}, ${logIndex}, NOW())
+    ON CONFLICT ("tokenId") DO UPDATE
+    SET
+      "previousOwner" = "TokenOwnerSince"."owner",
+      "owner" = EXCLUDED."owner",
+      "sinceBlock" = EXCLUDED."sinceBlock",
+      "sinceLogIndex" = EXCLUDED."sinceLogIndex",
+      "updatedAt" = NOW()
+    WHERE
+      (
+        "TokenOwnerSince"."sinceBlock" < EXCLUDED."sinceBlock"
+        OR (
+          "TokenOwnerSince"."sinceBlock" = EXCLUDED."sinceBlock"
+          AND "TokenOwnerSince"."sinceLogIndex" < EXCLUDED."sinceLogIndex"
+        )
+      )
+      AND "TokenOwnerSince"."owner" <> EXCLUDED."owner"
+  `
 }
 
 /**
  * True if the owner has signed something with the name since they got it. With
  * no row every action counts. So does the first OwnerSet this node saw for a
- * name that already had actions (it may be a re-stamp, not a change of owner).
- * An action in the same L2 block as the OwnerSet does not count.
+ * name that already had actions in strictly earlier blocks (it may be a
+ * re-stamp, not a change of owner). An action in the same L2 block as the
+ * OwnerSet does not count in either case.
  */
 export async function ownerHasSigned(tokenId: number): Promise<boolean> {
   const since = await prisma.tokenOwnerSince.findUnique({
@@ -41,7 +56,7 @@ export async function ownerHasSigned(tokenId: number): Promise<boolean> {
   let after: bigint | null = since ? since.sinceBlock : null
   if (since && since.previousOwner === null) {
     const earlier = await prisma.action.findFirst({
-      where: { senderId: tokenId, rawEvent: { blockNumber: { lte: since.sinceBlock } } },
+      where: { senderId: tokenId, rawEvent: { blockNumber: { lt: since.sinceBlock } } },
       select: { id: true },
     })
     if (earlier) after = null
