@@ -60,8 +60,9 @@ contract CawActionsArchive is ReentrancyGuard, OnlyOnce, OApp {
   // ============================================
 
   uint256 public constant CHALLENGE_PERIOD = 2 days;
-  // After a slash zeroes checkpointClaimed, an adversary could re-claim the freed
-  // checkpoint within 1-2 blocks (~2s on fast L2s). A 10-minute cooldown lets honest
+  // After a slash marks a submission SLASHED (lazily releasing its checkpoint claims),
+  // an adversary could re-claim the freed checkpoint within 1-2 blocks (~2s on fast L2s).
+  // A 10-minute cooldown (stored in Submission.finalizedAt on slash) lets honest
   // validators reliably win the post-slash re-claim race with periodic re-submission.
   uint64 public constant CLAIM_COOLDOWN = 10 minutes;
   // Stake sizing vs. selective-censorship griefing: at 0.01 ETH per grief cycle a ~$50K
@@ -71,12 +72,10 @@ contract CawActionsArchive is ReentrancyGuard, OnlyOnce, OApp {
   uint256 public constant MIN_STAKE = 0.05 ether;
   uint256 public constant CHECKPOINT_INTERVAL = 32;
   uint256 public constant MAX_CHECKPOINTS_PER_SUBMISSION = 256;
-  /// @notice Cap pending submissions per validator so the slash loop (which iterates
-  ///         validatorSubmissions[]) can never exceed L2 block gas. Worst case is
-  ///         16 pending × 256 checkpoints = 4096 checkpoints, and the slash loop writes
-  ///         two SSTOREs per checkpoint (checkpointClaimed = 0 and
-  ///         checkpointClaimReopensAt), so ~8192 SSTOREs worst case — comfortably within
-  ///         an L2 block. (Audit finding H-6 / ARC-GAS-1.)
+  /// @notice Cap pending submissions per validator so the O(submissions) slash loop
+  ///         (which iterates validatorSubmissions[] and updates each submission's
+  ///         status/finalizedAt in O(1)) stays well within L2 and LZ gas budgets.
+  ///         (Audit finding H-6 / ARC-GAS-1.)
   uint256 public constant MAX_PENDING_PER_VALIDATOR = 16;
 
   /// @notice Max checkpoints a submission may reach past the highest finalized
