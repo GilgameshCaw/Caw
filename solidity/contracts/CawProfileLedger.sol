@@ -641,18 +641,18 @@ contract CawProfileLedger is
   function auth(uint32 cawNetworkId, uint32 tokenId, address owner) public onlyOnMainnet {
     emit Authenticated(cawNetworkId, tokenId);
     authenticated[cawNetworkId][tokenId] = true;
-    if (owner != address(0)) _setOwnerOf(tokenId, owner, uint64(block.number));
+    if (owner != address(0) && ownerOf[tokenId] != owner) _setOwnerOf(tokenId, owner, uint64(block.number));
   }
 
   /// @notice Credit a deposit from a co-deployed L1 contract (no LayerZero involved).
   /// @dev Only callable in mainnet co-deployment mode (`bypassLZ && msg.sender == cawProfile`).
-  /// @dev RT-1: when `owner != address(0)` (mint+deposit path)
-  ///      set the ledger ownerOf so the freshly minted token is operable. The
-  ///      existing-token `depositFor` path passes address(0) to skip it
-  ///      (re-setting would bump epochs and kill live sessions every deposit).
+  /// @dev RT-1: when `owner != address(0)` and `ownerOf[tokenId] != owner` (e.g. plain-minted
+  ///      token on first `depositFor` / `mintAndDeposit`), sync the ledger ownerOf so the token
+  ///      becomes operable. Skipping when `ownerOf[tokenId] == owner` avoids redundant
+  ///      `OwnerSet` events, extra gas, and unnecessary `lastOwnerUpdateBlock` writes.
   function deposit(uint32 cawNetworkId, uint32 tokenId, uint256 amount, address owner) external onlyOnMainnet {
     totalCaw += amount;
-    if (owner != address(0)) _setOwnerOf(tokenId, owner, uint64(block.number));
+    if (owner != address(0) && ownerOf[tokenId] != owner) _setOwnerOf(tokenId, owner, uint64(block.number));
     auth(cawNetworkId, tokenId, address(0)); // ownerOf already handled above
     addToBalance(tokenId, amount);
   }
@@ -666,7 +666,11 @@ contract CawProfileLedger is
   }
 
   /// @notice Update a single token's owner — co-deployment mode only.
+  /// @dev Same-chain direct calls are strictly ordered by EVM execution (no out-of-order
+  ///      LZ delivery), so allow same-block updates (e.g. auth/deposit followed by a transfer
+  ///      or chained transfers in the same block) without weakening cross-chain CL-4 protection.
   function setOwnerOf(uint32 tokenId, address newOwner, uint64 stamp) external onlyOnMainnet {
+    if (stamp != 0 && stamp == lastOwnerUpdateBlock[tokenId]) lastOwnerUpdateBlock[tokenId] = stamp - 1;
     _setOwnerOf(tokenId, newOwner, stamp);
   }
 
