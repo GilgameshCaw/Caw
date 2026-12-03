@@ -833,7 +833,7 @@ async function refreshSettings(configCheckInterval?: number) {
     const map = new Map(rows.map(r => [r.key, r.value]))
     if (map.has('validatorBaseTip'))    liveSettings.validatorBaseTip = BigInt(map.get('validatorBaseTip')!)
     if (map.has('priorityTip'))        liveSettings.priorityTip = BigInt(map.get('priorityTip')!) || DEFAULT_VALIDATOR_TIP * 3n
-    if (map.has('checkInterval'))       liveSettings.checkInterval = Number(map.get('checkInterval')!) || configCheckInterval || 60_000
+    liveSettings.checkInterval = Number(map.get('checkInterval')) || configCheckInterval || 60_000
     if (map.has('minActionsPerBatch'))  liveSettings.minActionsPerBatch = Number(map.get('minActionsPerBatch')!) || 1
     if (map.has('maxWaitTime'))         liveSettings.maxWaitTime = Number(map.get('maxWaitTime')!) || 10_000
     if (map.has('replicationInterval')) liveSettings.replicationInterval = Number(map.get('replicationInterval')!) || 120_000
@@ -5804,13 +5804,8 @@ console.log("succeededKeys", succeededKeys)
     // slowness doesn't trigger a restart, but a truly hung loop will be caught
     // within a few minutes.
     //
-    // The poll loop actually runs every liveSettings.checkInterval (DB-tunable,
-    // default 60s). That is NOT the `checkInterval` from cfg (default 10s) the
-    // timeout used to be derived from: Math.max(10s * 3, 60s) = 60s, i.e. zero
-    // headroom over the real 60s cadence, so the watchdog (checks every 30s)
-    // occasionally fired a fraction of a second before the next heartbeat.
-    // Base the timeout on the live interval instead (4x, at least 3 minutes)
-    // and re-declare it in safePollLoop when the DB setting changes.
+    // Base the watchdog timeout on the effective poll interval, including
+    // database overrides. Allow headroom for the interval plus poll work.
     const pollTimeoutMs = () => Math.max(liveSettings.checkInterval * 4, 180_000)
     let declaredPollTimeoutMs = pollTimeoutMs()
     ctx.declareLoop('poll', declaredPollTimeoutMs)
