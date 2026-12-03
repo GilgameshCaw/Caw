@@ -5,6 +5,7 @@ import { prisma } from '../../prismaClient'
 import { JsonRpcProvider, Contract, verifyTypedData, AbiCoder, dataSlice, id as ethersId } from 'ethers'
 import { makeVerifiedJsonRpcProvider, getL1HttpRpcUrl, getL2HttpRpcUrl, getEthMainnetHttpRpcUrl, redactRpcUrl, isConnectionError } from '../../utils/rpcProvider'
 import { cawNetworkManagerAbi, cawProfileAbi } from '../../abi/generated'
+import { runOwnerSetSync, resetOwnerSetSync } from './ownerSetSync'
 import { NETWORK_MANAGER_ADDRESS, CAW_NAMES_L2_ADDRESS, CAW_PAIR_ADDRESS, CAW_ADDRESS, CAW_NAMES_ADDRESS } from '../../abi/addresses'
 
 // Mainnet token addresses for price fetching (distinct from testnet contract addresses)
@@ -1409,6 +1410,19 @@ export const chainSyncService = {
       ctx.declareLoop('ChainSync:L2Events', 4 * 60 * 1000) // 4× interval (240s)
     }
 
+    // OwnerSet indexing (who holds each name, and from which L2 block): see ownerSetSync.ts
+    resetOwnerSetSync()
+    if (resolvedCfg.l2RpcUrl) {
+      registerTask({
+        name: 'OwnerSet',
+        interval: 60 * 1000,
+        // Never rejects (see runOwnerSetSync): a rejected task would stop this loop's
+        // heartbeat and the watchdog would restart the whole service.
+        sync: () => runOwnerSetSync(l2Provider, maybeRebuildProviders),
+      })
+      ctx.declareLoop('ChainSync:OwnerSet', 4 * 60 * 1000) // 4× interval (240s)
+    }
+
     // Start all tasks
     syncTasks.forEach(task => startTask(task, ctx.heartbeat))
 
@@ -1417,6 +1431,7 @@ export const chainSyncService = {
 
       async stop() {
         console.log('[ChainSync] Stopping service...')
+        resetOwnerSetSync()
         syncTasks.forEach(task => stopTask(task))
         syncTasks.clear()
         await prisma.$disconnect()
