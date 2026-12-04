@@ -147,6 +147,22 @@ Use the verified fingerprint and a completed archive for the transfer. Configure
 )
 ```
 
+### Retry an interrupted transfer
+
+An interrupted SSH transfer can leave a hidden `.caw-*.partial` directory. Keep it out of the restore candidates, even if it contains both filenames. On the source node, rerun the transfer example with the same completed source archive. It generates a fresh bundle name and uploads both files to a new `.partial` directory. Once SCP succeeds, the final SSH command renames that directory to publish the backup set. The previous completed sets remain available while the transfer runs.
+
+On the storage host, list completed sets by their published name and the presence of both files:
+
+```bash
+for bundle in "$HOME"/caw-backups/caw-*/; do
+  if [ -f "$bundle/archive.dump.gpg" ] && [ -f "$bundle/archive.sha256" ]; then
+    printf '%s\n' "${bundle%/}"
+  fi
+done
+```
+
+### Rehearse an off-host restore
+
 For the recovery rehearsal, power off the isolated source node. On the storage host, select a completed backup set and decrypt it with the storage account's GnuPG key. The SHA-256 check must succeed before restoring into an empty database on the recovery host.
 
 ```bash
