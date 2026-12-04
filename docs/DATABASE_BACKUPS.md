@@ -186,6 +186,21 @@ For the recovery rehearsal, power off the isolated source node. On the storage h
 
 Use the checklist in [Restore into a separate database](#restore-into-a-separate-database) to compare the restored data and test the recovery API.
 
+### Retry after a failed database restore
+
+If `pg_restore` fails after decryption and SHA-256 verification, record the exit status and the first error from the restore log. The restore example uses `--exit-on-error --single-transaction`, so PostgreSQL rolls back the restore on error. The database created by `createdb` still exists because it was created separately.
+
+Connect to the failed target as an administrator and check that its schema and data match the pre-restore state. For an initially empty database, confirm that no CAW tables were added. For example, run the following in `psql` connected to the failed target:
+
+```sql
+SELECT schemaname, tablename
+FROM pg_tables
+WHERE schemaname = 'public'
+ORDER BY tablename;
+```
+
+Resolve the cause of the failure. Run the off-host restore example again with the same `bundle` and a new, unused `restore_db` name. Decrypt the same archive again, verify it against its own `archive.sha256`, and let the example create a separate empty database and restore into it. Check that `pg_restore` exits with status 0 and that a known post and its author profile match the backup.
+
 ### Fall back to the previous backup
 
 If GnuPG cannot decrypt the latest backup or the SHA-256 check fails, stop that restore. The script exits before creating the restore database or running `pg_restore`. Keep the failed bundle for diagnosis and use the list of completed sets above to select the previous published backup.
