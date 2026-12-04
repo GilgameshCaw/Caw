@@ -27,7 +27,7 @@
 }
 
 import { Command } from 'commander'
-import { execSync } from 'child_process'
+import { execFileSync, execSync } from 'child_process'
 import fs from 'fs'
 import path from 'path'
 import { fileURLToPath } from 'url'
@@ -753,15 +753,20 @@ program
     }
   })
 
+function runPm2Command(args, errorMessage) {
+  try {
+    execFileSync('pm2', args, { stdio: 'inherit' })
+  } catch (error) {
+    console.error(errorMessage)
+    process.exitCode = error.status > 0 ? error.status : 1
+  }
+}
+
 program
   .command('status')
   .description('Show status of CAW services')
   .action(() => {
-    try {
-      execSync('pm2 list', { stdio: 'inherit' })
-    } catch {
-      console.log('pm2 is not installed or no services are running.')
-    }
+    runPm2Command(['list'], 'Failed to list services.')
   })
 
 program
@@ -769,12 +774,7 @@ program
   .description('Tail CAW service logs')
   .argument('[service]', 'Service name (caw-server, caw-frontend)')
   .action((service) => {
-    const target = service || 'all'
-    try {
-      execSync(`pm2 logs ${target} --lines 50`, { stdio: 'inherit' })
-    } catch {
-      console.log('pm2 is not installed or no services are running.')
-    }
+    runPm2Command(['logs', service || 'all', '--lines', '50'], 'Failed to read service logs.')
   })
 
 program
@@ -782,22 +782,14 @@ program
   .description('Restart CAW services')
   .argument('[service]', 'Service name (or "all")', 'all')
   .action((service) => {
-    try {
-      execSync(`pm2 restart ${service}`, { stdio: 'inherit' })
-    } catch {
-      console.log('Failed to restart services.')
-    }
+    runPm2Command(['restart', service], 'Failed to restart services.')
   })
 
 program
   .command('stop')
   .description('Stop CAW services')
   .action(() => {
-    try {
-      execSync('pm2 stop all', { stdio: 'inherit' })
-    } catch {
-      console.log('Failed to stop services.')
-    }
+    runPm2Command(['stop', 'all'], 'Failed to stop services.')
   })
 
 // Default: show help
