@@ -100,10 +100,12 @@ contract CawProfileQuoter {
     if (lzDestId == cawProfile.mainnetLzId()) return quote;
 
     uint32[] memory tokenIds; address[] memory owners; uint64[] memory stamps;
-    (tokenIds, owners, stamps) = cawProfile.pendingTransferUpdates(lzDestId, msg.sender, 0);
+    // Use non-zero placeholders so includeOwner == 1 even under default eth_call (msg.sender == address(0)),
+    // matching real mintAndDeposit() which always appends the newly minted (newId >= 1, owner != address(0)).
+    (tokenIds, owners, stamps) = cawProfile.pendingTransferUpdates(lzDestId, address(1), 1);
 
     bytes memory payload = abi.encodeWithSelector(
-      _lzBundleSelector, networkId, uint32(0), depositAmount, "", address(0), uint64(0), uint256(0), uint64(0), tokenIds, owners, stamps
+      _lzBundleSelector, networkId, uint32(0), depositAmount, "placeholdr", address(0), uint64(0), uint256(0), uint64(0), tokenIds, owners, stamps
     );
 
     MessagingFee memory lz = cawProfile.lzQuote(networkId, _lzBundleSelector, tokenIds.length, payload, lzDestId, payInLzToken);
@@ -125,7 +127,7 @@ contract CawProfileQuoter {
     if (lzDestId == cawProfile.mainnetLzId()) return quote;
 
     uint32[] memory tokenIds; address[] memory owners; uint64[] memory stamps;
-    (tokenIds, owners, stamps) = cawProfile.pendingTransferUpdates(lzDestId, msg.sender, 0);
+    (tokenIds, owners, stamps) = cawProfile.pendingTransferUpdates(lzDestId, address(1), 1);
 
     bytes memory payload = abi.encodeWithSelector(
       _lzBundleSelector,
@@ -163,16 +165,16 @@ contract CawProfileQuoter {
     if (lzDestId == cawProfile.mainnetLzId()) return quote;
 
     uint32[] memory tokenIds; address[] memory owners; uint64[] memory stamps;
-    (tokenIds, owners, stamps) = cawProfile.pendingTransferUpdates(lzDestId, msg.sender, 0);
+    (tokenIds, owners, stamps) = cawProfile.pendingTransferUpdates(lzDestId, address(1), 1);
 
     bytes memory payload;
     if (sessionKey == address(0)) {
       payload = abi.encodeWithSelector(
-        _lzBundleSelector, networkId, uint32(0), depositAmount, "", address(0), uint64(0), uint256(0), uint64(0), tokenIds, owners, stamps
+        _lzBundleSelector, networkId, uint32(0), depositAmount, "placeholdr", address(0), uint64(0), uint256(0), uint64(0), tokenIds, owners, stamps
       );
     } else {
       payload = abi.encodeWithSelector(
-        _lzBundleSelector, networkId, uint32(0), depositAmount, "",
+        _lzBundleSelector, networkId, uint32(0), depositAmount, "placeholdr",
         sessionKey, uint64(0), uint256(0), uint64(0), tokenIds, owners, stamps
       );
     }
@@ -196,7 +198,7 @@ contract CawProfileQuoter {
     if (lzDestId == cawProfile.mainnetLzId()) return quote;
 
     uint32[] memory tokenIds; address[] memory owners; uint64[] memory stamps;
-    (tokenIds, owners, stamps) = cawProfile.pendingTransferUpdates(lzDestId, msg.sender, 0);
+    (tokenIds, owners, stamps) = cawProfile.pendingTransferUpdates(lzDestId, address(1), 1);
 
     bytes memory payload;
     if (sessionKey == address(0)) {
