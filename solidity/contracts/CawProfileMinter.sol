@@ -603,11 +603,17 @@ contract CawProfileMinter is Context, ReentrancyGuard {
   ///      tx.origin — the sponsor server that CHOSE to broadcast this tx, holds the
   ///      CAW pool, and pre-approved an unlimited allowance to this Minter.
   ///
-  ///      SECURITY: tx.origin as payer is safe here because:
+  ///      SECURITY: tx.origin as payer relies on ALL of the following invariants:
   ///        1. The sponsor pre-approved the Minter.  Without that approval the transfer
   ///           reverts, so no address can be drained involuntarily.
-  ///        2. The sponsor broadcasts the tx — controlling tx.origin is the same as
-  ///           consenting to the spend.  No third party can set tx.origin to the sponsor.
+  ///        2. The sponsor broadcasts the tx — controlling tx.origin consents to a
+  ///           single bounded sponsored call, NOT arbitrary reentrant spends.  All
+  ///           sponsored entry points therefore enforce `nonReentrant` so external
+  ///           callbacks (`_checkPermit` -> `consumeNonce`, `_refundUnusedLzEth`,
+  ///           `sweepResidualEth`) cannot re-enter `depositForSponsored` /
+  ///           `mintAndDepositSponsored` to drain the sponsor's remaining allowance.
+  ///           Operational requirement: the sponsor EOA must remain a dedicated
+  ///           account that never calls untrusted third-party contracts directly.
   ///        3. The user-signed permit already binds the mint parameters (recipient,
   ///           username, depositAmount, etc.), so the sponsor cannot redirect the
   ///           user's registered name or deposit to another token.
