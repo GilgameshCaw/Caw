@@ -7,20 +7,34 @@ import { PrismaClient } from '@prisma/client'
 //
 // This module centralises:
 //   1. ONE shared engine per process (no pool multiplication).
-//   2. Auto-reconnect: any model call that sees "Engine is not yet connected"
-//      or "Engine is not running" will disconnect + reconnect + retry once.
+//   2. Auto-reconnect on model calls that lose their connection. Only known
+//      read operations retry once, because a write may already have committed.
 //   3. A neutered `$disconnect()` — individual service `stop()` handlers used
 //      to call it on their own private client; with a shared client, honoring
 //      those calls would kill DB access for every other service in the
 //      process. Real teardown happens on process exit via `shutdownPrisma()`.
 const basePrisma = new PrismaClient()
 
-let reconnecting = false
+let reconnecting: Promise<void> | undefined
 const RECONNECT_ERRORS = ['Engine is not yet connected', 'Engine is not running']
+const RETRYABLE_READ_METHODS = new Set([
+  'findUnique',
+  'findUniqueOrThrow',
+  'findFirst',
+  'findFirstOrThrow',
+  'findMany',
+  'count',
+  'aggregate',
+  'groupBy',
+])
 
-async function reconnectOnce() {
-  if (reconnecting) return
-  reconnecting = true
+function reconnectOnce(): Promise<void> {
+  return reconnecting ??= reconnectEngine().finally(() => {
+    reconnecting = undefined
+  })
+}
+
+async function reconnectEngine() {
   console.log('[Prisma] Engine disconnected — reconnecting...')
   try { await basePrisma.$disconnect() } catch {}
   try {
@@ -28,8 +42,6 @@ async function reconnectOnce() {
     console.log('[Prisma] Reconnected successfully')
   } catch (connectErr: any) {
     console.error('[Prisma] Reconnection failed:', connectErr.message)
-  } finally {
-    reconnecting = false
   }
 }
 
@@ -51,10 +63,14 @@ function wrapModelMethod(fn: Function, thisArg: any, modelName?: string, methodN
     }
     try {
       return await fn.apply(thisArg, args)
-    } catch (err: any) {
-      if (RECONNECT_ERRORS.some(e => err?.message?.includes(e))) {
+    } catch (err) {
+      const error = err as { code?: string; message?: string } | null | undefined
+      const message = error?.message
+      if (error?.code === 'P1017' || (typeof message === 'string' && RECONNECT_ERRORS.some(text => message.includes(text)))) {
         await reconnectOnce()
-        return await fn.apply(thisArg, args)
+        if (methodName !== undefined && RETRYABLE_READ_METHODS.has(methodName)) {
+          return await fn.apply(thisArg, args)
+        }
       }
       throw err
     }
@@ -83,9 +99,8 @@ export const prisma = new Proxy(basePrisma, {
     }
     if (value === null || typeof value !== 'object') return value
 
-    // Model delegates (prisma.user, prisma.txQueue, ...) are objects whose
-    // methods (findMany, create, update, ...) can throw "Engine is not yet
-    // connected" after a network blip. Wrap each method to auto-reconnect.
+    // Wrap model delegates (prisma.user, prisma.txQueue, ...) to reconnect
+    // on connection loss while preserving the caller's write outcome.
     const modelName = typeof prop === 'string' ? prop : undefined
     return new Proxy(value, {
       get(modelTarget: any, modelProp: any) {
