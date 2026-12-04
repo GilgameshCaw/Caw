@@ -212,8 +212,43 @@ sudo bash -c '
 This restores the archive in one transaction into the empty database. Database roles and server configuration come from the destination. Grant the rehearsal API role access to the restored database separately. [PostgreSQL pg_restore documentation](https://www.postgresql.org/docs/16/app-pgrestore.html)
 
 1. Compare representative posts, profiles, balances, and completed migration records with the expected state **at the time of the selected backup**.
-2. Start a separate CAW API in the isolated environment, using the same CAW revision and an API-only service configuration. Point its `DATABASE_URL` at the restored database using a dedicated read-only role. Leave the running node's database settings in place.
-3. Check that the API is reachable and serves a known restored post. Choose the post ID from the selected backup. Check the response body for the expected text and author.
+2. Follow the steps below to start a recovery API and verify a restored post.
+
+### Start the recovery API
+
+Keep the source node powered off for the off-host rehearsal. On the isolated recovery host, use the same CAW revision and contract configuration as the source at the time of the backup. Query the restored database as an administrator to find the saved contract epoch:
+
+```sql
+SELECT value #>> '{}' AS contract_epoch
+FROM public."ChainData"
+WHERE key = 'deployed-contract-epoch';
+```
+
+Compare the saved epoch with the effective CawProfile address (`CAW_NAMES_ADDRESS`) for the recovery API. If the value is missing or differs, stop and verify the backup and deployment configuration. Keep the CAW startup check enabled.
+
+In a `psql` session as a PostgreSQL administrator connected to the restored database, create a dedicated login and grant only the access needed to read it. The example uses `caw_backup_restore_check`; substitute the name of your restored database.
+
+```sql
+CREATE ROLE caw_recovery_reader LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT;
+\password caw_recovery_reader
+ALTER ROLE caw_recovery_reader IN DATABASE caw_backup_restore_check
+  SET default_transaction_read_only = on;
+REVOKE ALL ON DATABASE caw_backup_restore_check FROM PUBLIC;
+REVOKE CREATE ON SCHEMA public FROM PUBLIC;
+GRANT CONNECT ON DATABASE caw_backup_restore_check TO caw_recovery_reader;
+GRANT USAGE ON SCHEMA public TO caw_recovery_reader;
+GRANT SELECT ON ALL TABLES IN SCHEMA public TO caw_recovery_reader;
+```
+
+Start CAW under its service account with a separate `config.json` containing only the Api service. Set `DATABASE_URL` to the restored database using `caw_recovery_reader` and its password. Launch `programs/start.ts` using the installed CAW service command, with its working directory set to the directory containing the recovery `config.json`. Set `BIND_HOST=127.0.0.1` and keep any required services such as Redis local to the recovery environment.
+
+```json
+[
+  { "service": "Api", "config": { "port": 25491 } }
+]
+```
+
+Check that both endpoints return HTTP 200. Replace the post ID with one from the selected backup, then compare the response's `caw.content` and `caw.user` with the expected text and author at backup time.
 
 ```bash
 curl --fail --show-error http://127.0.0.1:25491/api/health
