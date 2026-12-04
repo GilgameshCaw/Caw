@@ -62,6 +62,11 @@ program
   .name('caw')
   .description('CAW Protocol node installer and manager')
   .version('0.1.0')
+  .addHelpText('afterAll', `
+PM2 operations:
+  status, logs, restart, and stop use the PM2 home of the current user.
+  If PM2 was started as root by the installer, run these commands with sudo -H.
+  If you set PM2_HOME, keep using the same path.`)
 
 // Map .env keys (as written by generate.js) → CAW_* env-override keys that
 // the individual install steps already honor for skip-the-prompt behavior.
@@ -509,10 +514,6 @@ program
         console.log(dim('       QuickNode: your endpoint → Endpoint Security'))
         console.log()
       }
-
-      console.log(dim('  Run `pm2 list` to see running services.'))
-      console.log(dim('  Run `pm2 logs` to view logs.'))
-      console.log()
 
     } catch (error) {
       console.error('\n  Setup failed:', error.message)
