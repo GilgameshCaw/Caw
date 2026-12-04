@@ -137,23 +137,52 @@ contract CawProfileURIGasTest is Test {
     assertLt(g, 15_000_000, "255-char 'g' should stay well below 30M eth_call limit");
   }
 
-  function test_gas_255_chars_all54SlotsDiversity() public view {
+  function test_gas_255_chars_all54SlotsDiversity() public {
     // Exercises all 36 base chars + all 18 ligatures (both fontDataA and fontDataB),
-    // padded to the maximum valid username length (255 chars; fewer than 255 tokens due to ligatures).
+    // padded to the maximum valid username length (255 chars; 195 tokens due to ligatures).
     bytes memory seed = bytes(
       "0123456789abcdefghijklmnopqrstuvwxyz"
-      "ffifflfiflfffjfrfufyllthtitrtftytetogg"
+      "ffifflfiflfffjfrfufyllthtitrtttytetogg"
     );
     bytes memory full = new bytes(255);
     for (uint256 i = 0; i < 255; i++) {
       full[i] = seed[i % seed.length];
     }
+    string memory name = string(full);
     uint256 g0 = gasleft();
-    string memory res = uri.generate{gas: 30_000_000}(string(full));
+    string memory res = uri.generate{gas: 30_000_000}(name);
     uint256 g = g0 - gasleft();
     console2.log("gas_255_all54", g);
     assertGt(bytes(res).length, 0);
     assertLt(g, 25_000_000, "255-char all-54-slot diversity case must stay below 30M budget");
+
+    // Verify all 54 glyph slots (g0..g53, including slot 49 'tt') are emitted once in <defs>
+    // via a single O(|svg|) scan for '<path id="g'.
+    CawProfileURISvgHarness harness = new CawProfileURISvgHarness(address(fontA), address(fontB));
+    bytes memory svg = harness.rawSvg(name);
+    uint64 seenMask = 0;
+    uint256 defsCount = 0;
+    uint256 limit = svg.length - 14;
+    for (uint256 i = 0; i < limit; ) {
+      if (
+        svg[i] == "<" && svg[i + 1] == "p" && svg[i + 2] == "a" && svg[i + 3] == "t" &&
+        svg[i + 4] == "h" && svg[i + 5] == " " && svg[i + 6] == "i" && svg[i + 7] == "d" &&
+        svg[i + 8] == "=" && svg[i + 9] == '"' && svg[i + 10] == "g"
+      ) {
+        uint64 slot = uint64(uint8(svg[i + 11]) - 48);
+        if (svg[i + 12] != '"') {
+          slot = slot * 10 + uint64(uint8(svg[i + 12]) - 48);
+        }
+        uint64 bit = uint64(1) << slot;
+        assertEq(seenMask & bit, 0, "duplicate glyph slot def");
+        seenMask |= bit;
+        unchecked { ++defsCount; i += 12; }
+      } else {
+        unchecked { ++i; }
+      }
+    }
+    assertEq(defsCount, 54, "expected 54 unique glyph defs");
+    assertEq(seenMask, (uint64(1) << 54) - 1, "not all 54 glyph slots covered");
   }
 
   function test_dataCallCount_fontAOnly() public {
