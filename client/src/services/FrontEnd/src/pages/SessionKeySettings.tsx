@@ -8,7 +8,7 @@ import { useTheme } from '~/hooks/useTheme'
 import { useT } from '~/i18n/I18nProvider'
 import { useActiveToken, usePriceStore } from '~/store/tokenDataStore'
 import { useSessionKeyStore } from '~/store/sessionKeyStore'
-import { useCreateSession, useRevokeSession, getDefaultTipCeiling, useNetworkTipTargetAsCAW, DEFAULT_SPEND_LIMIT, DEFAULT_SESSION_DURATION } from '~/hooks/useSessionKey'
+import { useCreateSession, useRevokeSession, getDefaultSpendLimit, getDefaultTipCeiling, useNetworkTipTargetAsCAW, DEFAULT_SESSION_DURATION } from '~/hooks/useSessionKey'
 import { getTipTiers } from '~/api/actions'
 import { HiArrowLeft } from 'react-icons/hi'
 import QuickSignOptions from '~/components/QuickSignOptions'
@@ -42,10 +42,9 @@ const SessionKeySettings: React.FC = () => {
   const [status, setStatus] = useState('')
   const [error, setError] = useState<string | null>(null)
   const cawPrice = usePriceStore(s => s.priceMap['a-hunters-dream'] ?? 0)
-  // Default to $10 worth of CAW. If price isn't loaded yet, fall back to a placeholder
-  // and reactively update once the price arrives (see useEffect below).
-  const defaultLimit = cawPrice > 0 ? BigInt(Math.round(10 / cawPrice)) : DEFAULT_SPEND_LIMIT
-  const [spendLimit, setSpendLimit] = useState<bigint>(defaultLimit)
+  // Default to $10 worth of CAW (capped at MAX_SESSION_SPEND_CAW). If price isn't
+  // loaded yet, falls back to 500M and reactively updates once the price arrives.
+  const [spendLimit, setSpendLimit] = useState<bigint>(() => getDefaultSpendLimit())
   const [spendLimitTouched, setSpendLimitTouched] = useState(false)
   const [duration, setDuration] = useState<number>(DEFAULT_SESSION_DURATION)
   const [tipCeiling, setTipCeiling] = useState<bigint>(() => getDefaultTipCeiling(getTipTiers().fast))
@@ -53,12 +52,12 @@ const SessionKeySettings: React.FC = () => {
   const [walletProtect, setWalletProtect] = useState(false)
   const { tipCeilingCaw: networkTipCaw, tipCeilingFallbackCaw } = useNetworkTipTargetAsCAW()
 
-  // When CAW price loads (or changes), update the spend limit to ~$10 unless the user has
-  // already manually picked a value.
+  // When CAW price loads (or changes), update the spend limit to ~$10 (capped at
+  // MAX_SESSION_SPEND_CAW) unless the user has already manually picked a value.
   useEffect(() => {
     if (spendLimitTouched) return
     if (cawPrice > 0) {
-      setSpendLimit(BigInt(Math.round(10 / cawPrice)))
+      setSpendLimit(getDefaultSpendLimit())
     }
   }, [cawPrice, spendLimitTouched])
 

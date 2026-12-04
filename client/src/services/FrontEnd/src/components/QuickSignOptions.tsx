@@ -1,6 +1,7 @@
 import React, { useState, useMemo, useEffect, useRef } from 'react'
 import { HiPencil } from 'react-icons/hi'
 import {
+  MAX_SESSION_SPEND_CAW,
   SESSION_DURATION_OPTIONS,
 } from '~/hooks/useSessionKey'
 import { usePriceStore } from '~/store/tokenDataStore'
@@ -37,6 +38,7 @@ function fmtUsdSmall(amount: number): string {
 function formatSpendLimit(value: bigint): string {
   if (value === BigInt(0)) return 'no limit'
   const n = Number(value)
+  if (n >= 1_000_000_000) return `${(n / 1_000_000_000).toFixed(n % 1_000_000_000 === 0 ? 0 : 1)}B`
   if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(n % 1_000_000 === 0 ? 0 : 1)}M`
   if (n >= 1_000) return `${(n / 1_000).toFixed(n % 1_000 === 0 ? 0 : 1)}K`
   return String(n)
@@ -82,14 +84,21 @@ const QuickSignOptions: React.FC<QuickSignOptionsProps> = ({
   const [tipUsdInput, setTipUsdInput] = useState<string>('')
   const [tipInputFocused, setTipInputFocused] = useState(false)
 
-  // Convert dollar presets to CAW amounts based on live price
+  // Convert dollar presets to CAW amounts based on live price, flagging any
+  // preset that exceeds the 1B whole-CAW on-chain session cap.
   const dollarOptions = useMemo(() => {
     if (!cawPrice || cawPrice <= 0) return null
-    return DOLLAR_PRESETS.map(p => ({
-      ...p,
-      caw: BigInt(Math.round(p.usd / cawPrice)),
-    }))
+    return DOLLAR_PRESETS.map(p => {
+      const caw = BigInt(Math.round(p.usd / cawPrice))
+      return {
+        ...p,
+        caw,
+        exceedsMax: caw > MAX_SESSION_SPEND_CAW,
+      }
+    })
   }, [cawPrice])
+  const anyPresetExceedsMax = Boolean(dollarOptions?.some(o => o.exceedsMax))
+  const currentExceedsMax = spendLimit > MAX_SESSION_SPEND_CAW
 
   // Per-action tip presets in dollars → CAW. Label is the dollar amount.
   // Floored at 1000 CAW (not 1): this is the validator's minimum implicit-
@@ -301,8 +310,14 @@ const QuickSignOptions: React.FC<QuickSignOptionsProps> = ({
                 <button
                   key={opt.label}
                   type="button"
-                  onClick={() => onSpendLimitChange(opt.caw)}
-                  className={`px-3 py-1.5 rounded-lg text-sm font-medium transition-all cursor-pointer ${btnClass(spendLimit === opt.caw)}`}
+                  disabled={opt.exceedsMax}
+                  title={opt.exceedsMax ? `Exceeds the 1B CAW on-chain session limit (${formatSpendLimit(opt.caw)} CAW at current price)` : undefined}
+                  onClick={() => { if (!opt.exceedsMax) onSpendLimitChange(opt.caw) }}
+                  className={`px-3 py-1.5 rounded-lg text-sm font-medium transition-all ${
+                    opt.exceedsMax
+                      ? 'opacity-40 cursor-not-allowed border border-white/10 text-white/50'
+                      : `cursor-pointer ${btnClass(spendLimit === opt.caw)}`
+                  }`}
                 >
                   {opt.label}
                 </button>
@@ -328,6 +343,16 @@ const QuickSignOptions: React.FC<QuickSignOptionsProps> = ({
           <p className={`text-xs mt-1.5 text-left ${mutedLightClass}`}>
             {formatSpendLimit(spendLimit)} CAW
             {dollarOptions && matchedPreset ? '' : cawPrice > 0 ? ` ≈ ${fmtUsd(Number(spendLimit) * cawPrice)}` : ''}
+          </p>
+        )}
+        {anyPresetExceedsMax && (
+          <p className={`text-xs mt-1 text-left ${mutedLightClass}`}>
+            Disabled presets exceed the 1B CAW on-chain session limit at the current CAW price.
+          </p>
+        )}
+        {currentExceedsMax && (
+          <p className="text-xs mt-1 text-left text-red-400">
+            Selected limit ({formatSpendLimit(spendLimit)} CAW) exceeds the 1B CAW on-chain maximum. Please select a lower preset.
           </p>
         )}
       </div>
