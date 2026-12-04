@@ -199,11 +199,12 @@ contract CawProfileLedger is
     "TokenSessionDelegation(uint32 profileId,address sessionKey,uint64 expiry,uint8 scopeBitmap,uint256 spendLimit,uint64 perActionTipRate,uint256 nonce)"
   );
 
-  /// @notice Absolute upper bound on any session spend limit. Prevents phishing
-  ///         pages from submitting an inflated value (e.g. "999B CAW") after
-  ///         showing the user a lower figure. Finding NEW-4.
+  /// @notice Absolute upper bound on any session spend limit (in whole CAW,
+  ///         matching `SessionMessageParser` and `CawActions.sessionSpent`).
+  ///         Prevents phishing pages from submitting an inflated value
+  ///         (e.g. "999B CAW") after showing the user a lower figure. Finding NEW-4.
   ///         Internal: no external getter needed — no caller reads this constant.
-  uint256 internal constant MAX_SESSION_SPEND = 1_000_000_000 ether; // 1B CAW
+  uint256 internal constant MAX_SESSION_SPEND = 1_000_000_000; // 1B whole CAW
 
   /// @dev Max gas forwarded to capOracle.recordSample in _lzReceive. Bounds the
   ///      oracle piggyback so a ratio-push (~165k worst case) can never starve

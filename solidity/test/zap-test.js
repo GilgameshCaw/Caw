@@ -389,7 +389,7 @@ contract("CawProfileMinter — ZAP (pay-with-ETH) flows", function(accounts) {
       this.timeout(60000);
       var owner = accounts[8];
       var sessionKey = accounts[9];
-      var spendLimit = web3.utils.toWei('500000', 'ether');
+      var spendLimit = '500000'; // 500K whole CAW
       var expiry = await futureExpiry(30 * 24 * 60 * 60);
 
       var swapEth = web3.utils.toWei('1.5', 'ether');
@@ -424,7 +424,7 @@ contract("CawProfileMinter — ZAP (pay-with-ETH) flows", function(accounts) {
       this.timeout(60000);
       var owner = accounts[1]; // reuse — different sessionKey
       var sessionKey = accounts[3];
-      var spendLimit = web3.utils.toWei('250000', 'ether');
+      var spendLimit = '250000'; // 250K whole CAW
       var expiry = await futureExpiry(14 * 24 * 60 * 60);
 
       var swapEth = web3.utils.toWei('1.5', 'ether');

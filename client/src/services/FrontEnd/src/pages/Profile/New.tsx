@@ -27,7 +27,7 @@ import { CLIENT_ID, getTipTiers, getCurrentValidatorMinTipWei } from '~/api/acti
 import { apiFetch, IndexingError } from '~/api/client'
 import { useValidatorMinTips } from '~/hooks/useValidatorMinTips'
 import { useT } from '~/i18n/I18nProvider'
-import { getDefaultSpendLimit, getDefaultTipCeiling, DEFAULT_SESSION_DURATION } from '~/hooks/useSessionKey'
+import { MAX_SESSION_SPEND_CAW, getDefaultSpendLimit, getDefaultTipCeiling, DEFAULT_SESSION_DURATION } from '~/hooks/useSessionKey'
 import { encryptPrivateKey, getEncryptionSignMessage, setDecryptedKey } from '~/services/sessionKeyEncryption'
 import { useSessionKeyStore } from '~/store/sessionKeyStore'
 import { usePoolReserves, useMinCawOut, suggestedSlippageBps } from '~/hooks/useZapQuote'
@@ -1122,8 +1122,7 @@ console.log("BALANCE:", balance)
   const qsExpiry = pendingSession?.expiry ?? Math.floor(Date.now() / 1000) + qsDuration
   // effectiveQsSpendLimit: if a session was already generated use its value;
   // otherwise use the user-chosen limit (0 when QS is disabled). Cap at 1B CAW
-  // (MAX_SESSION_SPEND) to prevent contract revert.
-  const MAX_SESSION_SPEND_CAW = 1_000_000_000n
+  // (MAX_SESSION_SPEND_CAW from useSessionKey) to prevent contract revert.
   const effectiveQsSpendLimit = pendingSession?.spendLimit
     ?? (quickSignEnabled ? (qsSpendLimitState > MAX_SESSION_SPEND_CAW ? MAX_SESSION_SPEND_CAW : qsSpendLimitState) : 0n)
   // Back-compat alias so existing call-sites that reference `qsSpendLimit` keep compiling.

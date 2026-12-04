@@ -340,7 +340,7 @@ contract SessionProfileScopingTest is Test {
         // Register a wallet-scoped (profileId==0) session.
         uint64 expiry    = uint64(block.timestamp + 7 days);
         uint8  scope     = 0xBF; // all bits except WITHDRAW (bit 6)
-        uint256 spend    = 1_000_000 ether;
+        uint256 spend    = 1_000_000;
         uint64 tipRate   = 0;
         _registerWalletSession(sessionKey, OWNER_PK, expiry, scope, spend, tipRate);
 
@@ -384,7 +384,7 @@ contract SessionProfileScopingTest is Test {
         // Register a token-scoped session bound to TOKEN_A.
         uint64 expiry  = uint64(block.timestamp + 7 days);
         uint8  scope   = 0xBF;
-        uint256 spend  = 1_000_000 ether;
+        uint256 spend  = 1_000_000;
         uint64 tipRate = 0;
         _registerTokenSession(TOKEN_A, sessionKey2, OWNER_PK, expiry, scope, spend, tipRate);
 
@@ -447,7 +447,7 @@ contract SessionProfileScopingTest is Test {
         // owner2 registers a wallet-scoped session key under THEIR OWN address.
         uint64 expiry  = uint64(block.timestamp + 7 days);
         uint8  scope   = 0xBF;
-        uint256 spend  = 1_000_000 ether;
+        uint256 spend  = 1_000_000;
         _registerWalletSession(sessionKey3, OWNER2_PK, expiry, scope, spend, 0);
 
         // Sanity: the key IS registered under owner2 …

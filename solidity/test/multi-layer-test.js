@@ -2868,7 +2868,7 @@ contract("CawProfileMinter - Bundled Quick Sign", function(accounts) {
 
     var owner = accounts[1];
     var sessionKey = accounts[5];
-    var spendLimit = web3.utils.toWei('5000000', 'ether'); // 5M CAW
+    var spendLimit = '5000000'; // 5M whole CAW
     var perActionTipRate = 1000; // 1000 CAW per session-signed action
     var expiry = await futureExpiry(30 * 24 * 60 * 60); // 30d
 
@@ -2926,7 +2926,7 @@ contract("CawProfileMinter - Bundled Quick Sign", function(accounts) {
 
     var owner = accounts[1];
     var sessionKey = accounts[6];
-    var spendLimit = web3.utils.toWei('1000000', 'ether');
+    var spendLimit = '1000000'; // 1M whole CAW
     var expiry = await futureExpiry(14 * 24 * 60 * 60);
 
     var depositAmount = web3.utils.toWei('75000', 'ether');
@@ -2956,7 +2956,7 @@ contract("CawProfileMinter - Bundled Quick Sign", function(accounts) {
 
     var owner = accounts[1];
     var sessionKey = accounts[7];
-    var spendLimit = web3.utils.toWei('250000', 'ether');
+    var spendLimit = '250000'; // 250K whole CAW
     var expiry = await futureExpiry(7 * 24 * 60 * 60);
 
     var quote = await localQuoter.mintAndAuthAndQuickSignQuote(l2NetworkId, l2, false, sessionKey);
@@ -2986,7 +2986,7 @@ contract("CawProfileMinter - Bundled Quick Sign", function(accounts) {
 
     var owner = accounts[1];
     var sessionKey = accounts[8];
-    var spendLimit = web3.utils.toWei('100000', 'ether');
+    var spendLimit = '100000'; // 100K whole CAW
     var expiry = await futureExpiry(30 * 24 * 60 * 60);
 
     var quote = await localQuoter.mintAndAuthAndQuickSignQuote(l1NetworkId, l1, false, sessionKey);
@@ -3046,7 +3046,7 @@ contract("CawProfileMinter - Bundled Quick Sign", function(accounts) {
 
     await localMinter.mintAndDepositAndQuickSign(
       l2NetworkId, 'qsexp1', depositAmount, l2, 0,
-      sessionKey, pastExpiry, web3.utils.toWei('1000', 'ether'), 0, // perActionTipRate
+      sessionKey, pastExpiry, '1000', 0, // spendLimit (whole CAW), perActionTipRate
       { from: owner, value: (BigInt(quote.nativeFee)).toString() }
     );
 
@@ -3070,7 +3070,7 @@ contract("CawProfileMinter - Bundled Quick Sign", function(accounts) {
     await expectRevertWithCustomError(
       localMinter.mintAndAuthAndQuickSign(
         l1NetworkId, 'qsexp2', l1, 0,
-        sessionKey, pastExpiry, web3.utils.toWei('1000', 'ether'), 0, // perActionTipRate
+        sessionKey, pastExpiry, '1000', 0, // spendLimit (whole CAW), perActionTipRate
         { from: accounts[1], value: (BigInt(quote.nativeFee)).toString() }
       ),
       'Expired()'
@@ -3090,7 +3090,7 @@ contract("CawProfileMinter - Bundled Quick Sign", function(accounts) {
       localMinter.mintAndDepositAndQuickSign(
         l2NetworkId, 'qszero', depositAmount, l2, 0,
         '0x0000000000000000000000000000000000000000',
-        farFutureExpiry, web3.utils.toWei('1000', 'ether'), 0, // perActionTipRate
+        farFutureExpiry, '1000', 0, // spendLimit (whole CAW), perActionTipRate
         { from: accounts[1], value: (BigInt(quote.nativeFee)).toString() }
       ),
       "Zero session key"
@@ -3106,7 +3106,7 @@ contract("CawProfileMinter - Bundled Quick Sign", function(accounts) {
     // with how `cawProfile.sessions(owner, signer)` is queried by CawActions on L2.
     var owner = accounts[1];
     var sessionKey = accounts[3];
-    var spendLimit = web3.utils.toWei('5000000', 'ether');
+    var spendLimit = '5000000'; // 5M whole CAW
     var expiry = await futureExpiry(30 * 24 * 60 * 60);
 
     var depositAmount = web3.utils.toWei('100000', 'ether');

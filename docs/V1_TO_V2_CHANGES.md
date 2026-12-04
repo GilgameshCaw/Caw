@@ -440,7 +440,7 @@ mapping(uint32 => mapping(uint32 => bool))    public withdrawFeeLocked;
 **New state:**
 ```solidity
 ICawCapOracle public immutable capOracle;            // NEW
-uint256 public constant MAX_SESSION_SPEND = 1_000_000_000 ether; // 1B CAW  // NEW
+uint256 internal constant MAX_SESSION_SPEND = 1_000_000_000; // 1B whole CAW  // NEW
 mapping(uint32 => uint32) internal tokenSessionEpoch;            // NEW (token-scoped session invalidation)
 mapping(uint32 => uint256) public tokenSessionNonce;             // NEW
 ```

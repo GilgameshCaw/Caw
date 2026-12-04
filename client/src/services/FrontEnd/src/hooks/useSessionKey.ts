@@ -40,15 +40,29 @@ export const SESSION_DURATION_OPTIONS = [
 // Bit 6 (withdraw) is the only one excluded
 const DEFAULT_SCOPE = 0xBF // 0b10111111
 
-// Default spend limit: $10 worth of CAW at current price, with a generous fallback
+// Absolute upper bound on any session spend limit in whole CAW tokens.
+// Mirrors CawProfileLedger.MAX_SESSION_SPEND and CawProfileMinter.MAX_SESSION_SPEND.
+export const MAX_SESSION_SPEND_CAW = 1_000_000_000n
+
+/** Validate a session spendLimit (whole CAW; 0n = unlimited) before signing/registering. */
+export function assertValidSessionSpendLimit(spendLimit: bigint): void {
+  if (spendLimit > MAX_SESSION_SPEND_CAW) {
+    throw new Error(
+      `Session spend limit (${spendLimit.toLocaleString()} CAW) exceeds the 1B CAW on-chain maximum. Please choose a lower limit.`
+    )
+  }
+}
+
+// Default spend limit: $10 worth of CAW at current price, capped at MAX_SESSION_SPEND_CAW, with a generous fallback
 const DEFAULT_SPEND_USD = 10
 const FALLBACK_SPEND_LIMIT = BigInt(500_000_000) // 500M CAW fallback if price unavailable
 
-/** Get the default spend limit ($10 worth of CAW at current price) */
+/** Get the default spend limit ($10 worth of CAW at current price, capped at 1B CAW) */
 export function getDefaultSpendLimit(): bigint {
   const cawPrice = usePriceStore.getState().priceMap['a-hunters-dream'] ?? 0
   if (cawPrice > 0) {
-    return BigInt(Math.round(DEFAULT_SPEND_USD / cawPrice))
+    const computed = BigInt(Math.round(DEFAULT_SPEND_USD / cawPrice))
+    return computed > MAX_SESSION_SPEND_CAW ? MAX_SESSION_SPEND_CAW : computed
   }
   return FALLBACK_SPEND_LIMIT
 }
@@ -159,6 +173,10 @@ export function useCreateSession() {
   const recovery = useRecoveryContext()
 
   return useCallback(async (onProgress?: (status: string) => void, spendLimit: bigint = DEFAULT_SPEND_LIMIT, durationSeconds: number = DEFAULT_SESSION_DURATION, encryptWithWallet: boolean = false, tipCeiling: bigint = 0n) => {
+    // Reject spend limits above the on-chain 1B whole-CAW cap before prompting
+    // the user to sign or switch chains (mirrors CawProfileLedger.MAX_SESSION_SPEND).
+    assertValidSessionSpendLimit(spendLimit)
+
     // Population B (passkey, no wagmi wallet) authorizes the session via the
     // root signer (ecdsaFallback in recovery mode); skip the wallet-connect
     // and chain-switch flow entirely. Population A keeps the wagmi path.
@@ -924,6 +942,8 @@ export async function registerSponsoredSession(opts: {
     onProgress,
     onSessionCreated,
   } = opts
+
+  assertValidSessionSpendLimit(spendLimit)
 
   const expiry = Math.floor(Date.now() / 1000) + durationSeconds
   const privateKey = generatePrivateKey()
