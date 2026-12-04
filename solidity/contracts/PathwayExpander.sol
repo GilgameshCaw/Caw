@@ -2,6 +2,7 @@
 pragma solidity ^0.8.20;
 
 import { Ownable } from "@openzeppelin/contracts/access/Ownable.sol";
+import { ReentrancyGuard } from "@openzeppelin/contracts/security/ReentrancyGuard.sol";
 
 /// @notice Minimal interface to the OApp surface we need.
 interface IOAppOwner {
@@ -69,7 +70,7 @@ interface ILzEndpoint {
 ///      The owner CAN renounceOwnership() on this contract, which
 ///      neutralizes the additions-only path entirely (no new chains
 ///      ever again, but all existing pathways keep working).
-contract PathwayExpander is Ownable {
+contract PathwayExpander is Ownable, ReentrancyGuard {
   // ULN config type id — LZ V2 standard (CONFIG_TYPE_EXECUTOR=1, CONFIG_TYPE_ULN=2).
   uint32 public constant CONFIG_TYPE_ULN = 2;
 
@@ -92,6 +93,11 @@ contract PathwayExpander is Ownable {
   ///      replay-protection snapshot so the caller can't supply a stale "current"
   ///      config to rewind the escalation schedule.
   mapping(address => mapping(address => mapping(uint32 => bytes32))) private _ulnConfigHash;
+
+  /// @dev Pinned LZ EndpointV2 address recorded by configureNewPathway for each
+  ///      (oapp, lib, eid) pathway. addDvnToPathway requires endpointAddr to match
+  ///      so a compromised owner cannot substitute a malicious endpoint contract.
+  mapping(address => mapping(address => mapping(uint32 => address))) private _pathwayEndpoint;
 
   /// @dev Mirrors the LZ V2 UlnConfig ABI layout used for abi.decode.
   struct UlnConfig {
@@ -210,7 +216,7 @@ contract PathwayExpander is Ownable {
     address lib,
     uint32  eid,
     bytes calldata ulnConfig
-  ) external onlyOwner {
+  ) external onlyOwner nonReentrant {
     require(oapp         != address(0), "PathwayExpander: zero oapp");
     require(endpointAddr != address(0), "PathwayExpander: zero endpoint");
     require(lib          != address(0), "PathwayExpander: zero lib");
@@ -223,9 +229,10 @@ contract PathwayExpander is Ownable {
 
     // Mark before the external call (CEI pattern).
     _pathwayConfigured[oapp][lib][eid] = true;
-    // Snapshot the initial config so addDvnToPathway can replay-protect itself
-    // against a caller supplying a stale "current" config.
+    // Snapshot the initial config and pin the endpoint so addDvnToPathway can
+    // replay-protect itself and cannot be redirected to a malicious endpoint.
     _ulnConfigHash[oapp][lib][eid] = keccak256(ulnConfig);
+    _pathwayEndpoint[oapp][lib][eid] = endpointAddr;
 
     ILzEndpoint.SetConfigParam[] memory params = new ILzEndpoint.SetConfigParam[](1);
     params[0] = ILzEndpoint.SetConfigParam({ eid: eid, configType: CONFIG_TYPE_ULN, config: ulnConfig });
@@ -261,8 +268,9 @@ contract PathwayExpander is Ownable {
     uint32  eid,
     bytes calldata currentUlnConfig,
     bytes calldata newUlnConfig
-  ) external onlyOwner {
+  ) external onlyOwner nonReentrant {
     require(_pathwayConfigured[oapp][lib][eid], "PathwayExpander: pathway not configured");
+    require(endpointAddr == _pathwayEndpoint[oapp][lib][eid], "PathwayExpander: endpoint mismatch");
 
     uint8 step = _dvnEscalationStep[oapp][lib][eid];
     require(step < 2, "PathwayExpander: escalation locked");
@@ -309,15 +317,15 @@ contract PathwayExpander is Ownable {
       require(addedDvn != cur.optionalDVNs[i], "PathwayExpander: duplicate DVN (optional)");
     }
 
-    // Forward to LZ endpoint.
-    ILzEndpoint.SetConfigParam[] memory params = new ILzEndpoint.SetConfigParam[](1);
-    params[0] = ILzEndpoint.SetConfigParam({ eid: eid, configType: CONFIG_TYPE_ULN, config: newUlnConfig });
-    ILzEndpoint(endpointAddr).setConfig(oapp, lib, params);
-
-    // Advance state.
+    // Advance state BEFORE the external call (CEI pattern).
     uint8 newStep = step + 1;
     _dvnEscalationStep[oapp][lib][eid] = newStep;
     _ulnConfigHash[oapp][lib][eid]     = keccak256(newUlnConfig);
+
+    // Forward to pinned LZ endpoint.
+    ILzEndpoint.SetConfigParam[] memory params = new ILzEndpoint.SetConfigParam[](1);
+    params[0] = ILzEndpoint.SetConfigParam({ eid: eid, configType: CONFIG_TYPE_ULN, config: newUlnConfig });
+    ILzEndpoint(endpointAddr).setConfig(oapp, lib, params);
 
     emit DvnEscalated(oapp, lib, eid, newStep, nxt.optionalDVNCount, nxt.optionalDVNThreshold, addedDvn);
   }
