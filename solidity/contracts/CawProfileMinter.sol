@@ -3,6 +3,7 @@
 pragma solidity ^0.8.0;
 
 import "@openzeppelin/contracts/utils/Context.sol";
+import "@openzeppelin/contracts/security/ReentrancyGuard.sol";
 import "@openzeppelin/contracts/token/ERC20/IERC20.sol";
 import "@openzeppelin/contracts/interfaces/IERC1271.sol";
 import "./interfaces/IMint.sol";
@@ -19,7 +20,7 @@ interface ICawNetworkManagerSponsorExempt {
 
 /// @dev Audit-trail tags in this contract (e.g. "H-N", "M-N", "Round N")
 ///      reference findings resolved during the security-audit process.
-contract CawProfileMinter is Context {
+contract CawProfileMinter is Context, ReentrancyGuard {
 
   mapping(string => uint32) public idByUsername;
 
@@ -602,11 +603,17 @@ contract CawProfileMinter is Context {
   ///      tx.origin — the sponsor server that CHOSE to broadcast this tx, holds the
   ///      CAW pool, and pre-approved an unlimited allowance to this Minter.
   ///
-  ///      SECURITY: tx.origin as payer is safe here because:
+  ///      SECURITY: tx.origin as payer relies on ALL of the following invariants:
   ///        1. The sponsor pre-approved the Minter.  Without that approval the transfer
   ///           reverts, so no address can be drained involuntarily.
-  ///        2. The sponsor broadcasts the tx — controlling tx.origin is the same as
-  ///           consenting to the spend.  No third party can set tx.origin to the sponsor.
+  ///        2. The sponsor broadcasts the tx — controlling tx.origin consents to a
+  ///           single bounded sponsored call, NOT arbitrary reentrant spends.  All
+  ///           sponsored entry points therefore enforce `nonReentrant` so external
+  ///           callbacks (`_checkPermit` -> `consumeNonce`, `_refundUnusedLzEth`,
+  ///           `sweepResidualEth`) cannot re-enter `depositForSponsored` /
+  ///           `mintAndDepositSponsored` to drain the sponsor's remaining allowance.
+  ///           Operational requirement: the sponsor EOA must remain a dedicated
+  ///           account that never calls untrusted third-party contracts directly.
   ///        3. The user-signed permit already binds the mint parameters (recipient,
   ///           username, depositAmount, etc.), so the sponsor cannot redirect the
   ///           user's registered name or deposit to another token.
@@ -628,7 +635,7 @@ contract CawProfileMinter is Context {
     uint8 kycLevel,
     uint32 sponsorTokenId,
     uint256 repayAmount
-  ) external payable sweepResidualEth {
+  ) external payable nonReentrant sweepResidualEth {
     require(recipient.code.length > 0, "Direct submit required");
     require(repayAmount == 0 || repayAmount <= depositAmount * 2, "Repay cap");
     // A repay obligation with sponsorTokenId 0 is a
@@ -723,7 +730,7 @@ contract CawProfileMinter is Context {
     uint256 lzTokenAmount,
     uint256 permitNonce,
     bytes calldata sig
-  ) external payable sweepResidualEth {
+  ) external payable nonReentrant sweepResidualEth {
     // Reject zero-amount calls BEFORE _checkPermit consumes the user's nonce.
     // CawProfile.depositFor has its own ZeroDeposit guard but it fires after the
     // nonce was already consumed by _checkPermit, wasting the owner's permit slot.
@@ -790,7 +797,7 @@ contract CawProfileMinter is Context {
     uint256 lzTokenAmount,
     uint256 permitNonce,
     bytes calldata sig
-  ) external payable sweepResidualEth {
+  ) external payable nonReentrant sweepResidualEth {
     address owner = CawProfile.ownerOf(tokenId);
     require(owner.code.length > 0, "Direct submit required");
     bytes32 structHash = keccak256(abi.encode(
