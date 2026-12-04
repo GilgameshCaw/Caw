@@ -1,29 +1,18 @@
 'use strict';
 
 const assert = require('node:assert/strict');
-const fs = require('node:fs');
-const {createRequire} = require('node:module');
+const {join, resolve} = require('node:path');
 const test = require('node:test');
-const vm = require('node:vm');
+const {loadSource} = require('./loadSource.cjs');
 
-const source = require('node:path').join(process.env.CAW_TEST_ROOT ?? require('node:path').resolve(__dirname, '../../..'), 'client/src/utils/txQueueFailure.ts');
-const {stripTypeScriptTypes} = require('node:module');
-const names = [];
-const compiled = stripTypeScriptTypes(fs.readFileSync(source, 'utf8'))
-  .replace(/^import \{([^}]+)\} from '([^']+)'[^\S\n]*$/gm,
-    (_, bindings, id) => 'const {' + bindings + '} = require(' + JSON.stringify(id) + ');')
-  .replace(/^export ((?:async )?function) (\w+)/gm, (_, kind, name) => {
-    names.push(name);
-    return kind + ' ' + name;
-  }) + '\nObject.assign(exports, {' + names.join(',') + '});';
+const source = join(process.env.CAW_TEST_ROOT ?? resolve(__dirname, '../../..'), 'client/src/utils/txQueueFailure.ts');
+
 function setup(batchId = null) {
   const initial = {queue: 'processing', post: 'PENDING', scheduled: 'published'};
   const persisted = {...initial};
   const notifications = [];
   let failScheduled = false;
-  const module = {exports: {}};
-  const deps = {
-    '@prisma/client': {},
+  const {markTxQueueFailed} = loadSource(source, {
     '../services/CountManager': {countManager: {}},
     './decompressActionText': {},
     './sanitizeFailureReason': {sanitizeFailureReason: () => 'Send failed'},
@@ -32,14 +21,6 @@ function setup(batchId = null) {
         notifications.push({group: message.groupKey, queueStatus: persisted.queue, postStatus: persisted.post});
       },
     },
-  };
-  vm.runInNewContext(compiled, {
-    exports: module.exports,
-    require(id) {
-      assert(Object.hasOwn(deps, id), 'unexpected dependency ' + id);
-      return deps[id];
-    },
-    console: {warn() {}},
   });
   function database(state) {
     return {
@@ -70,7 +51,7 @@ function setup(batchId = null) {
     initial, persisted, notifications,
     failScheduledUpdate(value) {failScheduled = value;},
     run(reason = 'mock permanent failure') {
-      return module.exports.markTxQueueFailed(db, 1, reason, 8, {actionType: 0, cawonce: 0});
+      return markTxQueueFailed(db, 1, reason, 8, {actionType: 0, cawonce: 0});
     },
   };
 }
