@@ -511,14 +511,14 @@ export async function startServices(nodeType, installDir) {
     throw e
   }
 
-  // Set up pm2 to start on boot
+  // Save the process list for PM2 to restore after its startup service is enabled.
   console.log()
-  const spinner2 = ora('Configuring auto-start on boot...').start()
+  const spinner2 = ora('Saving the PM2 process list...').start()
   try {
     execSync('pm2 save', { stdio: 'pipe' })
-    spinner2.succeed('pm2 state saved')
+    spinner2.succeed('PM2 process list saved')
   } catch {
-    spinner2.warn(`Could not save pm2 state — run \`${pm2Prefix}pm2 save\` manually`)
+    spinner2.warn(`Could not save the PM2 process list — run \`${pm2Prefix}pm2 save\` manually`)
   }
 
   // Symlink `caw` into /usr/local/bin so operators can run subcommands
@@ -539,7 +539,7 @@ export async function startServices(nodeType, installDir) {
 
   console.log()
   tipBlock([
-    'To auto-start on system boot, run:',
+    'To restore the saved process list after a reboot, register PM2 for startup:',
     `  ${pm2Prefix}pm2 startup`,
     '  (follow the instructions it prints)',
     '',
