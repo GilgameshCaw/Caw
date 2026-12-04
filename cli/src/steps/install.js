@@ -481,10 +481,12 @@ export async function startServices(nodeType, installDir) {
   // Skip when not running as root (dev / non-sudo invocation).
   const runAsUser = process.env.SUDO_USER
   if (runAsUser) assertSafeUsername(runAsUser)
+  const runsPm2AsRoot = process.getuid?.() === 0
+  const pm2Prefix = runsPm2AsRoot ? 'sudo -H ' : ''
   // Non-null only when this install actually hands installDir to an
   // unprivileged user. Anything root runs out of that tree afterwards has to
   // drop to this user, or the boundary the chown creates isn't real.
-  const treeOwner = runAsUser && process.getuid && process.getuid() === 0 ? runAsUser : null
+  const treeOwner = runAsUser && runsPm2AsRoot ? runAsUser : null
   if (treeOwner) {
     const spinner0 = ora(`Chowning ${installDir} to ${runAsUser}...`).start()
     try {
@@ -509,14 +511,14 @@ export async function startServices(nodeType, installDir) {
     throw e
   }
 
-  // Set up pm2 to start on boot
+  // Save the process list for PM2 to restore after its startup service is enabled.
   console.log()
-  const spinner2 = ora('Configuring auto-start on boot...').start()
+  const spinner2 = ora('Saving the PM2 process list...').start()
   try {
     execSync('pm2 save', { stdio: 'pipe' })
-    spinner2.succeed('pm2 state saved')
+    spinner2.succeed('PM2 process list saved')
   } catch {
-    spinner2.warn('Could not save pm2 state — run `pm2 save` manually')
+    spinner2.warn(`Could not save the PM2 process list — run \`${pm2Prefix}pm2 save\` manually`)
   }
 
   // Symlink `caw` into /usr/local/bin so operators can run subcommands
@@ -537,15 +539,20 @@ export async function startServices(nodeType, installDir) {
 
   console.log()
   tipBlock([
-    'To auto-start on system boot, run:',
-    '  pm2 startup',
+    'To restore the saved process list after a reboot, register PM2 for startup:',
+    `  ${pm2Prefix}pm2 startup`,
     '  (follow the instructions it prints)',
     '',
     `${brand('CAW commands')} (from anywhere):`,
-    '  caw update            — pull latest code, run migrations, restart',
-    '  caw status            — show running services',
-    '  caw logs [service]    — tail logs',
-    '  caw restart [service] — restart services',
+    runsPm2AsRoot
+      ? '  PM2 was started as root. Use the sudo commands below from your regular account.'
+      : '  Run PM2 commands as the user who started this installation.',
+    '  If you set PM2_HOME, keep using the same path.',
+    `  ${pm2Prefix}caw update            — pull latest code, run migrations, restart`,
+    `  ${pm2Prefix}caw status            — show running services`,
+    `  ${pm2Prefix}caw logs [service]    — tail logs`,
+    `  ${pm2Prefix}caw restart [service] — restart services`,
+    `  ${pm2Prefix}caw stop              — stop services`,
     '  caw migrate           — run pending DB migrations only',
     '  caw build             — rebuild the frontend bundle only',
   ])
