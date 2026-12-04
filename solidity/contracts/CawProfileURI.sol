@@ -146,10 +146,21 @@ contract CawProfileURI {
   /// @return advUpem Sum of advance widths in font UPEM units.
   function _tokenize(bytes memory nameBytes)
     internal
-    view
+    pure
     returns (uint8[] memory tokenSlots, uint256 tokenCount, uint256 advUpem)
   {
     uint256 n = nameBytes.length;
+    bytes memory charLut = CHAR_LUT;
+    bytes memory ligTable = LIG_TABLE;
+    bytes memory advances = ADVANCES;
+
+    // Pre-map every input byte to its slot once so DP + walk never re-copy CHAR_LUT.
+    uint8[] memory charSlots = new uint8[](n);
+    for (uint256 i = 0; i < n; ) {
+      charSlots[i] = _charToSlotMem(charLut, uint8(nameBytes[i]));
+      unchecked { ++i; }
+    }
+
     // dpLen[i] = length of token starting at position i (0 = skip, 1 = base, 2/3 = ligature).
     // dpCost[i] = total cost from position i to end.
     uint8[] memory dpLen = new uint8[](n + 1);
@@ -159,7 +170,7 @@ contract CawProfileURI {
 
     for (uint256 i = n; i > 0; ) {
       unchecked { i--; }
-      uint8 baseSlot = _charToSlot(uint8(nameBytes[i]));
+      uint8 baseSlot = charSlots[i];
 
       // Best option so far for this position.
       uint8 bestLen = 0;
@@ -174,9 +185,9 @@ contract CawProfileURI {
       // Option 2: bigram.
       if (i + 2 <= n) {
         uint8 s1 = baseSlot;
-        uint8 s2 = _charToSlot(uint8(nameBytes[i + 1]));
+        uint8 s2 = charSlots[i + 1];
         if (s1 != INVALID_SLOT && s2 != INVALID_SLOT) {
-          uint8 ligSlot = _findBigramLig(s1, s2);
+          uint8 ligSlot = _findBigramLigMem(ligTable, s1, s2);
           if (ligSlot != INVALID_SLOT) {
             uint16 costCandidate = dpCost[i + 2];
             if (costCandidate < bestCost || (costCandidate == bestCost && bestLen > 2)) {
@@ -190,10 +201,10 @@ contract CawProfileURI {
       // Option 3: trigram.
       if (i + 3 <= n) {
         uint8 s1 = baseSlot;
-        uint8 s2 = _charToSlot(uint8(nameBytes[i + 1]));
-        uint8 s3 = _charToSlot(uint8(nameBytes[i + 2]));
+        uint8 s2 = charSlots[i + 1];
+        uint8 s3 = charSlots[i + 2];
         if (s1 != INVALID_SLOT && s2 != INVALID_SLOT && s3 != INVALID_SLOT) {
-          uint8 ligSlot = _findTrigramLig(s1, s2, s3);
+          uint8 ligSlot = _findTrigramLigMem(ligTable, s1, s2, s3);
           if (ligSlot != INVALID_SLOT) {
             uint16 costCandidate = dpCost[i + 3];
             if (costCandidate < bestCost || (costCandidate == bestCost && bestLen > 3)) {
@@ -221,19 +232,14 @@ contract CawProfileURI {
       }
       uint8 slot;
       if (len == 1) {
-        slot = _charToSlot(uint8(nameBytes[i2]));
+        slot = charSlots[i2];
       } else if (len == 2) {
-        uint8 s1 = _charToSlot(uint8(nameBytes[i2]));
-        uint8 s2 = _charToSlot(uint8(nameBytes[i2 + 1]));
-        slot = _findBigramLig(s1, s2);
+        slot = _findBigramLigMem(ligTable, charSlots[i2], charSlots[i2 + 1]);
       } else {
-        uint8 s1 = _charToSlot(uint8(nameBytes[i2]));
-        uint8 s2 = _charToSlot(uint8(nameBytes[i2 + 1]));
-        uint8 s3 = _charToSlot(uint8(nameBytes[i2 + 2]));
-        slot = _findTrigramLig(s1, s2, s3);
+        slot = _findTrigramLigMem(ligTable, charSlots[i2], charSlots[i2 + 1], charSlots[i2 + 2]);
       }
       tokenSlots[tokenCount] = slot;
-      advUpem += _readAdvance(slot);
+      advUpem += _readAdvanceMem(advances, slot);
       unchecked { tokenCount++; i2 += len; }
     }
   }
@@ -242,65 +248,47 @@ contract CawProfileURI {
   // LOOKUPS
   // ============================================
 
-  /// @dev Convert an ASCII char to a slot index, or INVALID_SLOT.
-  function _charToSlot(uint8 ch) internal pure returns (uint8) {
+  /// @dev Convert an ASCII char to a slot index, or INVALID_SLOT (using cached LUT).
+  function _charToSlotMem(bytes memory charLut, uint8 ch) internal pure returns (uint8) {
     if (ch < LUT_BASE || ch > LUT_LAST) return INVALID_SLOT;
-    return uint8(CHAR_LUT[ch - LUT_BASE]);
+    return uint8(charLut[ch - LUT_BASE]);
   }
 
-  /// @dev Scan LIG_TABLE for a bigram match. c1,c2 are slot indices.
-  function _findBigramLig(uint8 c1, uint8 c2) internal pure returns (uint8) {
-    bytes memory table = LIG_TABLE;
-    for (uint256 i = 0; i < LIG_COUNT; i++) {
+  /// @dev Scan cached LIG_TABLE for a bigram match. c1,c2 are slot indices.
+  function _findBigramLigMem(bytes memory table, uint8 c1, uint8 c2) internal pure returns (uint8) {
+    for (uint256 i = 0; i < LIG_COUNT; ) {
       uint256 off = i * 4;
-      if (uint8(table[off + 2]) != 0xFF) continue; // skip trigrams
-      if (uint8(table[off]) == c1 && uint8(table[off + 1]) == c2) {
+      if (uint8(table[off + 2]) == 0xFF && uint8(table[off]) == c1 && uint8(table[off + 1]) == c2) {
         return uint8(table[off + 3]);
       }
+      unchecked { ++i; }
     }
     return INVALID_SLOT;
   }
 
-  /// @dev Scan LIG_TABLE for a trigram match.
-  function _findTrigramLig(uint8 c1, uint8 c2, uint8 c3) internal pure returns (uint8) {
-    bytes memory table = LIG_TABLE;
-    for (uint256 i = 0; i < LIG_COUNT; i++) {
+  /// @dev Scan cached LIG_TABLE for a trigram match.
+  function _findTrigramLigMem(bytes memory table, uint8 c1, uint8 c2, uint8 c3) internal pure returns (uint8) {
+    for (uint256 i = 0; i < LIG_COUNT; ) {
       uint256 off = i * 4;
-      if (uint8(table[off + 2]) == 0xFF) continue; // skip bigrams
-      if (uint8(table[off]) == c1 && uint8(table[off + 1]) == c2 && uint8(table[off + 2]) == c3) {
+      if (uint8(table[off + 2]) != 0xFF && uint8(table[off]) == c1 && uint8(table[off + 1]) == c2 && uint8(table[off + 2]) == c3) {
         return uint8(table[off + 3]);
       }
+      unchecked { ++i; }
     }
     return INVALID_SLOT;
   }
 
-  /// @dev Read the uint16 advance for a slot.
-  function _readAdvance(uint8 slot) internal pure returns (uint16) {
-    bytes memory adv = ADVANCES;
+  /// @dev Read the uint16 advance for a slot (using cached ADVANCES).
+  function _readAdvanceMem(bytes memory adv, uint8 slot) internal pure returns (uint16) {
     uint256 off = uint256(slot) * 2;
     return (uint16(uint8(adv[off])) << 8) | uint16(uint8(adv[off + 1]));
   }
 
-  /// @dev Read (offset, length) for a slot from OFFSETS and LENGTHS.
-  function _readSlotRange(uint8 slot) internal pure returns (uint256 off, uint256 len) {
-    bytes memory offsets = OFFSETS;
-    bytes memory lengths = LENGTHS;
+  /// @dev Read (offset, length) for a slot from cached OFFSETS and LENGTHS.
+  function _readSlotRangeMem(bytes memory offsets, bytes memory lengths, uint8 slot) internal pure returns (uint256 off, uint256 len) {
     uint256 o = uint256(slot) * 2;
     off = (uint256(uint8(offsets[o])) << 8) | uint256(uint8(offsets[o + 1]));
     len = (uint256(uint8(lengths[o])) << 8) | uint256(uint8(lengths[o + 1]));
-  }
-
-  /// @dev Fetch a glyph path from the appropriate data contract.
-  function _getGlyphPath(uint8 slot) internal view returns (bytes memory) {
-    (uint256 off, uint256 len) = _readSlotRange(slot);
-    address src = slot <= DATA_A_LAST_SLOT ? fontDataA : fontDataB;
-    if (slot > DATA_A_LAST_SLOT) {
-      off -= DATA_A_LENGTH; // convert global offset to local-within-B
-    }
-    bytes memory full = ICawFontData(src).DATA();
-    bytes memory path = new bytes(len);
-    for (uint256 i = 0; i < len; i++) path[i] = full[off + i];
-    return path;
   }
 
   // ============================================
@@ -437,6 +425,165 @@ contract CawProfileURI {
   // SVG BUILDING
   // ============================================
 
+  /// @dev Copy `len` bytes from `src[srcOff..srcOff+len)` into `dst[dstOff..dstOff+len)`.
+  ///      Uses 32-byte word copies for the bulk and byte copies for the `<32` tail so
+  ///      it never reads or writes past the destination slice bounds.
+  function _copyBytes(
+    bytes memory dst,
+    uint256 dstOff,
+    bytes memory src,
+    uint256 srcOff,
+    uint256 len
+  ) internal pure {
+    require(srcOff + len <= src.length && dstOff + len <= dst.length, "copy oob");
+    uint256 i = 0;
+    assembly ("memory-safe") {
+      let d := add(add(dst, 32), dstOff)
+      let s := add(add(src, 32), srcOff)
+      for {} iszero(lt(sub(len, i), 32)) { i := add(i, 32) } {
+        mstore(add(d, i), mload(add(s, i)))
+      }
+    }
+    unchecked {
+      for (; i < len; ++i) {
+        dst[dstOff + i] = src[srcOff + i];
+      }
+    }
+  }
+
+  /// @dev Format a 0..53 slot index as 1 or 2 ASCII decimal bytes.
+  function _slotIdLen(uint8 slot) internal pure returns (uint256) {
+    return slot < 10 ? 1 : 2;
+  }
+
+  function _writeSlotId(bytes memory dst, uint256 pos, uint8 slot) internal pure returns (uint256) {
+    unchecked {
+      if (slot < 10) {
+        dst[pos] = bytes1(uint8(48 + slot));
+        return pos + 1;
+      }
+      dst[pos] = bytes1(uint8(48 + (slot / 10)));
+      dst[pos + 1] = bytes1(uint8(48 + (slot % 10)));
+      return pos + 2;
+    }
+  }
+
+  /// @dev Assemble the glyphs SVG fragment in O(N) memory with at most one external
+  ///      `DATA()` call per font contract (`fontDataA` / `fontDataB`).
+  ///      Each unique glyph path is emitted once inside `<defs>` as `<path id="gN" d="..."/>`,
+  ///      and each token references it via `<use href="#gN" transform="..."/>` inside a single
+  ///      `<g>` carrying the shared fill/stroke attributes. This preserves identical SVG geometry
+  ///      and styling while keeping 255-char usernames compact and well under 30M eth_call gas.
+  function _buildGlyphs(
+    uint8[] memory tokenSlots,
+    uint256 tokenCount,
+    uint256 fontSize,
+    uint256 yposition,
+    int256 cursorE6,
+    string memory scaleStr
+  ) internal view returns (bytes memory glyphs) {
+    if (tokenCount == 0) return new bytes(0);
+
+    bytes memory advances = ADVANCES;
+    bytes memory offsets = OFFSETS;
+    bytes memory lengths = LENGTHS;
+
+    bytes memory defsOpen  = '<defs>';
+    bytes memory pathOpen  = '<path id="g';
+    bytes memory pathMid   = '" d="';
+    bytes memory pathClose = '"/>';
+    bytes memory groupOpen = '</defs><g fill="rgb(235,192,70)" stroke="rgb(235,192,70)" stroke-width="50" stroke-linejoin="round" stroke-linecap="round">';
+    bytes memory useOpen   = '<use href="#g';
+    bytes memory useMid    = '" transform="translate(';
+    bytes memory useClose  = abi.encodePacked(
+      ',', Strings.toString(yposition),
+      ') scale(', scaleStr, ',-', scaleStr, ')"/>'
+    );
+    bytes memory groupClose = '</g>';
+
+    uint8[54] memory uniqueSlots;
+    uint256 uniqueCount = 0;
+    uint64 usedMask = 0;
+    bool needA = false;
+    bool needB = false;
+
+    bytes[] memory xStrs = new bytes[](tokenCount);
+    uint256 totalLen = defsOpen.length + groupOpen.length + groupClose.length;
+
+    for (uint256 i = 0; i < tokenCount; ) {
+      uint8 slot = tokenSlots[i];
+      uint256 idLen = _slotIdLen(slot);
+      uint64 bit = uint64(1) << slot;
+      if ((usedMask & bit) == 0) {
+        usedMask |= bit;
+        uniqueSlots[uniqueCount] = slot;
+        unchecked { ++uniqueCount; }
+        if (slot <= DATA_A_LAST_SLOT) needA = true;
+        else needB = true;
+        (, uint256 pathLen) = _readSlotRangeMem(offsets, lengths, slot);
+        totalLen += pathOpen.length + idLen + pathMid.length + pathLen + pathClose.length;
+      }
+
+      bytes memory xBytes = bytes(_formatSignedE6(cursorE6));
+      xStrs[i] = xBytes;
+      totalLen += useOpen.length + idLen + useMid.length + xBytes.length + useClose.length;
+
+      uint256 advE6 = (uint256(_readAdvanceMem(advances, slot)) * fontSize * 1_000_000) >> 11;
+      cursorE6 += int256(advE6);
+      unchecked { ++i; }
+    }
+
+    bytes memory dataA = needA ? ICawFontData(fontDataA).DATA() : new bytes(0);
+    bytes memory dataB = needB ? ICawFontData(fontDataB).DATA() : new bytes(0);
+
+    glyphs = new bytes(totalLen);
+    uint256 pos = 0;
+
+    _copyBytes(glyphs, pos, defsOpen, 0, defsOpen.length);
+    pos += defsOpen.length;
+
+    for (uint256 i = 0; i < uniqueCount; ) {
+      uint8 slot = uniqueSlots[i];
+      (uint256 off, uint256 pathLen) = _readSlotRangeMem(offsets, lengths, slot);
+      bytes memory srcData = slot <= DATA_A_LAST_SLOT ? dataA : dataB;
+      if (slot > DATA_A_LAST_SLOT) off -= DATA_A_LENGTH;
+
+      _copyBytes(glyphs, pos, pathOpen, 0, pathOpen.length);
+      pos += pathOpen.length;
+      pos = _writeSlotId(glyphs, pos, slot);
+      _copyBytes(glyphs, pos, pathMid, 0, pathMid.length);
+      pos += pathMid.length;
+      _copyBytes(glyphs, pos, srcData, off, pathLen);
+      pos += pathLen;
+      _copyBytes(glyphs, pos, pathClose, 0, pathClose.length);
+      pos += pathClose.length;
+      unchecked { ++i; }
+    }
+
+    _copyBytes(glyphs, pos, groupOpen, 0, groupOpen.length);
+    pos += groupOpen.length;
+
+    for (uint256 i = 0; i < tokenCount; ) {
+      uint8 slot = tokenSlots[i];
+      bytes memory xBytes = xStrs[i];
+
+      _copyBytes(glyphs, pos, useOpen, 0, useOpen.length);
+      pos += useOpen.length;
+      pos = _writeSlotId(glyphs, pos, slot);
+      _copyBytes(glyphs, pos, useMid, 0, useMid.length);
+      pos += useMid.length;
+      _copyBytes(glyphs, pos, xBytes, 0, xBytes.length);
+      pos += xBytes.length;
+      _copyBytes(glyphs, pos, useClose, 0, useClose.length);
+      pos += useClose.length;
+      unchecked { ++i; }
+    }
+
+    _copyBytes(glyphs, pos, groupClose, 0, groupClose.length);
+    pos += groupClose.length;
+    assert(pos == totalLen);
+  }
+
   /// @dev Assemble the final SVG. We build in two halves: everything up to
   ///      the glyph group, the glyphs themselves, then the trailing stuff.
   function _buildSvg(
@@ -448,8 +595,12 @@ contract CawProfileURI {
     uint256 yposition
   ) internal view returns (bytes memory) {
     // Precompute the text width and starting cursor.
+    bytes memory advances = ADVANCES;
     uint256 advUpem = 0;
-    for (uint256 i = 0; i < tokenCount; i++) advUpem += _readAdvance(tokenSlots[i]);
+    for (uint256 i = 0; i < tokenCount; ) {
+      advUpem += _readAdvanceMem(advances, tokenSlots[i]);
+      unchecked { ++i; }
+    }
     // widthPxE6 = advUpem * fontSize * 1_000_000 / UPEM  (6 decimal digits)
     uint256 widthPxE6 = (advUpem * fontSize * 1_000_000) / UPEM;
     // anchorPxE6 = xpercentE2 * 270 * 1_000_000 / 10000 = xpercentE2 * 27_000
@@ -463,22 +614,7 @@ contract CawProfileURI {
     uint256 scaleE6 = (fontSize * 1_000_000) >> 11;
     string memory scaleStr = _formatE6(scaleE6);
 
-    bytes memory glyphs;
-    for (uint256 i = 0; i < tokenCount; i++) {
-      uint8 slot = tokenSlots[i];
-      bytes memory path = _getGlyphPath(slot);
-      string memory xStr = _formatSignedE6(cursorE6);
-      glyphs = abi.encodePacked(
-        glyphs,
-        '<path d="', path,
-        '" transform="translate(', xStr, ',', Strings.toString(yposition),
-        ') scale(', scaleStr, ',-', scaleStr,
-        ')" fill="rgb(235,192,70)" stroke="rgb(235,192,70)" stroke-width="50" stroke-linejoin="round" stroke-linecap="round"/>'
-      );
-      // advance the cursor by advance * fontSize / UPEM
-      uint256 advE6 = (uint256(_readAdvance(slot)) * fontSize * 1_000_000) >> 11;
-      cursorE6 += int256(advE6);
-    }
+    bytes memory glyphs = _buildGlyphs(tokenSlots, tokenCount, fontSize, yposition, cursorE6, scaleStr);
 
     return abi.encodePacked(
       // SVG header, defs, background
