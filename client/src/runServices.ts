@@ -171,6 +171,21 @@ type LoopState = {
 const RESTART_ALERT_THRESHOLD = 3;
 const RESTART_ALERT_WINDOW_MS = 10 * 60_000;
 
+function startupErrorForLog(error: unknown): unknown {
+  if (!(error instanceof Error)) return error;
+
+  // ioredis attaches the original AUTH command, including credentials, to reply errors.
+  const command = (error as Error & {command?: {name?: unknown}}).command;
+  if (
+    (typeof command?.name === 'string' && command.name.toLowerCase() === 'auth') ||
+    /^(WRONGPASS|NOAUTH)\b/.test(error.message)
+  ) {
+    return 'Redis authentication failed';
+  }
+
+  return error;
+}
+
 function runInstance(instance: InstanceReady): {stop(): Promise<void>} {
   let stopService = async () => {};
   let alive = true;
@@ -250,7 +265,7 @@ function runInstance(instance: InstanceReady): {stop(): Promise<void>} {
         } catch (error) {
           console.error(
             `Starting ${instance.instance} failed, retrying in ${retryDelay.toFixed(0)}ms`,
-            error,
+            startupErrorForLog(error),
           );
 
           if (startResult) {
