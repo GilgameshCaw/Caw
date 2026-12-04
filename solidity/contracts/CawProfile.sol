@@ -685,8 +685,10 @@ contract CawProfile is
     uint256 lzEthAmount = msg.value - totalFeesPaid;
 
     if (lzDestId == mainnetLzId) {
-      // address(0): existing token, ownerOf already set — do not re-set (RT-1).
-      cawProfileLedger.deposit(cawNetworkId, tokenId, amount, address(0));
+      // Pass `owner` so plain-minted tokens (which skipped Ledger.mint) get their
+      // Ledger.ownerOf synced on first deposit; for existing tokens where ownerOf
+      // is already `owner`, _setOwnerOf does not bump session epochs (RT-1).
+      cawProfileLedger.deposit(cawNetworkId, tokenId, amount, owner);
       _refundUnusedLzEth(lzEthAmount);
     } else {
       uint32[] memory tokenIds;
