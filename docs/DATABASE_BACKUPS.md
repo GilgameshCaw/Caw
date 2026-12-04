@@ -101,6 +101,75 @@ A backup process killed with `SIGKILL` can leave a hidden file named `.caw-dump.
    sudo systemctl start caw-postgres-backup.timer
    ```
 
+## Keep an encrypted copy on another host
+
+Use a GnuPG key with an encryption-capable subkey on the storage host. Keep the secret key only on the storage host for this workflow. Copy the public key to the source node. Before using it, compare the full GnuPG fingerprint with the fingerprint obtained from the storage host through a trusted channel.
+
+On the storage host, export the public key and prepare a private backup directory:
+
+```bash
+recipient=REPLACE_WITH_GPG_FINGERPRINT
+gpg --armor --export "$recipient" > caw-backup-recipient.asc
+test -s caw-backup-recipient.asc
+install -d -m 0700 "$HOME/caw-backups"
+```
+
+On the source node, inspect the copied public key before importing it:
+
+```bash
+gpg --show-keys --fingerprint ./caw-backup-recipient.asc
+gpg --import ./caw-backup-recipient.asc
+```
+
+Use the verified fingerprint and a completed archive for the transfer. Configure SSH access and verify the storage host's SSH host key before running this example. The temporary directory holds the encrypted archive and the SHA-256 of the original plaintext archive. The storage host exposes the new backup set after both files arrive. [OpenSSH host-key checking](https://man.openbsd.org/ssh_config#StrictHostKeyChecking)
+
+```bash
+(
+  set -euo pipefail
+  umask 077
+  archive=/var/backups/caw/caw_default-REPLACE_WITH_TIMESTAMP.dump
+  recipient=REPLACE_WITH_VERIFIED_GPG_FINGERPRINT
+  storage=backup@caw-backup.example
+  bundle=caw-$(date -u +%Y%m%dT%H%M%S%NZ)
+  stage=$(mktemp -d)
+  trap 'rm -f -- "$stage/archive.dump.gpg" "$stage/archive.sha256"; rmdir -- "$stage"' EXIT
+
+  sudo sha256sum -- "$archive" | awk '{print $1}' > "$stage/archive.sha256"
+  sudo cat -- "$archive" | gpg --batch --trust-model always --recipient "$recipient" \
+    --output "$stage/archive.dump.gpg" --encrypt
+
+  ssh -o StrictHostKeyChecking=yes "$storage" "umask 077; mkdir -- caw-backups/.$bundle.partial"
+  scp -p -o StrictHostKeyChecking=yes "$stage/archive.dump.gpg" "$stage/archive.sha256" \
+    "$storage:caw-backups/.$bundle.partial/"
+  ssh -o StrictHostKeyChecking=yes "$storage" \
+    "mv -T -- caw-backups/.$bundle.partial caw-backups/$bundle"
+  printf 'Stored backup set %s\n' "$bundle"
+)
+```
+
+For the recovery rehearsal, power off the isolated source node. On the storage host, select a completed backup set and decrypt it with the storage account's GnuPG key. The SHA-256 check must succeed before restoring into an empty database on the recovery host.
+
+```bash
+(
+  set -euo pipefail
+  umask 077
+  bundle="$HOME/caw-backups/REPLACE_WITH_BACKUP_SET"
+  restore_db=caw_offsite_restore_check
+  scratch=$(mktemp -d)
+  trap 'rm -f -- "$scratch/archive.dump"; rmdir -- "$scratch"' EXIT
+
+  gpg --output "$scratch/archive.dump" --decrypt "$bundle/archive.dump.gpg"
+  read -r expected < "$bundle/archive.sha256"
+  printf '%s  %s\n' "$expected" "$scratch/archive.dump" | sha256sum --check
+
+  sudo -u postgres createdb --template=template0 "$restore_db"
+  sudo -u postgres pg_restore --exit-on-error --single-transaction \
+    --no-owner --no-privileges --dbname="$restore_db" < "$scratch/archive.dump"
+)
+```
+
+Use the checklist in [Restore into a separate database](#restore-into-a-separate-database) to compare the restored data and test the recovery API.
+
 ## Restore into a separate database
 
 Pick a completed archive that you control. Use a new database name on an isolated PostgreSQL instance for the rehearsal. The example assumes the dump is root-readable and the local PostgreSQL superuser is `postgres`.
