@@ -1,0 +1,104 @@
+# Scheduled PostgreSQL backups and restore checks
+
+This guide covers a native Ubuntu or Debian CAW node with local PostgreSQL and systemd. Schedule a backup of the running database, then rehearse recovery in a separate database. For schema changes and database cutover, see the [migration guide](./MIGRATIONS.md).
+
+A PostgreSQL dump contains the database schema and rows, including Prisma migration history when present. Keep a separate recovery copy of the node configuration and any media stored outside PostgreSQL. Database dumps contain application data, so restrict access and arrange an encrypted off-host copy and retention schedule.
+
+## Set up a scheduled backup
+
+Find the database name in the node's configuration without printing its connection URL or credentials. The following example uses `caw_default`. Run the commands on the PostgreSQL host.
+
+Create the backup directory:
+
+```bash
+sudo install -d -o root -g root -m 0700 /var/backups/caw
+```
+
+Save this script as `/usr/local/sbin/caw-postgres-backup`, owned by root and executable (mode `0755`):
+
+```bash
+#!/bin/bash
+set -euo pipefail
+umask 077
+
+database="${1:?Specify the CAW database name}"
+backup_dir=/var/backups/caw
+stage=$(mktemp "$backup_dir/.caw-dump.XXXXXXXX")
+trap 'rm -f -- "$stage"' EXIT
+
+/usr/sbin/runuser -u postgres -- /usr/bin/pg_dump --format=custom --dbname="$database" > "$stage"
+/usr/bin/pg_restore --list "$stage" >/dev/null
+stamp=$(date -u +%Y%m%dT%H%M%S%NZ)
+archive="$backup_dir/$database-$stamp.dump"
+mv -- "$stage" "$archive"
+printf 'Saved %s\n' "$archive"
+```
+
+The script writes to a temporary file on the same filesystem. It publishes a new archive only after `pg_dump` succeeds and `pg_restore --list` can read its table of contents. For each backup, the database can continue serving reads and writes. [PostgreSQL pg_dump documentation](https://www.postgresql.org/docs/16/app-pgdump.html)
+
+Save this as `/etc/systemd/system/caw-postgres-backup.service`. In `ExecStart`, use your CAW database name.
+
+```ini
+[Unit]
+Description=Back up the CAW PostgreSQL database
+After=postgresql.service
+Requires=postgresql.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/caw-postgres-backup caw_default
+```
+
+Save this as `/etc/systemd/system/caw-postgres-backup.timer`. This example runs daily at 03:00 in the host's local time zone. `Persistent=true` catches up after downtime. [systemd.timer documentation](https://www.freedesktop.org/software/systemd/man/latest/systemd.timer.html)
+
+```ini
+[Unit]
+Description=Schedule the CAW PostgreSQL backup
+
+[Timer]
+OnCalendar=*-*-* 03:00:00
+Persistent=true
+
+[Install]
+WantedBy=timers.target
+```
+
+Run the backup service once and inspect the journal before enabling the timer:
+
+```bash
+sudo systemctl daemon-reload
+sudo systemctl start caw-postgres-backup.service
+sudo journalctl -u caw-postgres-backup.service -n 20 --no-pager
+sudo systemctl enable --now caw-postgres-backup.timer
+systemctl list-timers caw-postgres-backup.timer
+```
+
+Check the journal and the age of the newest successful archive regularly. A restore drill verifies whether the archive is usable.
+
+## Restore into a separate database
+
+Pick a completed archive that you control. Use a new database name on an isolated PostgreSQL instance for the rehearsal. The example assumes the dump is root-readable and the local PostgreSQL superuser is `postgres`.
+
+```bash
+archive=/var/backups/caw/caw_default-REPLACE_WITH_TIMESTAMP.dump
+restore_db=caw_backup_restore_check
+
+sudo pg_restore --list "$archive" >/dev/null
+sudo -u postgres createdb --template=template0 "$restore_db"
+sudo bash -c '
+  exec /usr/sbin/runuser -u postgres -- /usr/bin/pg_restore \
+    --exit-on-error --single-transaction --no-owner --no-privileges \
+    --dbname="$2" < "$1"
+' bash "$archive" "$restore_db"
+```
+
+This restores the archive in one transaction into the empty database. Database roles and server configuration come from the destination. Grant the rehearsal API role access to the restored database separately. [PostgreSQL pg_restore documentation](https://www.postgresql.org/docs/16/app-pgrestore.html)
+
+1. Compare representative posts, profiles, balances, and completed migration records with the expected state **at the time of the selected backup**.
+2. Start a separate CAW API in the isolated environment, using the same CAW revision and an API-only service configuration. Point its `DATABASE_URL` at the restored database using a dedicated read-only role. Leave the running node's database settings in place.
+3. Check that the API is reachable and serves a known restored post. Choose the post ID from the selected backup. Check the response body for the expected text and author.
+
+```bash
+curl --fail --show-error http://127.0.0.1:25491/api/health
+curl --fail --show-error http://127.0.0.1:25491/api/caws/REPLACE_WITH_POST_ID
+```
