@@ -186,6 +186,12 @@ For the recovery rehearsal, power off the isolated source node. On the storage h
 
 Use the checklist in [Restore into a separate database](#restore-into-a-separate-database) to compare the restored data and test the recovery API.
 
+### Fall back to the previous backup
+
+If GnuPG cannot decrypt the latest backup or the SHA-256 check fails, stop that restore. The script exits before creating the restore database or running `pg_restore`. Keep the failed bundle for diagnosis and use the list of completed sets above to select the previous published backup.
+
+Run the restore example again with `bundle` set to the previous backup directory and `restore_db` set to a new, unused database name. Decrypt that bundle and verify its dump against its own `archive.sha256`. Restore into the separate database only after both checks succeed. If the previous set also fails either check, stop and select an older completed set if available. Compare the restored posts, profiles, and balances with their expected values at the time of the selected backup.
+
 ## Restore into a separate database
 
 Pick a completed archive that you control. Use a new database name on an isolated PostgreSQL instance for the rehearsal. The example assumes the dump is root-readable and the local PostgreSQL superuser is `postgres`.
