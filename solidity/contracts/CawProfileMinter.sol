@@ -3,6 +3,7 @@
 pragma solidity ^0.8.0;
 
 import "@openzeppelin/contracts/utils/Context.sol";
+import "@openzeppelin/contracts/security/ReentrancyGuard.sol";
 import "@openzeppelin/contracts/token/ERC20/IERC20.sol";
 import "@openzeppelin/contracts/interfaces/IERC1271.sol";
 import "./interfaces/IMint.sol";
@@ -19,7 +20,7 @@ interface ICawNetworkManagerSponsorExempt {
 
 /// @dev Audit-trail tags in this contract (e.g. "H-N", "M-N", "Round N")
 ///      reference findings resolved during the security-audit process.
-contract CawProfileMinter is Context {
+contract CawProfileMinter is Context, ReentrancyGuard {
 
   mapping(string => uint32) public idByUsername;
 
@@ -628,7 +629,7 @@ contract CawProfileMinter is Context {
     uint8 kycLevel,
     uint32 sponsorTokenId,
     uint256 repayAmount
-  ) external payable sweepResidualEth {
+  ) external payable nonReentrant sweepResidualEth {
     require(recipient.code.length > 0, "Direct submit required");
     require(repayAmount == 0 || repayAmount <= depositAmount * 2, "Repay cap");
     // A repay obligation with sponsorTokenId 0 is a
@@ -723,7 +724,7 @@ contract CawProfileMinter is Context {
     uint256 lzTokenAmount,
     uint256 permitNonce,
     bytes calldata sig
-  ) external payable sweepResidualEth {
+  ) external payable nonReentrant sweepResidualEth {
     // Reject zero-amount calls BEFORE _checkPermit consumes the user's nonce.
     // CawProfile.depositFor has its own ZeroDeposit guard but it fires after the
     // nonce was already consumed by _checkPermit, wasting the owner's permit slot.
@@ -790,7 +791,7 @@ contract CawProfileMinter is Context {
     uint256 lzTokenAmount,
     uint256 permitNonce,
     bytes calldata sig
-  ) external payable sweepResidualEth {
+  ) external payable nonReentrant sweepResidualEth {
     address owner = CawProfile.ownerOf(tokenId);
     require(owner.code.length > 0, "Direct submit required");
     bytes32 structHash = keccak256(abi.encode(
