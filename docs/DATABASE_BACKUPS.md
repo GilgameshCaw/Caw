@@ -75,6 +75,32 @@ systemctl list-timers caw-postgres-backup.timer
 
 Check the journal and the age of the newest successful archive regularly. A restore drill verifies whether the archive is usable.
 
+### Clean up an interrupted backup
+
+A backup process killed with `SIGKILL` can leave a hidden file named `.caw-dump.` followed by eight characters. Select completed archives for restore by their `.dump` suffix.
+
+1. Pause the timer. If you start backups manually or use another scheduler for this directory, pause those jobs and confirm that their backup and `pg_dump` processes have finished.
+
+   ```bash
+   sudo systemctl stop caw-postgres-backup.timer
+   systemctl show caw-postgres-backup.timer -p ActiveState
+   systemctl show caw-postgres-backup.service -p ActiveState -p MainPID
+   systemctl list-jobs --no-pager
+   ```
+
+2. Wait until the timer shows `ActiveState=inactive`, the backup service shows `ActiveState=inactive` or `failed` and `MainPID=0`, and the job list has no queued backup service start. Once all backup processes are finished, list the hidden files, review the list, and delete only those files.
+
+   ```bash
+   sudo find /var/backups/caw -maxdepth 1 -type f -name '.caw-dump.????????' ! -name '*.dump' -print
+   sudo find /var/backups/caw -maxdepth 1 -type f -name '.caw-dump.????????' ! -name '*.dump' -delete
+   ```
+
+3. Start the timer again if it was running before the cleanup.
+
+   ```bash
+   sudo systemctl start caw-postgres-backup.timer
+   ```
+
 ## Restore into a separate database
 
 Pick a completed archive that you control. Use a new database name on an isolated PostgreSQL instance for the rehearsal. The example assumes the dump is root-readable and the local PostgreSQL superuser is `postgres`.
