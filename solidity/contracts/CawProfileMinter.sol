@@ -46,6 +46,23 @@ contract CawProfileMinter is Context {
     }
   }
 
+  /// @dev When a non-sponsored or ZAP entrypoint is called by a smart wallet via a
+  ///      relayer (_msgSender() != tx.origin), CawProfile's default LZ refund target
+  ///      (tx.origin) would send excess ETH to the relayer instead of the paying wallet.
+  ///      Override _lzRefundTo to _msgSender() for the duration of the call and clear it
+  ///      afterward. Direct EOA calls (_msgSender() == tx.origin) incur zero extra calls.
+  modifier refundLzToCaller() {
+    address caller = _msgSender();
+    bool overrideRefund = caller != tx.origin;
+    if (overrideRefund) {
+      CawProfile.setLzRefundTo(payable(caller));
+    }
+    _;
+    if (overrideRefund) {
+      CawProfile.setLzRefundTo(payable(address(0)));
+    }
+  }
+
   // Uniswap V2 router for ZAP flows: pay-with-ETH → swap → CAW → mint/deposit.
   // The path is always [WETH, CAW]. Slippage is enforced via user-supplied
   // `minCawOut`. The frontend reads pool reserves and computes the floor.
@@ -150,20 +167,18 @@ contract CawProfileMinter is Context {
   // and call `mintFor`/`mintAndAuthFor`/`mintAndDepositFor` on their behalf
   // (CAW for the burn + deposit comes from the router's balance).
 
-  // NOTE: the thin wrappers (mint/mintAndAuth/mintAndDeposit) do NOT carry
-  // sweepResidualEth — they delegate to their *For leaf, which carries it. A
-  // modifier on both would double-run (harmless but redundant). The leaf sweeps
-  // to _msgSender(), which is the same caller across the internal delegation.
-  function mint(uint32 networkId, string memory username, uint256 lzTokenAmount) public payable {
-    mintFor(networkId, msg.sender, username, lzTokenAmount);
+  // Self-mint entrypoints: msg.sender is always both payer and recipient, so
+  // refundLzToCaller routes excess LZ ETH to msg.sender when relayed via a smart wallet.
+  function mint(uint32 networkId, string memory username, uint256 lzTokenAmount) public payable sweepResidualEth refundLzToCaller {
+    _mintFor(networkId, msg.sender, username, lzTokenAmount);
   }
 
-  function mintAndAuth(uint32 networkId, string memory username, uint32 lzDestId, uint256 lzTokenAmount) public payable {
-    mintAndAuthFor(networkId, msg.sender, username, lzDestId, lzTokenAmount);
+  function mintAndAuth(uint32 networkId, string memory username, uint32 lzDestId, uint256 lzTokenAmount) public payable sweepResidualEth refundLzToCaller {
+    _mintAndAuthFor(networkId, msg.sender, username, lzDestId, lzTokenAmount);
   }
 
-  function mintAndDeposit(uint32 networkId, string memory username, uint256 depositAmount, uint32 lzDestId, uint256 lzTokenAmount) public payable {
-    mintAndDepositFor(networkId, msg.sender, username, depositAmount, lzDestId, lzTokenAmount);
+  function mintAndDeposit(uint32 networkId, string memory username, uint256 depositAmount, uint32 lzDestId, uint256 lzTokenAmount) public payable sweepResidualEth refundLzToCaller {
+    _mintAndDepositFor(networkId, msg.sender, username, depositAmount, lzDestId, lzTokenAmount);
   }
 
   /// @notice Bundled mint + deposit + auth + Quick Sign session — one tx, one wallet popup.
@@ -175,7 +190,7 @@ contract CawProfileMinter is Context {
   function mintAndDepositAndQuickSign(
     uint32 networkId, string memory username, uint256 depositAmount, uint32 lzDestId, uint256 lzTokenAmount,
     address sessionKey, uint64 expiry, uint256 spendLimit, uint64 perActionTipRate
-  ) public payable sweepResidualEth {
+  ) public payable sweepResidualEth refundLzToCaller {
     require(sessionKey != address(0), "Zero session key");
     uint32 newId = _burnAndAssignId(username, depositAmount, _msgSender());
     if (depositAmount > 0) {
@@ -193,7 +208,7 @@ contract CawProfileMinter is Context {
   function mintAndAuthAndQuickSign(
     uint32 networkId, string memory username, uint32 lzDestId, uint256 lzTokenAmount,
     address sessionKey, uint64 expiry, uint256 spendLimit, uint64 perActionTipRate
-  ) public payable sweepResidualEth {
+  ) public payable sweepResidualEth refundLzToCaller {
     require(sessionKey != address(0), "Zero session key");
     uint32 newId = _burnAndAssignId(username, 0, _msgSender());
     bytes memory sessionExtra = abi.encode(sessionKey, expiry, spendLimit, perActionTipRate);
@@ -213,20 +228,34 @@ contract CawProfileMinter is Context {
   ///         `msg.sender`, but the Profile NFT (and ownership of any future deposit) goes
   ///         to `recipient`. Mirrors depositFor's pattern so external routers can offer
   ///         "pay in <other-currency>, get a CAW Profile" without holding the user's CAW.
+  ///         Intentionally keeps default tx.origin LZ refund behavior so external routers
+  ///         without receive() remain backward-compatible.
   function mintFor(uint32 networkId, address recipient, string memory username, uint256 lzTokenAmount) public payable sweepResidualEth {
-    uint32 newId = _burnAndAssignId(username, 0, _msgSender());
-    CawProfile.mint{value: msg.value}(networkId, recipient, username, newId, lzTokenAmount);
+    _mintFor(networkId, recipient, username, lzTokenAmount);
   }
 
   /// @notice mintAndAuth on behalf of `recipient`. The burn cost is pulled from msg.sender.
   function mintAndAuthFor(uint32 networkId, address recipient, string memory username, uint32 lzDestId, uint256 lzTokenAmount) public payable sweepResidualEth {
-    uint32 newId = _burnAndAssignId(username, 0, _msgSender());
-    CawProfile.mintAndAuth{value: msg.value}(networkId, recipient, username, newId, lzDestId, lzTokenAmount, "");
+    _mintAndAuthFor(networkId, recipient, username, lzDestId, lzTokenAmount);
   }
 
   /// @notice mintAndDeposit on behalf of `recipient`. burn + deposit CAW is pulled from
   ///         msg.sender; the NFT and the deposit credit go to `recipient`.
   function mintAndDepositFor(uint32 networkId, address recipient, string memory username, uint256 depositAmount, uint32 lzDestId, uint256 lzTokenAmount) public payable sweepResidualEth {
+    _mintAndDepositFor(networkId, recipient, username, depositAmount, lzDestId, lzTokenAmount);
+  }
+
+  function _mintFor(uint32 networkId, address recipient, string memory username, uint256 lzTokenAmount) internal {
+    uint32 newId = _burnAndAssignId(username, 0, _msgSender());
+    CawProfile.mint{value: msg.value}(networkId, recipient, username, newId, lzTokenAmount);
+  }
+
+  function _mintAndAuthFor(uint32 networkId, address recipient, string memory username, uint32 lzDestId, uint256 lzTokenAmount) internal {
+    uint32 newId = _burnAndAssignId(username, 0, _msgSender());
+    CawProfile.mintAndAuth{value: msg.value}(networkId, recipient, username, newId, lzDestId, lzTokenAmount, "");
+  }
+
+  function _mintAndDepositFor(uint32 networkId, address recipient, string memory username, uint256 depositAmount, uint32 lzDestId, uint256 lzTokenAmount) internal {
     uint32 newId = _burnAndAssignId(username, depositAmount, _msgSender());
     if (depositAmount > 0) {
       // Pull the deposit portion into this contract and approve CawProfile to pull it back —
@@ -432,7 +461,7 @@ contract CawProfileMinter is Context {
     uint256 minCawOut,
     uint32 lzDestId,
     uint256 lzTokenAmount
-  ) public payable sweepResidualEth {
+  ) public payable sweepResidualEth refundLzToCaller {
     require(swapEthAmount > 0 && swapEthAmount <= msg.value, "Bad swap amount");
     uint256 cawReceived = _swapEthForCaw(swapEthAmount, minCawOut);
     CAW.approve(address(CawProfile), cawReceived);
@@ -451,7 +480,7 @@ contract CawProfileMinter is Context {
     uint256 minCawOut,
     uint32 lzDestId,
     uint256 lzTokenAmount
-  ) public payable sweepResidualEth {
+  ) public payable sweepResidualEth refundLzToCaller {
     require(swapEthAmount > 0 && swapEthAmount <= msg.value, "Bad swap amount");
     require(idByUsername[username] == 0, "Username has already been taken");
     require(isValidUsername(username), "Username must only consist of 1-255 lowercase letters and numbers");
@@ -486,7 +515,7 @@ contract CawProfileMinter is Context {
     uint64 perActionTipRate,
     uint32 lzDestId,
     uint256 lzTokenAmount
-  ) public payable sweepResidualEth {
+  ) public payable sweepResidualEth refundLzToCaller {
     require(sessionKey != address(0), "Zero session key");
     require(swapEthAmount > 0 && swapEthAmount <= msg.value, "Bad swap amount");
     require(idByUsername[username] == 0, "Username has already been taken");
