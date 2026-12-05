@@ -11,6 +11,8 @@ contract MockSwapRouter {
 
   // 1 ETH = 1,000,000 CAW (fixed test rate)
   uint256 public rate = 1_000_000 * 1e18;
+  uint112 public mockReserveEth = 1_000 ether;
+  uint112 public mockReserveCaw = 1_000_000_000 ether;
 
   constructor(address _caw) {
     caw = MintableCaw(_caw);
@@ -19,6 +21,29 @@ contract MockSwapRouter {
 
   function WETH() external view returns (address) {
     return WETH_ADDR;
+  }
+
+  function factory() external view returns (address) {
+    return address(this);
+  }
+
+  function getPair(address, address) external view returns (address) {
+    return address(this);
+  }
+
+  function getReserves() external view returns (uint112 reserve0, uint112 reserve1, uint32 blockTimestampLast) {
+    if (address(caw) < WETH_ADDR) {
+      return (mockReserveCaw, mockReserveEth, 0);
+    }
+    return (mockReserveEth, mockReserveCaw, 0);
+  }
+
+  function price0CumulativeLast() external pure returns (uint256) {
+    return 0;
+  }
+
+  function price1CumulativeLast() external pure returns (uint256) {
+    return 0;
   }
 
   function swapExactETHForTokens(
