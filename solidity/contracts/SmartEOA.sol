@@ -68,6 +68,7 @@ contract SmartEOA {
     error InvalidCallerSig();
     error SelfRemovalRequiresLastActive();
     error ZeroAddress();
+    error InvalidPubkey();
     error NotPermitted();
     error MinterCallFailed();
     error ExecuteFailed(uint256 index);
@@ -216,6 +217,7 @@ contract SmartEOA {
         // Step 1 + 2: guard then set (CEI — state written before external call).
         if (initialized) revert AlreadyInitialized();
         initialized = true;
+        if (pubkeyX == 0 || pubkeyY == 0) revert InvalidPubkey();
 
         // Step 3: enroll initial passkey — active immediately (validFrom = 0).
         bytes32 h = keccak256(abi.encodePacked(pubkeyX, pubkeyY));
@@ -275,6 +277,7 @@ contract SmartEOA {
         external
     {
         if (!initialized) revert NotInitialized();
+        if (newPubkeyX == 0 || newPubkeyY == 0) revert InvalidPubkey();
 
         bytes32 newHash = keccak256(abi.encodePacked(newPubkeyX, newPubkeyY));
 
