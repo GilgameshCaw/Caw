@@ -13,7 +13,7 @@ interface IKycVerifier {
 /**
  * @title CivicKycVerifier
  * @notice Adapter that bridges Civic's IGatewayTokenVerifier to the
- *         IKycVerifier interface used by CawProfileMinter.unlockWithdraw.
+ *         IKycVerifier interface used by CawProfileMinter.checkWithdrawAllowed.
  *         Deploy one per gatekeeper network (e.g. ID-document KYC = network 17).
  */
 contract CivicKycVerifier is IKycVerifier {
@@ -21,6 +21,7 @@ contract CivicKycVerifier is IKycVerifier {
     uint256 public immutable gatekeeperNetwork;
 
     constructor(address _civic, uint256 _network) {
+        require(_civic != address(0), "Zero civic");
         civic = IGatewayTokenVerifier(_civic);
         gatekeeperNetwork = _network;
     }

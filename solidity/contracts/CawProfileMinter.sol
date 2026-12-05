@@ -295,6 +295,7 @@ contract CawProfileMinter is Context {
   error ZeroAddr();
   error NotPathwayExpander();
   error LevelAlreadySet();
+  error KycLevelCannotUnlock();
 
   event WithdrawUnlocked(uint32 indexed tokenId);
   event KycVerifierAdded(uint8 indexed level, address indexed verifier);
@@ -345,24 +346,19 @@ contract CawProfileMinter is Context {
     if (!ok || ret.length < 32 || !abi.decode(ret, (bool))) revert KycRequired();
   }
 
-  /// @notice Token owner calls this to unlock withdrawals once KYC or time-lock is satisfied.
-  ///         Clears the lock state — subsequent withdrawals are unrestricted.
+  /// @notice Token owner calls this to clear a time-lock (level == TIME_LOCK_LEVEL)
+  ///         once WITHDRAW_TIMELOCK has elapsed.
+  ///         KYC-gated tokens (level >= 2) cannot be permanently unlocked because
+  ///         checkWithdrawAllowed() verifies the current owner's KYC status dynamically
+  ///         on every withdrawal; clearing the lock would allow mule-transfer bypasses
+  ///         and bypass subsequent Civic revocation/freeze/expiry.
   function unlockWithdraw(uint32 tokenId) external {
     if (CawProfile.ownerOf(tokenId) != msg.sender) revert NotTokenOwner();
     uint8 level = withdrawKycLevel[tokenId];
     uint256 minted = mintedAt[tokenId];
     if (minted == 0) revert AlreadyUnlocked();
-    if (level == TIME_LOCK_LEVEL) {
-      require(block.timestamp >= minted + WITHDRAW_TIMELOCK, "Timelock active");
-    } else {
-      // level >= 2: KYC verifier required, no time-fallback
-      address verifier = kycVerifiers[level];
-      if (verifier == address(0)) revert KycNotConfigured();
-      (bool ok, bytes memory ret) = verifier.staticcall(
-        abi.encodeWithSignature("isVerified(address)", msg.sender)
-      );
-      require(ok && ret.length >= 32 && abi.decode(ret, (bool)), "KycRequired");
-    }
+    if (level != TIME_LOCK_LEVEL) revert KycLevelCannotUnlock();
+    require(block.timestamp >= minted + WITHDRAW_TIMELOCK, "Timelock active");
     delete withdrawKycLevel[tokenId];
     delete mintedAt[tokenId];
     emit WithdrawUnlocked(tokenId);
