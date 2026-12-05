@@ -1096,16 +1096,27 @@ model NetworkAuth {
   @@index([tokenId], map: "ClientAuth_tokenId_idx")
 }
 
-/// The L2 block of the OwnerSet event that gave a token its current owner
-/// (ChainSyncService). No row: no OwnerSet seen. See utils/ownerSigned.ts.
+/// Current-state table recording the L2 OwnerSet boundary for each token
+/// (ChainSyncService). Not a full ownership history table. No row: no OwnerSet
+/// seen. See utils/ownerSigned.ts.
 model TokenOwnerSince {
-  tokenId       Int      @id
-  owner         String
-  /// The owner this one replaced; NULL for the first OwnerSet seen for the token.
-  previousOwner String?
-  sinceBlock    BigInt
-  sinceLogIndex Int
-  updatedAt     DateTime @updatedAt
+  tokenId           Int      @id
+  owner             String
+  /// The previous owner held in DB at the time this node accepted the latest
+  /// ownership-change update (NULL means first observation on this node, used
+  /// as a fallback to avoid false warnings when earlier actions already exist).
+  /// Under normal ascending (block, logIndex) sync this matches the
+  /// chronological previous owner; reconstructing full history under
+  /// out-of-order delivery is out of scope.
+  previousOwner     String?
+  /// Ownership acquisition boundary (L2 block/logIndex when `owner` took the token).
+  sinceBlock        BigInt
+  sinceLogIndex     Int
+  /// Highest L2 (block, logIndex) OwnerSet event accepted for this token
+  /// (advances on same-owner re-stamps without moving sinceBlock/sinceLogIndex).
+  lastEventBlock    BigInt
+  lastEventLogIndex Int
+  updatedAt         DateTime @updatedAt
 }
 
 model SponsorCode {

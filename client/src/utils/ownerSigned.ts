@@ -13,31 +13,131 @@ import { prisma } from '../prismaClient'
 
 /**
  * Record an OwnerSet event atomically in PostgreSQL.
- * An older event (replay or out-of-order concurrent write) or a re-stamp of
- * the same owner is ignored via the WHERE guard on ON CONFLICT DO UPDATE.
+ *
+ * Ordering frontier (`lastEventBlock`, `lastEventLogIndex`) is tracked
+ * separately from the ownership acquisition boundary (`sinceBlock`,
+ * `sinceLogIndex`):
+ * - Older events (`(lastEventBlock, lastEventLogIndex) >= new`) are ignored.
+ * - A newer event with a DIFFERENT owner advances both the frontier and the
+ *   acquisition boundary, setting `previousOwner` to the prior DB `owner`.
+ * - A newer event with the SAME owner (re-stamp) advances only the frontier
+ *   (`lastEventBlock`, `lastEventLogIndex`, `updatedAt`) while preserving
+ *   `previousOwner`, `sinceBlock`, and `sinceLogIndex` so out-of-order older
+ *   events from another owner cannot overwrite the current owner.
+ *
+ * When `options.expectedGen` is provided, the write is fenced in PostgreSQL
+ * against `ChainData[genKey].value.gen = expectedGen` so a stale sync
+ * generation's already-admitted query cannot commit after a service restart.
  */
-export async function recordOwnerSet(tokenId: number, owner: string, blockNumber: number, logIndex: number): Promise<void> {
+export async function recordOwnerSet(
+  tokenId: number,
+  owner: string,
+  blockNumber: number,
+  logIndex: number,
+  options?: { expectedGen?: number; genKey?: string },
+): Promise<void> {
   const ownerLc = owner.toLowerCase()
   const block = BigInt(blockNumber)
+  if (options?.expectedGen !== undefined) {
+    const genKey = options.genKey ?? 'l2_owner_set_generation'
+    const expectedGen = BigInt(options.expectedGen)
+    await prisma.$executeRaw`
+      INSERT INTO "TokenOwnerSince" (
+        "tokenId", "owner", "previousOwner",
+        "sinceBlock", "sinceLogIndex",
+        "lastEventBlock", "lastEventLogIndex",
+        "updatedAt"
+      )
+      SELECT
+        ${tokenId}, ${ownerLc}, NULL,
+        ${block}, ${logIndex},
+        ${block}, ${logIndex},
+        NOW()
+      WHERE EXISTS (
+        SELECT 1 FROM "ChainData"
+        WHERE "key" = ${genKey}
+          AND ("value"->>'gen')::bigint = ${expectedGen}
+        FOR SHARE
+      )
+      ON CONFLICT ("tokenId") DO UPDATE
+      SET
+        "previousOwner" = CASE
+          WHEN "TokenOwnerSince"."owner" <> EXCLUDED."owner" THEN "TokenOwnerSince"."owner"
+          ELSE "TokenOwnerSince"."previousOwner"
+        END,
+        "owner" = CASE
+          WHEN "TokenOwnerSince"."owner" <> EXCLUDED."owner" THEN EXCLUDED."owner"
+          ELSE "TokenOwnerSince"."owner"
+        END,
+        "sinceBlock" = CASE
+          WHEN "TokenOwnerSince"."owner" <> EXCLUDED."owner" THEN EXCLUDED."sinceBlock"
+          ELSE "TokenOwnerSince"."sinceBlock"
+        END,
+        "sinceLogIndex" = CASE
+          WHEN "TokenOwnerSince"."owner" <> EXCLUDED."owner" THEN EXCLUDED."sinceLogIndex"
+          ELSE "TokenOwnerSince"."sinceLogIndex"
+        END,
+        "lastEventBlock" = EXCLUDED."lastEventBlock",
+        "lastEventLogIndex" = EXCLUDED."lastEventLogIndex",
+        "updatedAt" = NOW()
+      WHERE
+        (
+          "TokenOwnerSince"."lastEventBlock" < EXCLUDED."lastEventBlock"
+          OR (
+            "TokenOwnerSince"."lastEventBlock" = EXCLUDED."lastEventBlock"
+            AND "TokenOwnerSince"."lastEventLogIndex" < EXCLUDED."lastEventLogIndex"
+          )
+        )
+        AND EXISTS (
+          SELECT 1 FROM "ChainData"
+          WHERE "key" = ${genKey}
+            AND ("value"->>'gen')::bigint = ${expectedGen}
+          FOR SHARE
+        )
+    `
+    return
+  }
+
   await prisma.$executeRaw`
-    INSERT INTO "TokenOwnerSince" ("tokenId", "owner", "previousOwner", "sinceBlock", "sinceLogIndex", "updatedAt")
-    VALUES (${tokenId}, ${ownerLc}, NULL, ${block}, ${logIndex}, NOW())
+    INSERT INTO "TokenOwnerSince" (
+      "tokenId", "owner", "previousOwner",
+      "sinceBlock", "sinceLogIndex",
+      "lastEventBlock", "lastEventLogIndex",
+      "updatedAt"
+    )
+    VALUES (
+      ${tokenId}, ${ownerLc}, NULL,
+      ${block}, ${logIndex},
+      ${block}, ${logIndex},
+      NOW()
+    )
     ON CONFLICT ("tokenId") DO UPDATE
     SET
-      "previousOwner" = "TokenOwnerSince"."owner",
-      "owner" = EXCLUDED."owner",
-      "sinceBlock" = EXCLUDED."sinceBlock",
-      "sinceLogIndex" = EXCLUDED."sinceLogIndex",
+      "previousOwner" = CASE
+        WHEN "TokenOwnerSince"."owner" <> EXCLUDED."owner" THEN "TokenOwnerSince"."owner"
+        ELSE "TokenOwnerSince"."previousOwner"
+      END,
+      "owner" = CASE
+        WHEN "TokenOwnerSince"."owner" <> EXCLUDED."owner" THEN EXCLUDED."owner"
+        ELSE "TokenOwnerSince"."owner"
+      END,
+      "sinceBlock" = CASE
+        WHEN "TokenOwnerSince"."owner" <> EXCLUDED."owner" THEN EXCLUDED."sinceBlock"
+        ELSE "TokenOwnerSince"."sinceBlock"
+      END,
+      "sinceLogIndex" = CASE
+        WHEN "TokenOwnerSince"."owner" <> EXCLUDED."owner" THEN EXCLUDED."sinceLogIndex"
+        ELSE "TokenOwnerSince"."sinceLogIndex"
+      END,
+      "lastEventBlock" = EXCLUDED."lastEventBlock",
+      "lastEventLogIndex" = EXCLUDED."lastEventLogIndex",
       "updatedAt" = NOW()
     WHERE
-      (
-        "TokenOwnerSince"."sinceBlock" < EXCLUDED."sinceBlock"
-        OR (
-          "TokenOwnerSince"."sinceBlock" = EXCLUDED."sinceBlock"
-          AND "TokenOwnerSince"."sinceLogIndex" < EXCLUDED."sinceLogIndex"
-        )
+      "TokenOwnerSince"."lastEventBlock" < EXCLUDED."lastEventBlock"
+      OR (
+        "TokenOwnerSince"."lastEventBlock" = EXCLUDED."lastEventBlock"
+        AND "TokenOwnerSince"."lastEventLogIndex" < EXCLUDED."lastEventLogIndex"
       )
-      AND "TokenOwnerSince"."owner" <> EXCLUDED."owner"
   `
 }
 

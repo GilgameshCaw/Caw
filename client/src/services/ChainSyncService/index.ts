@@ -5,7 +5,7 @@ import { prisma } from '../../prismaClient'
 import { JsonRpcProvider, Contract, verifyTypedData, AbiCoder, dataSlice, id as ethersId } from 'ethers'
 import { makeVerifiedJsonRpcProvider, getL1HttpRpcUrl, getL2HttpRpcUrl, getEthMainnetHttpRpcUrl, redactRpcUrl, isConnectionError } from '../../utils/rpcProvider'
 import { cawNetworkManagerAbi, cawProfileAbi } from '../../abi/generated'
-import { runOwnerSetSync, resetOwnerSetSync } from './ownerSetSync'
+import { runOwnerSetSync, resetOwnerSetSync, bumpOwnerSetGeneration } from './ownerSetSync'
 import { NETWORK_MANAGER_ADDRESS, CAW_NAMES_L2_ADDRESS, CAW_PAIR_ADDRESS, CAW_ADDRESS, CAW_NAMES_ADDRESS } from '../../abi/addresses'
 
 // Mainnet token addresses for price fetching (distinct from testnet contract addresses)
@@ -1412,6 +1412,9 @@ export const chainSyncService = {
 
     // OwnerSet indexing (who holds each name, and from which L2 block): see ownerSetSync.ts
     resetOwnerSetSync()
+    void bumpOwnerSetGeneration().catch((err: any) => {
+      console.warn('[ChainSync:OwnerSet] Failed to bump DB generation on start:', String(err?.message ?? err).slice(0, 200))
+    })
     if (resolvedCfg.l2RpcUrl) {
       registerTask({
         name: 'OwnerSet',
@@ -1432,6 +1435,7 @@ export const chainSyncService = {
       async stop() {
         console.log('[ChainSync] Stopping service...')
         resetOwnerSetSync()
+        await bumpOwnerSetGeneration().catch(() => {})
         syncTasks.forEach(task => stopTask(task))
         syncTasks.clear()
         await prisma.$disconnect()

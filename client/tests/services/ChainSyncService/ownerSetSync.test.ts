@@ -11,6 +11,10 @@ describe('syncOwnerSetEvents', function () {
   let sync: (p: any, f?: any) => Promise<void>
   let run: (p: any, onError?: (e: unknown) => void, f?: any) => Promise<void>
   let resetSync: () => void
+  let bumpGen: () => Promise<number>
+  let setCursorFn: (block: number, expectedGen: number) => Promise<void>
+  let recordOwnerSetFn: (t: number, o: string, b: number, l: number, opts?: { expectedGen?: number; genKey?: string }) => Promise<void>
+  let OWNER_SET_GEN_KEY: string
   let failDb = false
   let chainData: Map<string, any>
   let owners: Map<number, any>
@@ -38,9 +42,14 @@ describe('syncOwnerSetEvents', function () {
   before(async () => {
     const { prisma } = await import('../../../src/prismaClient')
     const mod = await import('../../../src/services/ChainSyncService/ownerSetSync')
+    const ownerSignedMod = await import('../../../src/utils/ownerSigned')
     sync = mod.syncOwnerSetEvents
     run = mod.runOwnerSetSync
     resetSync = mod.resetOwnerSetSync
+    bumpGen = mod.bumpOwnerSetGeneration
+    setCursorFn = mod.setCursor
+    OWNER_SET_GEN_KEY = mod.OWNER_SET_GEN_KEY
+    recordOwnerSetFn = ownerSignedMod.recordOwnerSet
     const restores: Array<() => void> = []
     const stub = (m: string, method: string, fn: (a: any) => any) => {
       const model: any = (prisma as any)[m]
@@ -57,19 +66,71 @@ describe('syncOwnerSetEvents', function () {
     })
     stub('chainData', 'upsert', async (a: any) => { chainData.set(a.where.key, { value: a.update.value }); return {} })
     stub('tokenOwnerSince', 'findUnique', async (a: any) => owners.get(a.where.tokenId) ?? null)
+    const prevQueryRaw = (prisma as any).$queryRaw
+    ;(prisma as any).$queryRaw = async (strings: TemplateStringsArray, ...values: any[]) => {
+      const sql = strings.join('?')
+      if (sql.includes('INSERT INTO "ChainData"')) {
+        const key = values[0] as string
+        const cur = chainData.get(key)
+        const next = (cur?.value?.gen ?? 0) + 1
+        chainData.set(key, { value: { gen: next } })
+        return [{ gen: BigInt(next) }]
+      }
+      return []
+    }
+    restores.push(() => { (prisma as any).$queryRaw = prevQueryRaw })
     const prevExecRaw = (prisma as any).$executeRaw
-    ;(prisma as any).$executeRaw = async (_strings: TemplateStringsArray, tokenId: number, ownerLc: string, block: bigint, logIndex: number) => {
+    ;(prisma as any).$executeRaw = async (strings: TemplateStringsArray, ...values: any[]) => {
+      const sql = strings.join('?')
+      if (sql.includes('INSERT INTO "ChainData"')) {
+        const cursorKey = values[0] as string
+        const block = Number(values[1])
+        const genKey = values[2] as string
+        const expectedGen = BigInt(values[3])
+        const genRow = chainData.get(genKey)
+        if (!genRow || BigInt(genRow.value?.gen ?? -1) !== expectedGen) return 0
+        const cur = chainData.get(cursorKey)
+        if (cur && Number(cur.value?.block ?? -1) >= block) return 0
+        chainData.set(cursorKey, { value: { block } })
+        return 1
+      }
+      const hasFence = sql.includes('WHERE EXISTS')
+      const [tokenId, ownerLc, block, logIndex, lastBlock, lastLogIndex] = values as [number, string, bigint, number, bigint, number]
+      if (hasFence) {
+        const genKey = values[6] as string
+        const expectedGen = BigInt(values[7])
+        const genRow = chainData.get(genKey)
+        if (!genRow || BigInt(genRow.value?.gen ?? -1) !== expectedGen) return 0
+      }
       const cur = owners.get(tokenId)
       if (!cur) {
-        owners.set(tokenId, { tokenId, owner: ownerLc, previousOwner: null, sinceBlock: block, sinceLogIndex: logIndex })
+        owners.set(tokenId, {
+          tokenId,
+          owner: ownerLc,
+          previousOwner: null,
+          sinceBlock: block,
+          sinceLogIndex: logIndex,
+          lastEventBlock: lastBlock,
+          lastEventLogIndex: lastLogIndex,
+        })
         return 1
       }
-      const newer = block > cur.sinceBlock || (block === cur.sinceBlock && logIndex > cur.sinceLogIndex)
-      if (newer && cur.owner !== ownerLc) {
-        owners.set(tokenId, { tokenId, owner: ownerLc, previousOwner: cur.owner, sinceBlock: block, sinceLogIndex: logIndex })
-        return 1
+      const newer = lastBlock > cur.lastEventBlock || (lastBlock === cur.lastEventBlock && lastLogIndex > cur.lastEventLogIndex)
+      if (!newer) return 0
+      if (cur.owner !== ownerLc) {
+        owners.set(tokenId, {
+          tokenId,
+          owner: ownerLc,
+          previousOwner: cur.owner,
+          sinceBlock: block,
+          sinceLogIndex: logIndex,
+          lastEventBlock: lastBlock,
+          lastEventLogIndex: lastLogIndex,
+        })
+      } else {
+        owners.set(tokenId, { ...cur, lastEventBlock: lastBlock, lastEventLogIndex: lastLogIndex })
       }
-      return 0
+      return 1
     }
     restores.push(() => { (prisma as any).$executeRaw = prevExecRaw })
     restore = () => restores.forEach(r => r())
@@ -77,7 +138,16 @@ describe('syncOwnerSetEvents', function () {
 
   after(() => restore())
 
-  beforeEach(() => { failDb = false; chainData = new Map(); owners = new Map(); ranges = []; firstRaw = { chainId: L2, blockNumber: 40_001n }; floorFlags = [flag(true)] })
+  beforeEach(async () => {
+    failDb = false
+    chainData = new Map()
+    owners = new Map()
+    ranges = []
+    firstRaw = { chainId: L2, blockNumber: 40_001n }
+    floorFlags = [flag(true)]
+    resetSync()
+    await bumpGen()
+  })
 
   it('with no cursor it starts just before the earliest indexed action and records the events it finds', async () => {
     await sync(provider(50_000), factory([ev(7, A, 45_000), ev(7, B, 49_000, 2)]))
@@ -90,7 +160,7 @@ describe('syncOwnerSetEvents', function () {
     firstRaw = null
     await sync(provider(50_000), factory([ev(7, A, 45_000)]))
     expect(ranges).to.have.length(0)
-    expect(chainData.size).to.equal(0)
+    expect(chainData.get('l2_owner_set_last_synced_block')).to.equal(undefined)
   })
 
   it('with no cursor it waits until the raw-event history is filled down to its floor, and sets no cursor', async () => {
@@ -99,7 +169,7 @@ describe('syncOwnerSetEvents', function () {
     floorFlags = [flag(false)]
     await sync(provider(50_000), factory([ev(7, A, 45_000)]))
     expect(ranges).to.have.length(0)
-    expect(chainData.size).to.equal(0)
+    expect(chainData.get('l2_owner_set_last_synced_block')).to.equal(undefined)
     floorFlags = [flag(true)]
     await sync(provider(50_000), factory([ev(7, A, 45_000)]))
     expect(ranges).to.have.length.greaterThan(0)
@@ -111,13 +181,13 @@ describe('syncOwnerSetEvents', function () {
     floorFlags = [flag(true, 1), flag(false)]
     await sync(provider(50_000), factory([ev(7, A, 45_000)]))
     expect(ranges).to.have.length(0)
-    expect(chainData.size).to.equal(0)
+    expect(chainData.get('l2_owner_set_last_synced_block')).to.equal(undefined)
     // this chain's is filled, but the only raw event on record is another chain's
     floorFlags = [flag(true)]
     firstRaw = { chainId: 1, blockNumber: 10n }
     await sync(provider(50_000), factory([ev(7, A, 45_000)]))
     expect(ranges).to.have.length(0)
-    expect(chainData.size).to.equal(0)
+    expect(chainData.get('l2_owner_set_last_synced_block')).to.equal(undefined)
   })
 
   it('a long way behind it takes 25 chunks per run and carries on from there on the next run', async () => {
@@ -252,6 +322,72 @@ describe('syncOwnerSetEvents', function () {
       // Stale generation must not have written owners or advanced the cursor
       expect(owners.get(7)).to.equal(undefined)
       expect(chainData.get('l2_owner_set_last_synced_block').value.block).to.equal(1000)
+    })
+
+    it('setCursor never regresses the durable cursor to an older block (F-01)', async () => {
+      const gen = await bumpGen()
+      await setCursorFn(16, gen)
+      expect(chainData.get('l2_owner_set_last_synced_block').value.block).to.equal(16)
+      await setCursorFn(15, gen)
+      expect(chainData.get('l2_owner_set_last_synced_block').value.block).to.equal(16)
+      await setCursorFn(16, gen)
+      expect(chainData.get('l2_owner_set_last_synced_block').value.block).to.equal(16)
+    })
+
+    it('DB generation fence rejects stale expectedGen for both recordOwnerSet and setCursor after bump (F-01)', async () => {
+      const oldGen = await bumpGen()
+      await setCursorFn(10, oldGen)
+      // Simulate restart bumping durable DB generation
+      const newGen = await bumpGen()
+      expect(newGen).to.equal(oldGen + 1)
+
+      // Late-arriving writes from oldGen must be rejected at DB commit time
+      await recordOwnerSetFn(7, A, 12, 0, { expectedGen: oldGen, genKey: OWNER_SET_GEN_KEY })
+      await setCursorFn(15, oldGen)
+      expect(owners.get(7)).to.equal(undefined)
+      expect(chainData.get('l2_owner_set_last_synced_block').value.block).to.equal(10)
+
+      // Writes from newGen succeed
+      await recordOwnerSetFn(7, A, 12, 0, { expectedGen: newGen, genKey: OWNER_SET_GEN_KEY })
+      await setCursorFn(16, newGen)
+      expect(owners.get(7)?.owner).to.equal(A)
+      expect(chainData.get('l2_owner_set_last_synced_block').value.block).to.equal(16)
+    })
+
+    it('suppresses onError recovery callback when a stale generation rejects after resetOwnerSetSync (F-01)', async () => {
+      chainData.set('l2_owner_set_last_synced_block', { value: { block: 1000 } })
+      let rejectHead!: (err: Error) => void
+      const stalledProvider = {
+        getBlockNumber: () => new Promise<number>((_res, rej) => { rejectHead = rej }),
+        getNetwork: async () => ({ chainId: BigInt(L2) }),
+      }
+
+      const seen: unknown[] = []
+      const p1 = run(stalledProvider, e => seen.push(e), factory([]))
+      await new Promise(r => setTimeout(r, 20))
+
+      // Simulate restart before the old generation's RPC rejects
+      resetSync()
+      rejectHead(new Error('old provider connection reset'))
+      await p1
+
+      // Obsolete generation must NOT invoke onError (maybeRebuildProviders)
+      expect(seen).to.have.length(0)
+    })
+
+    it('coalesces concurrent start() bump and first tick so initial writes are not silently rejected (F-01)', async () => {
+      chainData.set('l2_owner_set_last_synced_block', { value: { block: 1000 } })
+      const genBefore = chainData.get(OWNER_SET_GEN_KEY).value.gen
+      // Simulate ChainSyncService.start(): resetOwnerSetSync() then fire-and-forget bump + immediate first tick
+      resetSync()
+      const pBump = bumpGen()
+      const pTick = run(provider(1500), undefined, factory([ev(7, A, 1200)]))
+      await Promise.all([pBump, pTick])
+
+      // Only a single DB generation increment should have occurred (no double-bump race)
+      expect(chainData.get(OWNER_SET_GEN_KEY).value.gen).to.equal(genBefore + 1)
+      expect(owners.get(7)?.owner).to.equal(A)
+      expect(chainData.get('l2_owner_set_last_synced_block').value.block).to.equal(1500)
     })
   })
 })
