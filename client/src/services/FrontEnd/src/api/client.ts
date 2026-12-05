@@ -3,7 +3,7 @@
 import { useTokenDataStore } from "~/store/tokenDataStore";
 import { useAuthStore } from "~/store/authStore";
 import { useVerifyWalletStore } from "~/store/verifyWalletStore";
-import { useInstanceStore } from "~/store/instanceStore";
+import { getDiscoveryGeneration, useInstanceStore } from "~/store/instanceStore";
 
 /**
  * natstat: Base URL for all API calls.
@@ -196,6 +196,7 @@ export async function apiFetch<T = any>(
   // production behind nginx). Per project_multi_instance_apifetch.md the
   // empty-string default routes to the local proxy when the FE is
   // localhost without a configured API host.
+  const requestGeneration = getDiscoveryGeneration()
   const host =
     useInstanceStore.getState().activeApiHost ??
     API_HOST ??
@@ -366,7 +367,9 @@ export async function apiFetch<T = any>(
   // Pin the active host for subsequent calls so the FE stays sticky on the
   // node that just answered (matters once we add real failover at a higher
   // layer; today this just preserves the current host across re-renders).
-  useInstanceStore.getState().setActiveApiHost(host)
+  if (requestGeneration === getDiscoveryGeneration()) {
+    useInstanceStore.getState().setActiveApiHost(host)
+  }
 
   return res.json()
 }

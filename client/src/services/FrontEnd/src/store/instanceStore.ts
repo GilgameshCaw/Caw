@@ -47,6 +47,7 @@ const CHAIN_FALLBACK_COOLDOWN_MS = 60 * 60 * 1000
 const successAt = new Map<number, number>()
 let selectedNetwork: number | null = null
 let generation = 0
+export function getDiscoveryGeneration() { return generation }
 let pending: Promise<void> | null = null
 let retry: ReturnType<typeof setTimeout> | undefined
 const INITIAL_RETRY_MS = 5000
@@ -203,7 +204,10 @@ async function fetchFromAnyApi(
     if (tried.has(host)) continue
     tried.add(host)
     const result = await fetchFromApi(host, networkId)
-    if (result) return result
+    if (result?.length) {
+      const usable = filterUsableInstances(result)
+      if (usable.length) return usable
+    }
   }
   return null
 }
@@ -292,15 +296,14 @@ export const useInstanceStore = create<InstanceState>((set, get) => ({
       if (ticket !== generation) return
       if (fromApi) {
         retryDelay = INITIAL_RETRY_MS
-        const filtered = filterUsableInstances(fromApi)
         set({
-          instances: filtered,
+          instances: fromApi,
           loadedFrom: 'api',
           lastFetchedAt: Date.now(),
           isLoading: false,
           error: null,
         })
-        saveToLocalStorage(networkId, filtered)
+        saveToLocalStorage(networkId, fromApi)
         return
       }
 

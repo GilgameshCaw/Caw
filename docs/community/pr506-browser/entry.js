@@ -1,3 +1,5 @@
+import { apiFetch } from '../../../client/src/services/FrontEnd/src/api/client'
+window.checkApi = () => apiFetch('/probe')
 import { useInstanceStore } from '../../../client/src/services/FrontEnd/src/store/instanceStore'
 window.discover = async (networkId = 1) => {
   const before = { keys: Object.keys(localStorage), peers: useInstanceStore.getState().instances.length }

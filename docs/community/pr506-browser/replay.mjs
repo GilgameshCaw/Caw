@@ -41,12 +41,18 @@ await send('registerInstance', [2, 'https://second.invalid', owner])
 const overrides = new Map([
   ['~/config/Web3Provider', "import { createConfig, http } from '@wagmi/core'; import { sepolia } from 'viem/chains'; export const wagmiConfig=createConfig({chains:[sepolia],transports:{[sepolia.id]:http(location.origin+'/rpc')}})"],
   ['~/../../../abi/addresses', 'export const NETWORK_MANAGER_ADDRESS=' + JSON.stringify(address)],
-  ['~/api/client', "export const API_HOST=''"],
+  ...['TokenData','Auth','VerifyWallet','SessionKey'].map(name => [
+    '~/store/' + name[0].toLowerCase() + name.slice(1) + 'Store',
+    'export const use' + name + 'Store={getState:()=>({tokensByAddress:{}})}',
+  ]),
 ])
 const { outputFiles } = await build({ entryPoints: ['entry.js'], bundle: true, write: false,
-  define: { 'process.env.NODE_ENV': '"production"' }, alias: { 'wagmi/chains': 'viem/chains',
+  define: { 'import.meta.env.VITE_API_HOST': "''", 'process.env.NODE_ENV': '"production"' }, alias: { 'wagmi/chains': 'viem/chains',
     ...Object.fromEntries(['zustand','@wagmi/core','viem','react'].map(p => [p, resolve('node_modules',p)])) },
   plugins: [{ name: 'disposable-deployment', setup(b) {
+    for (const path of ['api/client','store/instanceStore']) {
+      b.onResolve({filter:new RegExp('^~/' + path + '$')}, () => ({path:resolve('../../../client/src/services/FrontEnd/src',path+'.ts')}))
+    }
     b.onResolve({ filter: /^~\// }, ({path}) => overrides.has(path) ? { path, namespace: 'fixture' } : undefined)
     b.onLoad({ filter: /.*/, namespace: 'fixture' }, ({path}) => ({contents: overrides.get(path), resolveDir: process.cwd()}))
   }}] })
@@ -92,6 +98,17 @@ try {
   assert.deepEqual(result.peers, expected)
   assert.deepEqual(result.cached.instances, expected)
   assert.deepEqual(result.hosts,['https://live.invalid'])
+  // A successful HTTP response with no peers must still consult the registry.
+  const emptyContext = await browser.newContext({ serviceWorkers:'block' })
+  try {
+    const emptyTab = await emptyContext.newPage()
+    await emptyTab.route('**/api/instances?networkId=1', route =>
+      route.fulfill({json:{networkId:1, instances:[]}}))
+    await emptyTab.goto(origin)
+    const recovered = await emptyTab.evaluate(() => window.discover())
+    assert.equal(recovered.source,'chain')
+    assert.deepEqual(recovered.cached.instances,expected)
+  } finally { await emptyContext.close() }
   // A separate fresh context starts with both discovery transports unavailable.
   const cold = await browser.newContext({ serviceWorkers:'block' })
   const tab = await cold.newPage()
@@ -170,9 +187,26 @@ try {
   await tab.evaluate(() => window.heldChain)
   assert.deepEqual((await tab.evaluate(() => window.peerSnapshot())).peers,second.peers)
   assert.equal(await tab.evaluate(() => localStorage.getItem('caw:instances:4')),null)
+  // A same-origin API response from a prior network cannot repin the host.
+  let finishProbe, startedProbe
+  const started = new Promise(resolve => { startedProbe = resolve })
+  const finish = new Promise(resolve => { finishProbe = resolve })
+  await tab.route('**/probe', async route => {
+    startedProbe()
+    await finish
+    await route.fulfill({json:{ok:true}})
+  })
+  await tab.evaluate(() => { window.probe = window.checkApi() })
+  await started
+  await tab.route('**/api/instances?networkId=1', route => route.fulfill({json:{networkId:1,instances:expected}}))
+  await tab.evaluate(() => window.discover(1))
+  await tab.evaluate(() => window.pinPeer('https://live.invalid'))
+  finishProbe()
+  await tab.evaluate(() => window.probe)
+  assert.equal((await tab.evaluate(() => window.peerSnapshot())).pinned,'https://live.invalid')
   await cold.close()
   console.log(JSON.stringify({verdict:'PASS', chromium:browser.version(), initialKeys:[], before:result.before,
     offlineEndpoint:offline[0], rpcMethods:[...new Set(calls)], source:result.source, peers:result.peers,
-    activeHosts:result.hosts, cacheMatched:true, automaticRecovery:true, switchClearedPeers:true, lateResponseIgnored:true, lateChainReadIgnored:true,
+    activeHosts:result.hosts, cacheMatched:true, emptyApiRecovered:true, delayedHostIgnored:true, automaticRecovery:true, switchClearedPeers:true, lateResponseIgnored:true, lateChainReadIgnored:true,
     secondNetworkHosts:second.hosts, externalRequests:unexpected},null,2))
 } finally { try { await browser?.close() } finally { server.closeAllConnections(); server.close() } }

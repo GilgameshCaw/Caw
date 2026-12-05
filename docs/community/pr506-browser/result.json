@@ -37,6 +37,8 @@
     "https://live.invalid"
   ],
   "cacheMatched": true,
+  "emptyApiRecovered": true,
+  "delayedHostIgnored": true,
   "automaticRecovery": true,
   "switchClearedPeers": true,
   "lateResponseIgnored": true,
