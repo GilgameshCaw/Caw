@@ -27,6 +27,7 @@ contract CawProfileMinter is Context {
   IERC20 CAW;
 
   error EthSweepFailed();
+  error Expired();
 
   /// @notice Every mint/deposit/auth entrypoint forwards
   ///         the full msg.value to CawProfile, which refunds any unused LZ fee to
@@ -177,6 +178,7 @@ contract CawProfileMinter is Context {
     address sessionKey, uint64 expiry, uint256 spendLimit, uint64 perActionTipRate
   ) public payable sweepResidualEth {
     require(sessionKey != address(0), "Zero session key");
+    if (expiry <= block.timestamp) revert Expired();
     uint32 newId = _burnAndAssignId(username, depositAmount, _msgSender());
     if (depositAmount > 0) {
       CAW.transferFrom(_msgSender(), address(this), depositAmount);
@@ -195,6 +197,7 @@ contract CawProfileMinter is Context {
     address sessionKey, uint64 expiry, uint256 spendLimit, uint64 perActionTipRate
   ) public payable sweepResidualEth {
     require(sessionKey != address(0), "Zero session key");
+    if (expiry <= block.timestamp) revert Expired();
     uint32 newId = _burnAndAssignId(username, 0, _msgSender());
     bytes memory sessionExtra = abi.encode(sessionKey, expiry, spendLimit, perActionTipRate);
     CawProfile.mintAndAuth{value: msg.value}(
@@ -488,6 +491,7 @@ contract CawProfileMinter is Context {
     uint256 lzTokenAmount
   ) public payable sweepResidualEth {
     require(sessionKey != address(0), "Zero session key");
+    if (expiry <= block.timestamp) revert Expired();
     require(swapEthAmount > 0 && swapEthAmount <= msg.value, "Bad swap amount");
     require(idByUsername[username] == 0, "Username has already been taken");
     require(isValidUsername(username), "Username must only consist of 1-255 lowercase letters and numbers");

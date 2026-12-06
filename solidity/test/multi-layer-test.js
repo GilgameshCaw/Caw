@@ -3030,13 +3030,12 @@ contract("CawProfileMinter - Bundled Quick Sign", function(accounts) {
     console.log("regression: legacy mintAndDeposit still works");
   });
 
-  it("expired expiry (LZ path): L2 session is not written even though L1 tx succeeds", async function() {
+  it("rejects mintAndDepositAndQuickSign with already-expired expiry (LZ path)", async function() {
     this.timeout(60000);
 
-    // In real LZ: a revert in lzReceive would make the L2 message permanently undeliverable
-    // (the executor would not retry beyond the gas limit, and our `require(expiry > now)`
-    // would always fail). The LZ mock here silently swallows the revert. We verify the
-    // negative space: the L2 session mapping remains empty for this (owner, sessionKey).
+    // L1 CawProfileMinter rejects already-expired sessions upfront with Expired()
+    // before any CAW burn/deposit or LZ send occurs, so no doomed LZ packet is
+    // dispatched and the L2 session mapping remains empty.
     var owner = accounts[1];
     var sessionKey = accounts[9];
     var pastExpiry = await futureExpiry(-60); // already-expired
@@ -3044,19 +3043,21 @@ contract("CawProfileMinter - Bundled Quick Sign", function(accounts) {
     var depositAmount = web3.utils.toWei('1000', 'ether');
     var quote = await localQuoter.mintAndDepositAndQuickSignQuote(l2NetworkId, depositAmount, l2, false, sessionKey);
 
-    await localMinter.mintAndDepositAndQuickSign(
-      l2NetworkId, 'qsexp1', depositAmount, l2, 0,
-      sessionKey, pastExpiry, web3.utils.toWei('1000', 'ether'), 0, // perActionTipRate
-      { from: owner, value: (BigInt(quote.nativeFee)).toString() }
+    await expectRevertWithCustomError(
+      localMinter.mintAndDepositAndQuickSign(
+        l2NetworkId, 'qsexp1', depositAmount, l2, 0,
+        sessionKey, pastExpiry, web3.utils.toWei('1000', 'ether'), 0, // perActionTipRate
+        { from: owner, value: (BigInt(quote.nativeFee)).toString() }
+      ),
+      'Expired()'
     );
 
-    // Session was NOT written on L2 because the L2 receiver reverted with
-    // "Session already expired" (the require check on the bundled handler).
+    // L2 session mapping remains empty because the L1 tx reverted before sending.
     var stored = await localCawProfilesL2.sessions(owner, sessionKey);
     expect(stored.expiry.toString()).to.equal('0');
     expect(stored.spendLimit.toString()).to.equal('0');
 
-    console.log("expired expiry (LZ path) — L2 session remains unset");
+    console.log("rejects mintAndDepositAndQuickSign with already-expired expiry (LZ path)");
   });
 
   it("rejects mintAndAuthAndQuickSign with already-expired expiry (bypassLZ path)", async function() {
