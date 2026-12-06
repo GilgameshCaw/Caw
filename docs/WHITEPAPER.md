@@ -471,7 +471,7 @@ The sponsor picks one of these values at mint time. The level is stored per-toke
 | **1** | 180-day time-lock, no KYC ever | Sponsors offering fiat-card mints, where the deposit needs to look like platform stored-value rather than a fiat-to-crypto conversion. |
 | **2+** | KYC verifier required at that level | Sponsors operating in jurisdictions where a specific verification level is required by regulators. Verifier slots (Civic Pass, zkMe, etc.) are added via `PathwayExpander.addKycVerifier`. |
 
-Levels 1 and ≥2 are **mutually exclusive paths**. A level-1 token cannot be unlocked early by KYC; a level-≥2 token cannot be waited out. The sponsor chooses which gate (if any) at mint time and the user lives with that choice for the life of the profile — or until `unlockWithdraw` clears it under the matching condition.
+The sponsor chooses the gate at mint time. A level-1 profile can withdraw after 180 days. The owner may then call `unlockWithdraw` to clear the stored time-lock. At level 2 or above, every withdrawal requires valid KYC for the current token owner, and `unlockWithdraw` reverts with `KycLevelCannotUnlock()`.
 
 **Self-funded mints (Population A, no sponsor) are unconditionally gate-free.** They never write the per-tokenId `mintedAt` slot, so `checkWithdrawAllowed` returns early before reading any level. The manifesto rule "No KYC" applies to the *default protocol path* — anyone who funds their own profile mint with their own CAW is never gated.
 

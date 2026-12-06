@@ -5810,6 +5810,7 @@ export const cawProfileMinterAbi = [
   },
   { type: 'error', inputs: [], name: 'AlreadyUnlocked' },
   { type: 'error', inputs: [], name: 'EthSweepFailed' },
+  { type: 'error', inputs: [], name: 'KycLevelCannotUnlock' },
   { type: 'error', inputs: [], name: 'KycNotConfigured' },
   { type: 'error', inputs: [], name: 'KycRequired' },
   { type: 'error', inputs: [], name: 'LevelAlreadySet' },
