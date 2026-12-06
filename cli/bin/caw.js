@@ -744,8 +744,9 @@ program
           }
         }
       }
-      } catch (e) {
-        console.log(`  [warn] manually-managed index check skipped: ${String(e.message).split('\n')[0]}`)
+      } catch {
+        console.error('  [error] Could not verify manually-managed indexes. Check the database connection and psql.')
+        process.exitCode = 1
       }
     } catch (e) {
       console.error('doctor failed:', e.message)
