@@ -218,6 +218,7 @@ contract CawProfileLedger is
   event Authenticated(uint32 cawNetworkId, uint32 tokenId);
   event SessionCreated(address indexed owner, address indexed sessionKey, uint64 expiry, uint8 scopeBitmap, uint256 spendLimit, uint64 perActionTipRate);
   event SessionRevoked(address indexed owner, address indexed sessionKey);
+  event SessionSkipped(uint32 indexed tokenId, address indexed sessionKey);
   /// @notice Emitted when CawActions burns L2 stake on behalf of a token (withdraw flow).
   /// @dev Counterpart to L1 `CawProfile.Withdrawn`. The L2-side decrement of `totalCaw`
   ///      happens here; the L1 setWithdrawable LZ message carries the amounts back to
@@ -458,10 +459,17 @@ contract CawProfileLedger is
     // is current when we read it for the session nonce bump.
     updateOwners(tokenIds, owners, stamps);
     if (sessionKey != address(0)) {
-      if (expiry <= block.timestamp) revert Expired();
+      // Skip only session registration (never revert the whole LZ packet) when
+      // LZ delivery delay causes expiry <= block.timestamp, spendLimit exceeds
+      // MAX_SESSION_SPEND, or owner is unset — otherwise mint, deposit, auth,
+      // and piggybacked ownership updates would permanently stall on retry.
       address owner = ownerOf[tokenId];
-      sessionNonce[owner]++;
-      _writeWalletSession(owner, sessionKey, expiry, 0xBF, perActionTipRate, spendLimit);
+      if (owner != address(0) && expiry > block.timestamp && spendLimit <= MAX_SESSION_SPEND) {
+        sessionNonce[owner]++;
+        _writeWalletSession(owner, sessionKey, expiry, 0xBF, perActionTipRate, spendLimit);
+      } else {
+        emit SessionSkipped(tokenId, sessionKey);
+      }
     }
   }
 
