@@ -240,17 +240,22 @@ Run the restore example again with `bundle` set to the previous backup directory
 Pick a completed archive that you control. Use a new database name on an isolated PostgreSQL instance for the rehearsal. The example assumes the dump is root-readable and the local PostgreSQL superuser is `postgres`.
 
 ```bash
-archive=/var/backups/caw/caw_default-REPLACE_WITH_TIMESTAMP.dump
-restore_db=caw_backup_restore_check
+(
+  set -euo pipefail
+  archive=/var/backups/caw/caw_default-REPLACE_WITH_TIMESTAMP.dump
+  restore_db=caw_backup_restore_check
 
-sudo pg_restore --list "$archive" >/dev/null
-sudo -u postgres createdb --template=template0 "$restore_db"
-sudo bash -c '
-  exec /usr/sbin/runuser -u postgres -- /usr/bin/pg_restore \
-    --exit-on-error --single-transaction --no-owner --no-privileges \
-    --dbname="$2" < "$1"
-' bash "$archive" "$restore_db"
+  sudo pg_restore --list "$archive" >/dev/null
+  sudo -u postgres createdb --template=template0 "$restore_db"
+  sudo bash -c '
+    exec /usr/sbin/runuser -u postgres -- /usr/bin/pg_restore \
+      --exit-on-error --single-transaction --no-owner --no-privileges \
+      --dbname="$2" < "$1"
+  ' bash "$archive" "$restore_db"
+)
 ```
+
+Run the block as a unit. If the archive check fails, stop and select a completed archive that passes the check. If database creation fails because the name is already in use, choose a new, unused name and rerun the entire block. For other creation errors, resolve the reported error before retrying. Continue to the verification checklist only after the block exits successfully.
 
 This restores the archive in one transaction into the empty database. Database roles and server configuration come from the destination. Grant the rehearsal API role access to the restored database separately. [PostgreSQL pg_restore documentation](https://www.postgresql.org/docs/16/app-pgrestore.html)
 
