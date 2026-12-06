@@ -1107,10 +1107,11 @@ contract CawActions {
       // every action shares senderId0, a malicious ERC-1271 owner could mix a
       // victim's senderId into the group and (a) force-spend the victim's CAW or
       // (b) inject a session key onto the victim via a qs: OTHER action whose
-      // owner resolves to the victim. Mirror the MixedSenders guard the ECDSA
-      // multi-action path enforces below.
+      // owner resolves to the victim. Mirror both the MixedSenders and
+      // NonContiguousCawonces guards the ECDSA multi-action path enforces below.
       for (uint256 i = 1; i < groupSize; ) {
         if (groupActions[i].senderId != groupActions[0].senderId) revert MixedSenders();
+        if (groupActions[i].cawonce != groupActions[0].cawonce + i) revert NonContiguousCawonces();
         unchecked { ++i; }
       }
     } else if (groupSize == 1) {

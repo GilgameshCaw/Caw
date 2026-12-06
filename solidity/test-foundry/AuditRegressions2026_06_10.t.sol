@@ -469,7 +469,7 @@ contract Mix1RegressionTest is AuditRegressionBase {
         // TOKEN_ID is already minted and owned by USER on the ledger, so it qualifies.
         bytes memory groupBytes = _packTwoActions(
             TOKEN_ID, 1,
-            TOKEN_ID, 2   // same senderId, cawonce 1 and 2 (contiguous — not enforced in sibling path)
+            TOKEN_ID, 2   // same senderId, cawonce 1 and 2 (contiguous — enforced in sibling path)
         );
 
         vm.prank(ERC1271_SIBLING);
