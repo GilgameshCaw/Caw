@@ -1704,7 +1704,7 @@ contract CawActions {
         }
         uint256 ceiling = uint256(ba.perActionTipRate);
         uint256 target = c.networkTipCAW;
-        implicitTipOwed = target < ceiling ? target : ceiling;
+        implicitTipOwed = (target > 0 && target < ceiling) ? target : ceiling;
         if (implicitTipOwed > 0) {
           cawProfile.spendAndDistribute(action.senderId, implicitTipOwed * 10**18, 0);
           totalWholeTokens = implicitTipOwed;
@@ -1749,7 +1749,7 @@ contract CawActions {
       }
       uint256 ceiling = uint256(ba.perActionTipRate);
       uint256 target = c.networkTipCAW;
-      implicitTipOwed = target < ceiling ? target : ceiling;
+      implicitTipOwed = (target > 0 && target < ceiling) ? target : ceiling;
       if (implicitTipOwed > 0) {
         cawProfile.spendAndDistribute(action.senderId, implicitTipOwed * 10**18, 0);
         totalWholeTokens += implicitTipOwed;
