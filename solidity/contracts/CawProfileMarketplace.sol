@@ -237,6 +237,9 @@ contract CawProfileMarketplace is ReentrancyGuard {
         require(listing.active, "Listing not active");
         require(listing.listingType != ListingType.ENGLISH_AUCTION, "Use placeBid for auctions");
         require(listing.paymentToken == address(0), "Use buyWithToken for ERC20");
+        if (listing.listingType == ListingType.FIXED) {
+            require(block.timestamp <= listing.endTime, "Listing expired");
+        }
 
         uint256 price = _getCurrentPrice(listing);
         require(msg.value >= price, "Insufficient ETH");
@@ -269,6 +272,9 @@ contract CawProfileMarketplace is ReentrancyGuard {
         require(listing.active, "Listing not active");
         require(listing.listingType != ListingType.ENGLISH_AUCTION, "Use placeBid for auctions");
         require(listing.paymentToken != address(0), "Use buy for ETH");
+        if (listing.listingType == ListingType.FIXED) {
+            require(block.timestamp <= listing.endTime, "Listing expired");
+        }
 
         uint256 price = _getCurrentPrice(listing);
         require(amount >= price, "Insufficient amount");
