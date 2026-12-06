@@ -225,3 +225,9 @@ See `solidity/test/erc1271-actions-test.js` for end-to-end coverage:
 - EOA regressions (single-sig and session-key paths still work unchanged)
 
 `solidity/contracts/mocks/MockContractOwner.sol` is a minimal Pattern-A reference implementation suitable for copying into tests of new extension contracts.
+
+### Require wallet verification for actions (new deployments)
+
+On each action chain, a contract wallet can call `CawActions.requireWalletSignatures()` for itself. Test a representative signed action through that engine's immutable ERC-1271 sibling first. This choice is permanent for the wallet on that engine and applies to every profile the ledger currently assigns to it. The new owner's own policy applies after an ownership transfer reaches the ledger.
+
+Once enabled, submit through `processActionsERC1271`. Fixed-width signatures, existing QuickSign sessions and the ECDSA-recovery proof route cannot authorize this wallet's actions. Signatures and recovery methods accepted by the wallet itself still apply. The sibling forwards 150,000 gas to wallet verification. A specific post-quantum verifier must be measured within that budget. This policy supplies no cryptographic algorithm. L1 ownership, delegated EOA transaction authority, bridge messages, direct ledger entry points and other deployments each have their own security assumptions. Existing immutable engines require a separately reviewed deployment and migration.

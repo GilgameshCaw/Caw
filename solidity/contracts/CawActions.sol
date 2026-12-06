@@ -552,7 +552,7 @@ contract CawActions {
     ba.signer = signer;
     ba.r = r;
     uint32 senderId0 = _peekSenderId(packedActions, c.pos);
-    address owner = cawProfile.ownerOf(senderId0);
+    address owner = _legacyOwner(senderId0);
     if (signer == owner) {
       ba.isSessionKey = false;
     } else {
@@ -1555,7 +1555,7 @@ contract CawActions {
     bytes32 structHash = _computeStructHash(data);
 
     signer = getSigner(structHash, v, r, s);
-    address owner = cawProfile.ownerOf(data.senderId);
+    address owner = _legacyOwner(data.senderId);
 
     if (signer == owner && signer != address(0)) return (signer, false);
 
@@ -1618,7 +1618,7 @@ contract CawActions {
       actionsHash
     ));
     signer = getSigner(structHash, v, r, s);
-    address owner = cawProfile.ownerOf(senderId);
+    address owner = _legacyOwner(senderId);
 
     if (signer == owner && signer != address(0)) return (signer, false);
 
@@ -1911,6 +1911,25 @@ contract CawActions {
 
   uint32[] private _pendingWithdrawIds;
   uint256[] private _pendingWithdrawAmounts;
+
+  /// @notice Per wallet, per deployment. A contract wallet can permanently require
+  /// the immutable ERC-1271 sibling for all profiles it owns on this ledger.
+  mapping(address => bool) public requiresWalletSignature;
+  event WalletSignatureRequired(address indexed wallet);
+  error WalletSignatureOnly();
+  error WalletRouteUnavailable();
+
+  function requireWalletSignatures() external {
+    if (msg.sender.code.length == 0 || erc1271Sibling.code.length == 0) revert WalletRouteUnavailable();
+    requiresWalletSignature[msg.sender] = true;
+    emit WalletSignatureRequired(msg.sender);
+  }
+
+  function _legacyOwner(uint32 senderId) private view returns (address owner) {
+    owner = cawProfile.ownerOf(senderId);
+    if (requiresWalletSignature[owner]) revert WalletSignatureOnly();
+  }
+
 
   /// @dev Design note: the storage-scratch pattern here
   ///      (_pendingWithdrawIds / _pendingWithdrawAmounts written by
