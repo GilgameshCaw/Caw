@@ -817,11 +817,19 @@ async function getLastSyncedL2Block(): Promise<number | null> {
   }
 }
 
-async function setLastSyncedL2Block(block: number, db: Prisma.TransactionClient): Promise<void> {
-  await db.chainData.upsert({
-    where: { key: L2_SYNC_BLOCK_KEY },
-    update: { value: { block } },
-    create: { key: L2_SYNC_BLOCK_KEY, value: { block } },
+// Reserve the range before applying its events. PostgreSQL serializes competing
+// updates to this key. Both the reservation and event writes roll back together.
+async function claimL2Range(db: Prisma.TransactionClient, previous: number | null, block: number) {
+  const value = { block }
+  if (previous === null) {
+    return db.chainData.createMany({
+      data: [{ key: L2_SYNC_BLOCK_KEY, value }],
+      skipDuplicates: true,
+    })
+  }
+  return db.chainData.updateMany({
+    where: { key: L2_SYNC_BLOCK_KEY, value: { path: ['block'], equals: previous } },
+    data: { value },
   })
 }
 
@@ -989,7 +997,8 @@ async function syncL2Events(): Promise<void> {
   const contract = new Contract(CAW_NAMES_L2_ADDRESS, CAW_NAME_L2_EVENT_ABI as any, l2Provider)
 
   // Determine starting block
-  let fromBlock = await getLastSyncedL2Block()
+  let expectedCursor = await getLastSyncedL2Block()
+  let fromBlock = expectedCursor
   const latestBlock = await l2Provider.getBlockNumber()
 
   if (fromBlock === null) {
@@ -1026,7 +1035,9 @@ async function syncL2Events(): Promise<void> {
       // Apply primary state and its cursor atomically. A later write failure must
       // not leave a creation visible for other services to account against before
       // the same creation is replayed. RPC acquisition stays outside the transaction.
-      await prisma.$transaction(async (db) => {
+      const applied = await prisma.$transaction(async (db) => {
+        const claimed = await claimL2Range(db, expectedCursor, toBlock)
+        if (claimed.count !== 1) return false
         for (const { ev, kind } of combined) {
           const args = (ev as any).args
           if (!args) continue
@@ -1034,8 +1045,10 @@ async function syncL2Events(): Promise<void> {
           else if (kind === 'revoked') await handleSessionRevoked(args, db)
           else if (kind === 'authed') await handleAuthenticated(args, db)
         }
-        await setLastSyncedL2Block(toBlock, db)
+        return true
       })
+      if (!applied) return // Another worker advanced the cursor. Read it again next poll.
+      expectedCursor = toBlock
       totalEvents += combined.length
     } catch (err: any) {
       console.error(`[ChainSync:L2Events] getLogs failed for range ${cursor}-${toBlock}:`, err.message?.slice(0, 200))

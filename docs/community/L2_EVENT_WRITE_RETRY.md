@@ -23,7 +23,7 @@ with node 24 and ethers 6.16 installed, run from the repository root:
 node --test solidity/test-deploy/l2-event-retry.test.cjs
 ```
 
-seven checks pass: both create/revoke orderings, creation/revocation/authentication
+nine checks pass, including superseded bootstrap and existing-cursor ranges. The other seven cover both create/revoke orderings, creation/revocation/authentication
 write failures, checkpoint write failure, and failed-range visibility. tests use
 the actual extracted poll/handlers, real ethers ABI encoding/decoding, and a
 simulated transactional database. accessing the global client during the modeled
@@ -33,12 +33,28 @@ historical control: save ChainSyncService/index.ts from
 `1d1617b72f1eca62ec530e0a6739c6ed59c68012`, then run:
 
 ```sh
-CAW_L2_SOURCE=path/to/previous-index.ts node --test solidity/test-deploy/l2-event-retry.test.cjs
+CAW_L2_SOURCE=path/to/previous-index.ts node --test --test-name-pattern="^(?!superseded)" solidity/test-deploy/l2-event-retry.test.cjs
 ```
 
 the control explicitly expects partially visible state in the older source;
 its passing assertions describe a defect, not safety. this is seven checks in
 two modes, not fourteen independent safety checks.
+
+## Competing retries
+
+The worker conditionally advances the stored cursor inside the same database
+transaction as the session writes. An existing cursor must match the one used
+to fetch the range. For an absent cursor, only the first insert succeeds.
+A worker that loses either race exits before applying any events. A handler
+failure rolls the claim back so the next poll can retry.
+
+The two focused regressions advance another worker to block 12 before an old
+block-11 batch reaches its transaction. They check cursor 12, recorded spending
+of 25 and the later revocation all survive. A separate local PostgreSQL run
+using Prisma 6.18 exercised the production claim function with two transactions
+for both an absent and existing cursor, plus rollback and successful retry.
+The PostgreSQL check covered cursor contention; the session regressions above
+use a modeled database. Full-service independent reproduction remains open.
 
 ## draft gates
 
