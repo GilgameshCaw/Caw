@@ -807,6 +807,46 @@ contract CawProfileLedger is
     _writeWalletSession(signer, sessionKey, expiry, 0xBF, perActionTipRate, spendLimit);
   }
 
+  /// @dev Shared pre-checks and EIP-712 digest construction for token-scoped session registration.
+  function _prepareTokenScopedSession(
+    uint32 profileId,
+    address sessionKey,
+    uint64 expiry,
+    uint8 scopeBitmap,
+    uint256 spendLimit,
+    uint64 perActionTipRate,
+    uint256 nonce
+  ) internal view returns (uint8 bm, bytes32 digest) {
+    if (sessionKey == address(0)) revert ZeroKey();
+    if (expiry <= block.timestamp) revert Expired();
+    if (nonce != tokenSessionNonce[profileId]) revert BadNonce();
+    if (spendLimit > MAX_SESSION_SPEND) revert SpendLimitTooHigh();
+    bm = scopeBitmap & 0xBF;
+    digest = keccak256(abi.encodePacked(
+      "\x19\x01",
+      eip712DomainHash,
+      keccak256(abi.encode(
+        TOKEN_DELEGATION_TYPEHASH,
+        profileId, sessionKey, expiry, bm, spendLimit, perActionTipRate, nonce
+      ))
+    ));
+  }
+
+  /// @dev Shared state write and event emission for token-scoped session registration.
+  function _writeTokenScopedSession(
+    address owner,
+    uint32 profileId,
+    address sessionKey,
+    uint64 expiry,
+    uint8 bm,
+    uint256 spendLimit,
+    uint64 perActionTipRate
+  ) internal {
+    tokenSessionNonce[profileId]++;
+    sessions[owner][sessionKey] = StoredSession(expiry, bm, tokenSessionEpoch[profileId], perActionTipRate, profileId, spendLimit);
+    emit SessionCreated(owner, sessionKey, expiry, bm, spendLimit, perActionTipRate);
+  }
+
   /// @notice Register a token-scoped session key. Bound to a specific profileId;
   ///         only valid for actions from that profile. WITHDRAW (bit 6) force-cleared.
   ///         Invalidated on transfer via tokenSessionEpoch bump.
@@ -821,27 +861,36 @@ contract CawProfileLedger is
     uint256 nonce,
     uint8 v, bytes32 r, bytes32 s
   ) external {
-    if (sessionKey == address(0)) revert ZeroKey();
-    if (expiry <= block.timestamp) revert Expired();
-    if (nonce != tokenSessionNonce[profileId]) revert BadNonce();
-    if (spendLimit > MAX_SESSION_SPEND) revert SpendLimitTooHigh();
-    uint8 bm = scopeBitmap & 0xBF;
-    bytes32 digest = keccak256(abi.encodePacked(
-      "\x19\x01",
-      eip712DomainHash,
-      keccak256(abi.encode(
-        TOKEN_DELEGATION_TYPEHASH,
-        profileId, sessionKey, expiry, bm, spendLimit, perActionTipRate, nonce
-      ))
-    ));
+    (uint8 bm, bytes32 digest) = _prepareTokenScopedSession(
+      profileId, sessionKey, expiry, scopeBitmap, spendLimit, perActionTipRate, nonce
+    );
     address recovered = ecrecover(digest, v, r, s);
     // Use L2's local ownerOf mirror (kept in sync via LZ updateOwners + _setOwnerOf).
     // cawProfile.ownerOf() would only work in bypassLZ co-deployment mode; on a
     // real cross-chain deployment cawProfile is on L1 and the call reverts.
     if (recovered == address(0) || recovered != ownerOf[profileId]) revert BadSig();
-    tokenSessionNonce[profileId]++;
-    sessions[recovered][sessionKey] = StoredSession(expiry, bm, tokenSessionEpoch[profileId], perActionTipRate, profileId, spendLimit);
-    emit SessionCreated(recovered, sessionKey, expiry, bm, spendLimit, perActionTipRate);
+    _writeTokenScopedSession(recovered, profileId, sessionKey, expiry, bm, spendLimit, perActionTipRate);
+  }
+
+  /// @notice Register a token-scoped session key using either an EOA 65-byte ECDSA
+  ///         signature or a variable-length ERC-1271 contract wallet signature
+  ///         (e.g. SmartEOA WebAuthn / Safe multisig).
+  function registerTokenScopedSessionWithSig(
+    uint32 profileId,
+    address sessionKey,
+    uint64 expiry,
+    uint8 scopeBitmap,
+    uint256 spendLimit,
+    uint64 perActionTipRate,
+    uint256 nonce,
+    bytes calldata signature
+  ) external {
+    (uint8 bm, bytes32 digest) = _prepareTokenScopedSession(
+      profileId, sessionKey, expiry, scopeBitmap, spendLimit, perActionTipRate, nonce
+    );
+    address owner = ownerOf[profileId];
+    if (owner == address(0) || !owner.recoverOrValidate(digest, signature)) revert BadSig();
+    _writeTokenScopedSession(owner, profileId, sessionKey, expiry, bm, spendLimit, perActionTipRate);
   }
 
   /// @notice Revoke a session key. Callable by the delegating wallet.
