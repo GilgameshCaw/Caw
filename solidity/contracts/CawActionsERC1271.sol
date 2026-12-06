@@ -18,6 +18,7 @@ pragma solidity ^0.8.20;
 
 import "@openzeppelin/contracts/interfaces/IERC1271.sol";
 import "./CawProfileLedger.sol";
+import "./SigVerification.sol";
 import "./interfaces/ICawActions.sol";
 
 /// @dev Audit-trail tags in this contract (e.g. "H-N", "M-N", "Round N")
@@ -27,12 +28,8 @@ contract CawActionsERC1271 {
   ICawActions   public immutable cawActions;
   CawProfileLedger  public immutable cawProfile;
 
-  // 150k gas cap: WebAuthn isValidSignature needs ~55-68k (P-256 + sha256 +
-  // clientDataJSON parse via SmartEOA's self-staticcall); a lower cap OOGs
-  // Population-B verifies and reverts the batch. Must match
-  // CawActions.ERC1271_GAS_LIMIT.
-  // Audit: XCHAIN-1.
-  uint256 private constant ERC1271_GAS_LIMIT = 150_000;
+  // Gas stipend for ERC-1271 staticcalls is centralized in
+  // SigVerification.ERC1271_GAS_LIMIT (150k; Audit: XCHAIN-1).
   bytes4  private constant ERC1271_MAGIC_VALUE = 0x1626ba7e;
 
   bytes32 private constant ACTIONDATA_TYPEHASH = keccak256(
@@ -313,7 +310,7 @@ contract CawActionsERC1271 {
     bytes memory sig,
     bool isSingle
   ) internal view {
-    (bool ok, bytes memory ret) = owner.staticcall{gas: ERC1271_GAS_LIMIT}(
+    (bool ok, bytes memory ret) = owner.staticcall{gas: SigVerification.ERC1271_GAS_LIMIT}(
       abi.encodeWithSelector(IERC1271.isValidSignature.selector, digest, sig)
     );
     require(

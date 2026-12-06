@@ -42,6 +42,7 @@ import "@openzeppelin/contracts/utils/Strings.sol";
 import "@openzeppelin/contracts/interfaces/IERC1271.sol";
 
 import "./CawProfileLedger.sol";
+import "./SigVerification.sol";
 import "./interfaces/ICawCapOracle.sol";
 import { ISP1Verifier } from "./IZKActionsVerifier.sol";
 import { MessagingFee } from "@layerzerolabs/lz-evm-oapp-v2/contracts/oapp/OApp.sol";
@@ -209,18 +210,10 @@ contract CawActions {
   ///      Checkpoint SSTORE cost is ~690 gas/action — negligible on L2.
   uint256 private constant CHECKPOINT_INTERVAL = 32;
 
-  /// @dev Gas stipend for ERC-1271 isValidSignature staticcall on the
-  ///      contract-owner cold path. Bounded so a malicious contract owner
-  ///      cannot drain a relaying validator with an expensive
-  ///      isValidSignature implementation. 50k is generous for a normal
-  ///      "lookup authorized address + nonce" implementation but tight
-  ///      enough to cap pathological ones. Honest implementers should keep
-  ///      isValidSignature well under this budget.
-  // 150k, not 50k: WebAuthn isValidSignature (base64url decode + JSON challenge
-  // parse + sha256 + P-256 precompile, routed through SmartEOA's self-staticcall
-  // with EIP-150 63/64 gas forwarding) needs ~55-68k. A 50k budget OOGs a
-  // Population-B passkey verification and reverts the batch. Audit XCHAIN-1.
-  uint256 private constant ERC1271_GAS_LIMIT = 150_000;
+  /// @dev ERC-1271 magic value. The gas stipend for isValidSignature
+  ///      staticcalls is centralized in SigVerification.ERC1271_GAS_LIMIT
+  ///      (150k — WebAuthn verification needs ~55-68k through SmartEOA's
+  ///      self-staticcall with EIP-150 63/64 gas forwarding; Audit XCHAIN-1).
   bytes4  private constant ERC1271_MAGIC_VALUE = 0x1626ba7e;
 
   /// @dev If the cap oracle hasn't pushed a fresh ratio within this window,
@@ -1542,7 +1535,7 @@ contract CawActions {
   ///      verification but the relaying tx isn't burned.
   function _checkERC1271(address owner, bytes32 digest, uint8 v, bytes32 r, bytes32 s) internal view returns (bool) {
     bytes memory sig = abi.encodePacked(r, s, v);
-    (bool ok, bytes memory ret) = owner.staticcall{gas: ERC1271_GAS_LIMIT}(
+    (bool ok, bytes memory ret) = owner.staticcall{gas: SigVerification.ERC1271_GAS_LIMIT}(
       abi.encodeWithSelector(IERC1271.isValidSignature.selector, digest, sig)
     );
     return ok && ret.length >= 32 && abi.decode(ret, (bytes4)) == ERC1271_MAGIC_VALUE;

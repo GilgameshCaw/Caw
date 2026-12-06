@@ -8,6 +8,7 @@ import "@openzeppelin/contracts/interfaces/IERC1271.sol";
 import "./interfaces/IMint.sol";
 import "./interfaces/ISmartEOA.sol";
 import "./ISwapRouter.sol";
+import "./SigVerification.sol";
 
 /// @dev Minimal view into CawNetworkManager's Layer-2 authorized-sponsor
 ///      fee-exemption surface. Reached via CawProfile.networkManager().
@@ -88,16 +89,10 @@ contract CawProfileMinter is Context {
   ///        and any EVM repricing.
   ///
   ///      ABUSE PREVENTION is preserved:
-  ///        The cap still bounds a malicious ERC-1271 wallet to at most 150k gas
-  ///        wasted per _checkPermit call.  The sponsor sets the outer tx gas limit;
-  ///        a bad wallet cannot cause the sponsor tx to OOG beyond ERC1271_GAS_LIMIT.
-  ///
-  ///      NOTE: CawActions.sol and CawActionsERC1271.sol have their own copies of
-  ///        ERC1271_GAS_LIMIT = 50k (immutable on-chain).  Those only call
-  ///        isValidSignature with the 65-byte secp256k1 path (pass sig as r||s||v),
-  ///        which costs ~800 gas — so 50k is fine there.  The WebAuthn path is only
-  ///        exercised through the sponsored Minter entry points fixed here.
-  uint256 internal constant ERC1271_GAS_LIMIT = 150_000;
+  ///        The cap (SigVerification.ERC1271_GAS_LIMIT = 150k) still bounds a
+  ///        malicious ERC-1271 wallet to at most 150k gas wasted per _checkPermit
+  ///        call.  The sponsor sets the outer tx gas limit; a bad wallet cannot
+  ///        cause the sponsor tx to OOG beyond SigVerification.ERC1271_GAS_LIMIT.
 
   // EIP-712 domain separator — bakes chainId + address(this) at deploy time
   // so permits signed for one chain/deployment cannot be replayed on another.
@@ -841,7 +836,7 @@ contract CawProfileMinter is Context {
   ) internal {
     uint256 currentNonce = ISmartEOA(signer).nonceOf(address(this), actionType);
     require(permitNonce == currentNonce, "Nonce mismatch");
-    (bool ok, bytes memory ret) = signer.staticcall{gas: ERC1271_GAS_LIMIT}(
+    (bool ok, bytes memory ret) = signer.staticcall{gas: SigVerification.ERC1271_GAS_LIMIT}(
       abi.encodeWithSelector(IERC1271.isValidSignature.selector, digest, sig)
     );
     require(
