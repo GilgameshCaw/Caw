@@ -365,6 +365,7 @@ contract CawProfileLedger is
     // (spendAndDistribute) reverts unless msg.sender == cawActions. The second call
     // (addToBalance) is reachable only after that check passes. Safe by sequencing.
     spendAndDistribute(tokenId, amountToSpend * 10**18, amountToDistribute * 10**18);
+    if (recipientAmount > 0 && ownerOf[recipientId] == address(0)) revert ZeroOwner();
     addToBalance(recipientId, recipientAmount * 10**18);
   }
 
@@ -411,6 +412,7 @@ contract CawProfileLedger is
   /// @dev Reverts inside `addToBalance` unless caller is cawActions or invocation came via LayerZero.
   function addTokensToBalance(uint32 tokenId, uint256 amount) external {
     addToBalance(tokenId, amount * 10**18);
+    if (amount > 0 && ownerOf[tokenId] == address(0)) revert ZeroOwner();
   }
 
   /// @notice Unified LZ receiver. Conditionally deposits, mints, authenticates, registers

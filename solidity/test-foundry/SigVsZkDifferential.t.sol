@@ -311,10 +311,18 @@ contract L2BalanceDifferentialTest is Test {
     function _mintAndDeposit(
         CawProfile cp, CawProfileLedger l2, address owner, uint32 tid, uint256 amount
     ) internal {
-        cp.mint(NETWORK_ID, owner, string(abi.encodePacked("u", vm.toString(tid))), tid, 0);
-        // depositFor calls l2.deposit via bypassLZ
-        vm.prank(address(this));
-        cp.depositFor{value: 0}(NETWORK_ID, tid, amount, cp.mainnetLzId(), 0);
+        cp.mintAndDeposit{value: 0}(
+            NETWORK_ID,
+            owner,
+            string(abi.encodePacked("u", vm.toString(tid))),
+            tid,
+            amount,
+            cp.mainnetLzId(),
+            0,
+            "",
+            0,
+            0
+        );
         l2; // l2 state updated by bypassLZ call in cp — reference to suppress warning
     }
 
