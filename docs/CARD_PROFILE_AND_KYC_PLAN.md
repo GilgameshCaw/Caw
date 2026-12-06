@@ -27,23 +27,21 @@ Population A (self-funded):
   No lock. No KYC. No time-lock. Permissionless forever.
 
 Population B / Card (sponsor-funded via fiat):
-  Stripe → Sponsor Server → mintAndDepositLocked(..., kycLevel)
-  kycLevel decided by the SPONSOR SERVER at call time.
-  Default: 0 (time-lock only, no KYC).
-  Can be flipped to 2 or 3 if the server operator faces regulatory pressure.
+  Stripe → Sponsor Server → mintAndDepositSponsored(..., kycLevel, ...)
+  The sponsor chooses the level at mint time.
+  0 is ungated, 1 is a time-lock, and levels 2 and above require verification.
 ```
 
 | Decision | Who decides | When |
 |---|---|---|
 | Whether to accept fiat | Sponsor server operator | Server config |
 | Whether card profiles need KYC at withdraw | Sponsor server operator | At mint time (kycLevel parameter) |
-| KYC level (0/1/2/3) | Sponsor server operator | At mint time |
-| What KYC provider to use | Protocol deployer | CawProfile.kycVerifiers mapping (set once, pre-renouncement) |
+| Withdrawal gate level | Sponsor server operator | At mint time |
+| What KYC provider to use | Protocol deployer | Verifier slots on CawProfileMinter, registered via PathwayExpander |
 | Whether a self-funded profile is locked | Nobody — it's not | N/A |
 
-**The Minter contract is a stateless relay.** It doesn't store policy,
-doesn't have an admin, doesn't make decisions. It forwards the
-caller's parameters to CawProfile.
+`CawProfileMinter` stores the selected gate by token ID. The chosen
+level is covered by the sponsored mint permit.
 
 ---
 
@@ -76,110 +74,25 @@ a sponsor server operator can flip them on without a protocol redeploy
 if a regulator demands it. The community never sees them unless
 regulatory force-majeure requires it.
 
-The level is **one-shot at mint time** and stored per-tokenId. Levels
-1 and ≥2 are **mutually exclusive paths** — a level-1 token can't be
-unlocked early by KYC, and a level-≥2 token can't be waited out. The
-sponsor chooses which gate (if any) at mint time, and the user lives
-with that choice for the life of the profile (or until `unlockWithdraw`
-clears it under the matching condition).
+The sponsor selects the level at mint time. A level-1 owner may clear
+the stored gate with `unlockWithdraw` after 180 days. At levels 2 and
+above, the gate remains attached to the profile and each withdrawal
+checks the current owner's verification.
 
 ---
 
-## Contract design
+## Contract behavior
 
-### CawProfile (L1)
-
-```solidity
-// Per-tokenId withdraw gate. 0 = no lock (self-funded profiles).
-// Non-zero = the kycLevel set at mint time by the Minter.
-mapping(uint32 => uint8) public withdrawKycLevel;
-
-// Per-level verifier addresses. Set by contract owner pre-renouncement.
-// Level 0 has no verifier (time-lock only).
-mapping(uint8 => address) public kycVerifiers;
-
-// Time-lock: card profiles with kycLevel=0 auto-unlock after this
-// many seconds from mint time.
-uint256 public constant WITHDRAW_TIMELOCK = 180 days;
-
-// Mint timestamp per tokenId (for time-lock calculation).
-mapping(uint32 => uint256) public mintedAt;
-
-// Withdraw gate (in withdrawTo, before fee logic):
-function _checkWithdrawLock(uint32 tokenId) internal view {
-    uint8 level = withdrawKycLevel[tokenId];
-    if (level == 0) {
-        // Self-funded profiles have level=0 AND mintedAt=0 (never set).
-        // Card profiles have level=0 AND mintedAt>0 (set by Minter).
-        if (mintedAt[tokenId] == 0) return; // self-funded, no gate
-        if (block.timestamp >= mintedAt[tokenId] + WITHDRAW_TIMELOCK) return; // time-lock expired
-        revert WithdrawTimelocked();
-    }
-    // Level 1-3: check the KYC verifier
-    address verifier = kycVerifiers[level];
-    if (verifier == address(0)) revert KycNotConfigured();
-    if (!IKycVerifier(verifier).isVerified(msg.sender)) revert KycRequired();
-}
-
-// Called by Minter at mint time:
-function setWithdrawKycLevel(uint32 tokenId, uint8 level) external {
-    if (msg.sender != minter) revert NotMinter();
-    withdrawKycLevel[tokenId] = level;
-    mintedAt[tokenId] = block.timestamp;
-}
-
-// Owner can skip the time-lock by verifying early (if KYC is configured
-// for level 0, which it isn't by default — this is a no-op today):
-function unlockWithdraw(uint32 tokenId) external {
-    if (ownerOf(tokenId) != msg.sender) revert NotOwner();
-    uint8 level = withdrawKycLevel[tokenId];
-    if (level == 0 && mintedAt[tokenId] == 0) revert AlreadyUnlocked();
-    if (level == 0) {
-        // Time-locked profile — check if time expired
-        if (block.timestamp >= mintedAt[tokenId] + WITHDRAW_TIMELOCK) {
-            withdrawKycLevel[tokenId] = 0;
-            mintedAt[tokenId] = 0;
-            return;
-        }
-        revert WithdrawTimelocked();
-    }
-    // Level 1-3: check KYC verifier
-    address verifier = kycVerifiers[level];
-    if (verifier == address(0)) revert KycNotConfigured();
-    if (!IKycVerifier(verifier).isVerified(msg.sender)) revert KycRequired();
-    withdrawKycLevel[tokenId] = 0;
-    mintedAt[tokenId] = 0;
-    emit WithdrawUnlocked(tokenId);
-}
-
-// Set by contract owner before renouncement:
-function setKycVerifier(uint8 level, address verifier) external onlyOwner {
-    kycVerifiers[level] = verifier;
-}
-```
-
-### CawProfileMinter
-
-No admin. No policy state. Just relays:
-
-```solidity
-function mintAndDepositLocked(
-    uint32 networkId,
-    address recipient,
-    string memory username,
-    uint256 depositAmount,
-    uint32 lzDestId,
-    uint256 lzTokenAmount,
-    uint8 kycLevel  // caller decides: 0=time-lock, 1=captcha, 2=uniqueness, 3=id-doc
-) external payable {
-    // ... normal mint + deposit logic ...
-    cawProfile.setWithdrawKycLevel(newId, kycLevel);
-}
-```
-
-The regular `mintAndDeposit` (called by self-funding users) does
-NOT call `setWithdrawKycLevel`. Those profiles have `withdrawKycLevel
-= 0` and `mintedAt = 0` — which means no lock at all.
+- `CawProfile.withdrawTo` calls `CawProfileMinter.checkWithdrawAllowed`
+  with the current token owner.
+- `CawProfileMinter` stores `withdrawKycLevel` and `mintedAt` for gated
+  sponsored mints. Level 0 has no withdrawal gate and level 1 permits
+  withdrawals once 180 days have elapsed.
+- At levels 2 and above, a missing verifier causes `KycNotConfigured()`.
+  A failed verification causes `KycRequired()`. An owner's call to
+  `unlockWithdraw` instead reverts with `KycLevelCannotUnlock()`.
+- `PathwayExpander.addKycVerifier` registers a verifier for an unused
+  slot at level 2 or above.
 
 ---
 
@@ -193,30 +106,30 @@ User has wallet + ETH/CAW
   → no KYC. ever. the protocol doesn't know or care who they are.
 ```
 
-## Flow: card-funded user (default — kycLevel = 0, time-lock only)
+## Flow: card-funded user (time-lock — kycLevel = 1)
 
 ```
 User clicks "Buy a profile — $25"
   → Stripe Checkout
   → webhook fires on sponsor server
-  → server calls mintAndDepositLocked(..., kycLevel = 0)
-  → profile created with withdrawKycLevel = 0, mintedAt = block.timestamp
+  → server uses mintAndDepositSponsored with kycLevel = 1
+  → profile created with withdrawKycLevel = 1, mintedAt = block.timestamp
   → user can post, like, follow, earn yield immediately
   → withdraw is locked for 180 days (time-lock)
   → after 180 days: withdraw auto-unlocks. no KYC needed.
   → user never scanned an ID, never proved who they are
 ```
 
-## Flow: card-funded user (if regulator demands KYC — kycLevel = 3)
+## Flow: card-funded user (ID-document verification — kycLevel = 4)
 
 ```
-Sponsor server operator flips CARD_KYC_LEVEL=3 in server config
-  → webhook calls mintAndDepositLocked(..., kycLevel = 3)
-  → profile created with withdrawKycLevel = 3, mintedAt = block.timestamp
+Sponsor server selects level 4 for new ID-document-gated mints
+  → webhook uses mintAndDepositSponsored with kycLevel = 4
+  → profile created with withdrawKycLevel = 4, mintedAt = block.timestamp
   → user can post, like, follow, earn yield immediately
   → withdraw requires Civic Pass ID-document verification
-  → user clicks "Unlock withdrawals" → scans passport → unlocks
-  → existing profiles minted at kycLevel=0 are NOT affected
+  → the owner completes verification and retries the withdrawal
+  → subsequent withdrawals still require valid verification
 ```
 
 ---
@@ -226,7 +139,7 @@ Sponsor server operator flips CARD_KYC_LEVEL=3 in server config
 - Lock travels with the tokenId, not the wallet.
 - Self-funded profiles: no lock, transfers are clean.
 - Card profiles: lock transfers with the NFT. New owner inherits
-  the time-lock (or KYC requirement). Same rules apply.
+  the remaining time-lock or must pass their own verification for each withdrawal.
 - A buyer on the marketplace who buys a locked profile knows
   what they're getting (the lock state is readable on-chain).
 
@@ -245,7 +158,7 @@ use case (fiat onboarding). Here's why:
 | Who holds fiat | Partner entity (Stripe merchant) | Moonpay |
 | User needs a wallet? | No (server mints for them) | Yes (ETH has to go somewhere) |
 | Regulatory burden | Stored-value exemption (digital good) | Moonpay is the MSB |
-| Withdrawal | Time-locked 180 days (default) | Permissionless (they have ETH) |
+| Withdrawal | 180-day time-lock when level 1 is selected | Permissionless (they have ETH) |
 
 **Moonpay makes sense only for users who specifically want ETH in
 their own wallet** — i.e., users who already understand crypto and
@@ -269,8 +182,8 @@ have a wallet and can use the normal Population A path.
 
 | Component | Status | Notes |
 |---|---|---|
-| `withdrawLocked` per-tokenId (CawProfile) | ✅ Built | Needs refactor: replace bool with uint8 kycLevel + add mintedAt |
-| `mintAndDepositLocked` (Minter) | ✅ Built | Needs refactor: add kycLevel param, remove admin role |
+| Withdrawal gate (CawProfileMinter) | ✅ Built | Stores the level and mint timestamp per gated token |
+| `mintAndDepositSponsored` (Minter) | ✅ Built | Sponsored permit includes the withdrawal gate level |
 | `IKycVerifier` interface | ✅ Built | No changes needed |
 | `CivicKycVerifier` adapter | ✅ Built | No changes needed |
 | Stripe checkout + webhook routes | ✅ Built | Needs: pass kycLevel from server config |
@@ -282,16 +195,14 @@ have a wallet and can use the normal Population A path.
 | Free-auth path (CawActions) | ✅ Built | No changes needed |
 | broadcastAllowFreeAuth relay | ✅ Built | No changes needed |
 
-## What needs refactoring (next deploy)
+## Sponsor and frontend integration
 
-| Component | Change |
-|---|---|
-| CawProfile | Replace `_withdrawLocked` bool with `withdrawKycLevel` uint8 + `mintedAt` uint256. Add time-lock check in `_checkWithdrawLock`. Add `setKycVerifier(level, addr)` owner-only. |
-| CawProfileMinter | Remove `admin` role + `kycVerifier` state + `transferAdmin`. Add `kycLevel` param to `mintAndDepositLocked`. Remove `unlockWithdraw` (move to CawProfile). |
-| Stripe webhook handler | Read `CARD_KYC_LEVEL` from env (default 0). Pass to `mintAndDepositLocked`. |
-| FE WithdrawLockStatus | Read `withdrawKycLevel(tokenId)` + `mintedAt(tokenId)`. Show countdown for level 0, KYC prompt for level 1-3. |
-| deploy.js | Update CawProfileMinter constructor (remove admin param). |
-| Tests | Update constructor calls (remove admin). Add time-lock tests. |
+- Set the sponsored mint permit's `kycLevel` from the sponsor's policy.
+- Read `withdrawKycLevel(tokenId)` and `mintedAt(tokenId)` from the Minter.
+  Show the time remaining for level 1 and a verification prompt for gated
+  withdrawals at levels 2 and above.
+- Use `unlockWithdraw` only to clear an expired level-1 time-lock. In the
+  KYC flow, retry the withdrawal after verification.
 
 ---
 
@@ -299,7 +210,7 @@ have a wallet and can use the normal Population A path.
 
 | Var | Default | Effect |
 |---|---|---|
-| `CARD_KYC_LEVEL` | `0` | KYC level passed to `mintAndDepositLocked` for card-funded profiles. 0 = time-lock only. 1-3 = KYC required. |
+| `CARD_KYC_LEVEL` | `0` | Withdrawal gate in the sponsored mint permit. 0 = no gate, 1 = 180-day time-lock, 2+ = per-withdrawal verification. |
 | `CARD_TIMELOCK_DAYS` | `180` | (FE display only — the contract constant is immutable at 180 days) |
 | `STRIPE_SECRET_KEY` | unset | Gates the Stripe checkout routes |
 | `STRIPE_WEBHOOK_SECRET` | unset | Stripe signature verification |
