@@ -1110,12 +1110,12 @@ contract SmartEOA {
     //
     // isValidSignature(bytes32, bytes):
     //   - CawActions._checkERC1271: passes sig as encodePacked(r,s,v)
-    //     = 65 bytes.  secp256k1 path fires.  Gas limit: 50,000.
+    //     = 65 bytes.  secp256k1 path fires.  Gas limit: 150,000 (SigVerification.ERC1271_GAS_LIMIT).
     //   - CawActionsERC1271._verifyERC1271: passes sig verbatim
-    //     from caller.  May be 65-byte or WebAuthn.  Gas limit: 50,000 (ERC1271_GAS_LIMIT).
+    //     from caller.  May be 65-byte or WebAuthn.  Gas limit: 150,000 (SigVerification.ERC1271_GAS_LIMIT).
     //   - CawProfileMinter sponsor entry points (mintAndDepositSponsored,
     //     depositForSponsored, authenticateSponsored): staticcall via _checkPermit.
-    //     Gas limit: 150,000 (ERC1271_GAS_LIMIT in CawProfileMinter).
+    //     Gas limit: 150,000 (SigVerification.ERC1271_GAS_LIMIT).
     //     WebAuthn path measured at ~55-68k gas including self-staticcall
     //     overhead and the P-256 precompile.
     //   - Any future ERC-1271 consumer: same isValidSignature(bytes32,bytes) ABI.
