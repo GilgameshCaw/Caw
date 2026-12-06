@@ -83,10 +83,12 @@ export function reportServiceDrift(installDir, { fix = false } = {}) {
   let actual
   try {
     actual = JSON.parse(fs.readFileSync(configPath, 'utf8'))
-  } catch (e) {
-    return { ran: false, reason: `client/config.json is not valid JSON: ${e.message}` }
+  } catch {
+    return { ran: false, invalidConfig: true, reason: 'client/config.json is not valid JSON' }
   }
-  if (!Array.isArray(actual)) return { ran: false, reason: 'client/config.json is not a service array' }
+  if (!Array.isArray(actual)) {
+    return { ran: false, invalidConfig: true, reason: 'client/config.json is not a service array' }
+  }
 
   const env = fs.existsSync(envPath) ? parseDotenv(fs.readFileSync(envPath, 'utf8')) : {}
   const genConfig = {

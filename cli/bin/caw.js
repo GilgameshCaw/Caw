@@ -701,6 +701,10 @@ program
       // type that client/config.json does not run. --fix appends them (never
       // removes anything). See steps/serviceDrift.js for the motivating case.
       const svc = reportServiceDrift(installDir, { fix: !!opts.fix })
+      if (svc.invalidConfig) {
+        console.error(`  [error] ${svc.reason}`)
+        process.exitCode = 1
+      }
       if (svc.ran && svc.missing.length > 0 && !svc.fixed) process.exitCode = 1
 
       // CSP guard: refuse to call the node healthy if the frontend policy or
