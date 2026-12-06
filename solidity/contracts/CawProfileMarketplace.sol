@@ -202,6 +202,13 @@ contract CawProfileMarketplace is ReentrancyGuard {
         require(listing.active, "Listing not active");
         require(listing.seller == msg.sender, "Not seller");
 
+        if (
+            listing.listingType == ListingType.ENGLISH_AUCTION
+            && listing.highestBidder != address(0)
+        ) {
+            require(block.timestamp <= listing.endTime, "Auction ended with bids");
+        }
+
         listing.active = false;
         listingByTokenId[listing.tokenId] = 0;
 
@@ -306,9 +313,10 @@ contract CawProfileMarketplace is ReentrancyGuard {
         require(block.timestamp <= listing.endTime, "Auction ended");
         require(msg.sender != listing.seller, "Seller cannot bid");
 
+        uint256 increment = (listing.highestBid * MIN_BID_INCREMENT_BPS) / 10000;
         uint256 minBid = listing.highestBid == 0
             ? listing.startPrice
-            : listing.highestBid + (listing.highestBid * MIN_BID_INCREMENT_BPS / 10000);
+            : listing.highestBid + (increment > 0 ? increment : 1);
         require(msg.value >= minBid, "Bid too low");
 
         // Snapshot the prior bidder before mutating state (CEI), then attempt
@@ -348,9 +356,10 @@ contract CawProfileMarketplace is ReentrancyGuard {
         require(block.timestamp <= listing.endTime, "Auction ended");
         require(msg.sender != listing.seller, "Seller cannot bid");
 
+        uint256 increment = (listing.highestBid * MIN_BID_INCREMENT_BPS) / 10000;
         uint256 minBid = listing.highestBid == 0
             ? listing.startPrice
-            : listing.highestBid + (listing.highestBid * MIN_BID_INCREMENT_BPS / 10000);
+            : listing.highestBid + (increment > 0 ? increment : 1);
         require(amount >= minBid, "Bid too low");
 
         // Transfer tokens from bidder to contract (escrow)
