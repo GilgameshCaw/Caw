@@ -138,7 +138,7 @@ export function ensureGitSafeDirectory(installDir) {
     // the active config read, so re-running across many updates is cheap.
     // Could check first with `git config --get-all safe.directory` but
     // that's two calls instead of one; not worth it.
-    execSync(`git config --global --add safe.directory ${installDir}`, { stdio: 'pipe' })
+    execFileSync('git', ['config', '--global', '--add', 'safe.directory', installDir], { stdio: 'pipe' })
   } catch (e) {
     // Best effort — if this fails, the next git command will surface
     // the real "dubious ownership" error to the operator.
@@ -244,6 +244,10 @@ export function userHome(user) {
   return `/home/${user}`
 }
 
+function runGit(installDir, args) {
+  return execFileSync('git', ['-C', installDir, ...args], { encoding: 'utf8', stdio: 'pipe' }).trim()
+}
+
 /**
  * Phase 1: fetch from origin, show what's incoming, refuse if working
  * tree is dirty. Returns { incoming: [...commits], dirty: bool }.
@@ -251,7 +255,7 @@ export function userHome(user) {
 export async function previewUpdate(installDir) {
   const spinner = ora('Fetching latest code from origin...').start()
   try {
-    runCapture(`git -C ${installDir} fetch origin`, { stdio: 'pipe' })
+    runGit(installDir, ['fetch', 'origin'])
     spinner.succeed('Fetched origin')
   } catch (e) {
     spinner.fail('git fetch failed')
@@ -261,33 +265,21 @@ export async function previewUpdate(installDir) {
   // Working tree status (excluding untracked — operators frequently leave
   // local notes/scratch around; we only care about modifications to
   // tracked files).
-  const dirty = runCapture(
-    `git -C ${installDir} diff --shortstat`,
-    { stdio: 'pipe' },
-  )
-  const staged = runCapture(
-    `git -C ${installDir} diff --cached --shortstat`,
-    { stdio: 'pipe' },
-  )
+  const dirty = runGit(installDir, ['diff', '--shortstat'])
+  const staged = runGit(installDir, ['diff', '--cached', '--shortstat'])
   const isDirty = !!(dirty || staged)
 
   // Inbound commits (HEAD..origin/<branch>). Track whichever upstream
   // branch HEAD is on. For a non-tracking branch, fall back to origin/master.
   let upstream = ''
   try {
-    upstream = runCapture(
-      `git -C ${installDir} rev-parse --abbrev-ref --symbolic-full-name @{u}`,
-      { stdio: 'pipe' },
-    )
+    upstream = runGit(installDir, ['rev-parse', '--abbrev-ref', '--symbolic-full-name', '@{u}'])
   } catch {
     upstream = 'origin/master'
   }
   let incoming = []
   try {
-    const log = runCapture(
-      `git -C ${installDir} log --oneline HEAD..${upstream}`,
-      { stdio: 'pipe' },
-    )
+    const log = runGit(installDir, ['log', '--oneline', `HEAD..${upstream}`])
     incoming = log ? log.split('\n') : []
   } catch {
     incoming = []
@@ -414,23 +406,20 @@ export function readDatabaseUrl(installDir) {
 export async function applyCodeUpdate(installDir, prevHead, { rebuild = false } = {}) {
   const spinner = ora('Fast-forwarding to origin...').start()
   try {
-    run(`git -C ${installDir} pull --ff-only`, { stdio: 'pipe' })
+    runGit(installDir, ['pull', '--ff-only'])
     spinner.succeed('Pulled latest code')
   } catch (e) {
     spinner.fail('git pull failed (non-fast-forward?)')
     throw new Error(`git pull failed: ${e.message?.split('\n')[0]}`)
   }
 
-  const newHead = runCapture(`git -C ${installDir} rev-parse HEAD`, { stdio: 'pipe' })
+  const newHead = runGit(installDir, ['rev-parse', 'HEAD'])
 
   // Detect what changed in this pull. Used to decide whether to rebuild
   // FE / re-yarn-install / re-generate prisma client.
   let changed = []
   try {
-    const out = runCapture(
-      `git -C ${installDir} diff --name-only ${prevHead} ${newHead}`,
-      { stdio: 'pipe' },
-    )
+    const out = runGit(installDir, ['diff', '--name-only', prevHead, newHead])
     changed = out.split('\n').filter(Boolean)
   } catch {
     // Couldn't diff — assume everything changed and rebuild the lot.
@@ -979,7 +968,7 @@ export async function runUpdate(installDir, opts = {}) {
     console.log(warn('  This is normal for a partially-installed environment; run `caw install` first.'))
   }
 
-  const prevHead = runCapture(`git -C ${installDir} rev-parse HEAD`, { stdio: 'pipe' })
+  const prevHead = runGit(installDir, ['rev-parse', 'HEAD'])
   const { incoming, dirty, upstream } = await previewUpdate(installDir)
 
   // --rebuild: re-run the full post-pull pipeline (yarn install, prisma
