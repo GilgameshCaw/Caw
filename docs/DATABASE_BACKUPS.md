@@ -101,6 +101,34 @@ A backup process killed with `SIGKILL` can leave a hidden file named `.caw-dump.
    sudo systemctl start caw-postgres-backup.timer
    ```
 
+### Set retention and remove expired backups
+
+Monitor the filesystem that holds the backups and the space used by the backup directory. Check both on the database host and check the backup volume on the storage host separately. Set a low-space alert early enough to act before the next scheduled backup.
+
+```bash
+df -h /var/backups/caw
+sudo du -sh /var/backups/caw
+```
+
+Choose a retention schedule that fits your recovery needs and available space. For example, keep daily backups for 14 days and one per week for eight weeks. Keep several recovery points. Keep the most recent archive that passed an actual restore drill, even if it has aged out of the schedule, until a newer archive passes a restore drill.
+
+1. Pause the timer and wait for any running or queued backup to finish using the checks in [Clean up an interrupted backup](#clean-up-an-interrupted-backup). Make sure no manual backup, transfer, or restore is using the archives you plan to remove.
+2. List only completed local archives for the database you are cleaning up. This example matches the guide's UTC filename format for `caw_default`. Substitute your database name and escape any regular-expression metacharacters in it.
+
+   ```bash
+   sudo find /var/backups/caw -regextype posix-extended -maxdepth 1 -type f \
+     -regex '/var/backups/caw/caw_default-[0-9]{8}T[0-9]{15}Z\.dump' -print
+   ```
+
+3. Review the paths against your retention schedule and restore records. Confirm that the remaining local archives and off-host copies cover the recovery points you intend to keep. Delete only a reviewed, expired archive by its exact path. Replace the timestamp below with the timestamp from that path.
+
+   ```bash
+   sudo rm -- /var/backups/caw/caw_default-REPLACE_WITH_TIMESTAMP.dump
+   ```
+
+4. Apply the same review on the storage host before removing an expired copy. A published off-host backup consists of `archive.dump.gpg` and its matching `archive.sha256`. Keep or remove them together. Leave hidden `.caw-dump.*` files and `.partial` directories out of this retention cleanup.
+5. Recheck the remaining archives and disk usage. Start the timer again if it was running before cleanup.
+
 ## Keep an encrypted copy on another host
 
 Use a GnuPG key with an encryption-capable subkey on the storage host. Keep the secret key only on the storage host for this workflow. Copy the public key to the source node. Before using it, compare the full GnuPG fingerprint with the fingerprint obtained from the storage host through a trusted channel.
