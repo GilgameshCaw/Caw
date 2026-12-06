@@ -122,7 +122,10 @@ function runPsql(dbUrl, sql) {
 function indexExists(dbUrl, indexName, table) {
   const out = runPsql(
     dbUrl,
-    `SELECT 1 FROM pg_indexes WHERE tablename = '${table}' AND indexname = '${indexName}';`,
+    `SELECT 1
+      FROM pg_index AS entry
+      JOIN pg_class AS idx ON idx.oid = entry.indexrelid
+      WHERE entry.indrelid = to_regclass('"${table}"') AND idx.relname = '${indexName}';`,
   )
   return out.trim().length > 0
 }
