@@ -5,7 +5,7 @@ import { prisma } from '../../prismaClient'
 import { JsonRpcProvider, Contract, verifyTypedData, AbiCoder, dataSlice, id as ethersId } from 'ethers'
 import { makeVerifiedJsonRpcProvider, getL1HttpRpcUrl, getL2HttpRpcUrl, getEthMainnetHttpRpcUrl, redactRpcUrl, isConnectionError } from '../../utils/rpcProvider'
 import { cawNetworkManagerAbi, cawProfileAbi } from '../../abi/generated'
-import { runOwnerSetSync, resetOwnerSetSync, bumpOwnerSetGeneration } from './ownerSetSync'
+import { runOwnerSetSync, resetOwnerSetSync, markOwnerSetSyncStopped, bumpOwnerSetGeneration } from './ownerSetSync'
 import { NETWORK_MANAGER_ADDRESS, CAW_NAMES_L2_ADDRESS, CAW_PAIR_ADDRESS, CAW_ADDRESS, CAW_NAMES_ADDRESS } from '../../abi/addresses'
 
 // Mainnet token addresses for price fetching (distinct from testnet contract addresses)
@@ -1411,34 +1411,55 @@ export const chainSyncService = {
     }
 
     // OwnerSet indexing (who holds each name, and from which L2 block): see ownerSetSync.ts
+    // Fail-closed: bump the durable DB generation before starting the OwnerSet
+    // task and surface any bump failure via `started` (Service.start() must
+    // return synchronously per Service.ts).
     resetOwnerSetSync()
-    void bumpOwnerSetGeneration().catch((err: any) => {
-      console.warn('[ChainSync:OwnerSet] Failed to bump DB generation on start:', String(err?.message ?? err).slice(0, 200))
-    })
+    let stoppedBeforeOwnerSetStart = false
+    const ownerSetGenReady = bumpOwnerSetGeneration()
     if (resolvedCfg.l2RpcUrl) {
-      registerTask({
-        name: 'OwnerSet',
-        interval: 60 * 1000,
-        // Never rejects (see runOwnerSetSync): a rejected task would stop this loop's
-        // heartbeat and the watchdog would restart the whole service.
-        sync: () => runOwnerSetSync(l2Provider, maybeRebuildProviders),
-      })
       ctx.declareLoop('ChainSync:OwnerSet', 4 * 60 * 1000) // 4× interval (240s)
     }
 
-    // Start all tasks
+    // Start all non-OwnerSet tasks immediately
     syncTasks.forEach(task => startTask(task, ctx.heartbeat))
 
+    // Register and start OwnerSet only after the durable DB generation bump succeeds
+    if (resolvedCfg.l2RpcUrl) {
+      ownerSetGenReady.then(() => {
+        if (stoppedBeforeOwnerSetStart) return
+        const ownerSetTask: SyncTask = {
+          name: 'OwnerSet',
+          interval: 60 * 1000,
+          // Absorbs transient RPC/DB errors (see runOwnerSetSync) but rethrows
+          // StaleGenerationError so a fenced instance cannot silently idle.
+          sync: () => runOwnerSetSync(l2Provider, maybeRebuildProviders),
+        }
+        registerTask(ownerSetTask)
+        startTask(ownerSetTask, ctx.heartbeat)
+      }, () => {
+        // Rejection is surfaced fail-closed through `started` below.
+      })
+    }
+
+    const serviceStarted = Promise.all([providersReady, ownerSetGenReady]).then(() => undefined)
+
     return {
-      started: providersReady,
+      started: serviceStarted,
 
       async stop() {
         console.log('[ChainSync] Stopping service...')
-        resetOwnerSetSync()
-        await bumpOwnerSetGeneration().catch(() => {})
+        // Stop scheduled tasks and latch OwnerSet stopped BEFORE bumping DB
+        // generation so no new syncs or DB writes can start during shutdown.
+        stoppedBeforeOwnerSetStart = true
         syncTasks.forEach(task => stopTask(task))
         syncTasks.clear()
-        await prisma.$disconnect()
+        markOwnerSetSyncStopped()
+        try {
+          await bumpOwnerSetGeneration({ forStop: true })
+        } finally {
+          await prisma.$disconnect()
+        }
       },
 
       stats: async () => {

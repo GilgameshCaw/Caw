@@ -11,11 +11,15 @@ describe('syncOwnerSetEvents', function () {
   let sync: (p: any, f?: any) => Promise<void>
   let run: (p: any, onError?: (e: unknown) => void, f?: any) => Promise<void>
   let resetSync: () => void
-  let bumpGen: () => Promise<number>
+  let markStopped: () => void
+  let bumpGen: (opts?: { forStop?: boolean; lockTimeoutMs?: number }) => Promise<number>
   let setCursorFn: (block: number, expectedGen: number) => Promise<void>
+  let StaleGenerationErrorCtor: new (msg: string) => Error
   let recordOwnerSetFn: (t: number, o: string, b: number, l: number, opts?: { expectedGen?: number; genKey?: string }) => Promise<void>
   let OWNER_SET_GEN_KEY: string
   let failDb = false
+  let failBump = false
+  let lockTimeoutCalls: string[] = []
   let chainData: Map<string, any>
   let owners: Map<number, any>
   let firstRaw: any
@@ -46,8 +50,10 @@ describe('syncOwnerSetEvents', function () {
     sync = mod.syncOwnerSetEvents
     run = mod.runOwnerSetSync
     resetSync = mod.resetOwnerSetSync
+    markStopped = mod.markOwnerSetSyncStopped
     bumpGen = mod.bumpOwnerSetGeneration
     setCursorFn = mod.setCursor
+    StaleGenerationErrorCtor = mod.StaleGenerationError
     OWNER_SET_GEN_KEY = mod.OWNER_SET_GEN_KEY
     recordOwnerSetFn = ownerSignedMod.recordOwnerSet
     const restores: Array<() => void> = []
@@ -69,7 +75,12 @@ describe('syncOwnerSetEvents', function () {
     const prevQueryRaw = (prisma as any).$queryRaw
     ;(prisma as any).$queryRaw = async (strings: TemplateStringsArray, ...values: any[]) => {
       const sql = strings.join('?')
+      if (sql.includes("set_config('lock_timeout'")) {
+        lockTimeoutCalls.push(String(values[0]))
+        return [{ set_config: String(values[0]) }]
+      }
       if (sql.includes('INSERT INTO "ChainData"')) {
+        if (failBump) throw new Error('canceling statement due to lock timeout')
         const key = values[0] as string
         const cur = chainData.get(key)
         const next = (cur?.value?.gen ?? 0) + 1
@@ -79,6 +90,9 @@ describe('syncOwnerSetEvents', function () {
       return []
     }
     restores.push(() => { (prisma as any).$queryRaw = prevQueryRaw })
+    const prevTransaction = (prisma as any).$transaction
+    ;(prisma as any).$transaction = async (fn: (tx: any) => Promise<any>) => fn(prisma)
+    restores.push(() => { (prisma as any).$transaction = prevTransaction })
     const prevExecRaw = (prisma as any).$executeRaw
     ;(prisma as any).$executeRaw = async (strings: TemplateStringsArray, ...values: any[]) => {
       const sql = strings.join('?')
@@ -140,6 +154,8 @@ describe('syncOwnerSetEvents', function () {
 
   beforeEach(async () => {
     failDb = false
+    failBump = false
+    lockTimeoutCalls = []
     chainData = new Map()
     owners = new Map()
     ranges = []
@@ -343,7 +359,13 @@ describe('syncOwnerSetEvents', function () {
 
       // Late-arriving writes from oldGen must be rejected at DB commit time
       await recordOwnerSetFn(7, A, 12, 0, { expectedGen: oldGen, genKey: OWNER_SET_GEN_KEY })
-      await setCursorFn(15, oldGen)
+      let cursorErr: unknown
+      try {
+        await setCursorFn(15, oldGen)
+      } catch (e) {
+        cursorErr = e
+      }
+      expect(cursorErr).to.be.instanceOf(StaleGenerationErrorCtor)
       expect(owners.get(7)).to.equal(undefined)
       expect(chainData.get('l2_owner_set_last_synced_block').value.block).to.equal(10)
 
@@ -388,6 +410,81 @@ describe('syncOwnerSetEvents', function () {
       expect(chainData.get(OWNER_SET_GEN_KEY).value.gen).to.equal(genBefore + 1)
       expect(owners.get(7)?.owner).to.equal(A)
       expect(chainData.get('l2_owner_set_last_synced_block').value.block).to.equal(1500)
+    })
+
+    it('bumpOwnerSetGeneration rejects fail-closed on DB/lock-timeout error and sets local lock_timeout via set_config (R03-N-02)', async () => {
+      lockTimeoutCalls = []
+      await bumpGen()
+      expect(lockTimeoutCalls).to.include('3000ms')
+
+      failBump = true
+      let err: any
+      try {
+        await bumpGen({ lockTimeoutMs: 1500 })
+      } catch (e) {
+        err = e
+      }
+      expect(err?.message).to.contain('lock timeout')
+      expect(lockTimeoutCalls).to.include('1500ms')
+    })
+
+    it('markOwnerSetSyncStopped immediately blocks syncOwnerSetEvents without touching DB or RPC (R03-N-03)', async () => {
+      markStopped()
+      await bumpGen({ forStop: true })
+
+      let rpcTouched = false
+      const spyProvider = {
+        getBlockNumber: async () => { rpcTouched = true; return 50_000 },
+        getNetwork: async () => { rpcTouched = true; return { chainId: BigInt(L2) } },
+      }
+      failDb = true
+      failBump = true
+
+      // Must return immediately without hitting DB (failDb/failBump) or RPC
+      await sync(spyProvider, factory([ev(7, A, 45_000)]))
+      expect(rpcTouched).to.equal(false)
+      expect(ranges).to.have.length(0)
+      expect(owners.get(7)).to.equal(undefined)
+    })
+
+    it('setCursor throws StaleGenerationError when DB generation advanced, runOwnerSetSync rethrows without Indexed log, and monotonic no-op resolves (R03-N-04)', async () => {
+      // 1) Monotonic cursor no-op with matching DB generation resolves cleanly
+      const gen = await bumpGen()
+      await setCursorFn(2000, gen)
+      await setCursorFn(1500, gen) // 0 rows updated, same gen -> no-op
+      expect(chainData.get('l2_owner_set_last_synced_block').value.block).to.equal(2000)
+
+      // 2) External process bumps DB generation while sync is in flight -> StaleGenerationError rethrown, no "Indexed" log
+      chainData.set('l2_owner_set_last_synced_block', { value: { block: 1000 } })
+      const logs: string[] = []
+      const realLog = console.log
+      console.log = (...a: any[]) => { logs.push(a.map(String).join(' ')) }
+      const externalFenceFactory = () => ({
+        filters: { OwnerSet: () => 'f' },
+        queryFilter: async () => {
+          // Simulate another instance bumping DB generation behind our back
+          chainData.set(OWNER_SET_GEN_KEY, { value: { gen: gen + 1 } })
+          return [ev(7, A, 1200)]
+        },
+      })
+
+      let caught: unknown
+      try {
+        await quiet(async () => {
+          try {
+            await run(provider(1500), undefined, externalFenceFactory)
+          } catch (e) {
+            caught = e
+          }
+        })
+      } finally {
+        console.log = realLog
+      }
+
+      expect(caught).to.be.instanceOf(StaleGenerationErrorCtor)
+      expect(logs.join('\n')).to.not.contain('Indexed')
+      expect(owners.get(7)).to.equal(undefined)
+      expect(chainData.get('l2_owner_set_last_synced_block').value.block).to.equal(1000)
     })
   })
 })

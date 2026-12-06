@@ -12,8 +12,17 @@ export const OWNER_SET_GEN_KEY = 'l2_owner_set_generation'
 const CHUNK_SIZE = 2000 // blocks per getLogs call, as in the L2 session loop
 // getLogs calls per run; a node far behind the head catches up over several runs.
 const MAX_CHUNKS_PER_RUN = 25
+const DEFAULT_BUMP_LOCK_TIMEOUT_MS = 3000
+
+export class StaleGenerationError extends Error {
+  constructor(message: string) {
+    super(message)
+    this.name = 'StaleGenerationError'
+  }
+}
 
 let generation = 0
+let stopped = false
 let dbGeneration: number | null = null
 let dbGenerationPromise: Promise<number> | null = null
 let inFlight: Promise<void> | null = null
@@ -23,42 +32,79 @@ let inFlight: Promise<void> | null = null
  * synchronize the in-memory `dbGeneration` fence token.
  * Concurrent calls within the same in-memory `generation` coalesce onto the
  * in-flight bump so `start()` and the first tick cannot race and double-bump.
+ *
+ * Uses a bounded `SET LOCAL lock_timeout` inside a transaction so a contended
+ * row lock fails fast instead of hanging startup or shutdown indefinitely.
  */
-export async function bumpOwnerSetGeneration(): Promise<number> {
-  if (dbGenerationPromise) return dbGenerationPromise
+export async function bumpOwnerSetGeneration(opts?: {
+  forStop?: boolean
+  lockTimeoutMs?: number
+}): Promise<number> {
+  const forStop = opts?.forStop === true
+  const lockTimeoutMs = Math.max(1, Math.trunc(opts?.lockTimeoutMs ?? DEFAULT_BUMP_LOCK_TIMEOUT_MS))
+  if (!forStop && dbGenerationPromise) return dbGenerationPromise
   const myGen = generation
   const p = (async () => {
-    const rows = await prisma.$queryRaw<Array<{ gen: bigint | number }>>`
-      INSERT INTO "ChainData" ("key", "value", "createdAt", "updatedAt")
-      VALUES (${OWNER_SET_GEN_KEY}, '{"gen":1}'::json, NOW(), NOW())
-      ON CONFLICT ("key") DO UPDATE
-      SET
-        "value" = jsonb_build_object('gen', COALESCE(("ChainData"."value"->>'gen')::bigint, 0) + 1)::json,
-        "updatedAt" = NOW()
-      RETURNING ("value"->>'gen')::bigint AS gen
-    `
+    const runUpsert = async (tx: { $queryRaw: typeof prisma.$queryRaw }) =>
+      tx.$queryRaw<Array<{ gen: bigint | number }>>`
+        INSERT INTO "ChainData" ("key", "value", "createdAt", "updatedAt")
+        VALUES (${OWNER_SET_GEN_KEY}, '{"gen":1}'::json, NOW(), NOW())
+        ON CONFLICT ("key") DO UPDATE
+        SET
+          "value" = jsonb_build_object('gen', COALESCE(("ChainData"."value"->>'gen')::bigint, 0) + 1)::json,
+          "updatedAt" = NOW()
+        RETURNING ("value"->>'gen')::bigint AS gen
+      `
+
+    let rows: Array<{ gen: bigint | number }>
+    if (typeof (prisma as any).$transaction === 'function') {
+      const timeoutVal = `${lockTimeoutMs}ms`
+      rows = await (prisma as any).$transaction(async (tx: any) => {
+        await tx.$queryRaw`SELECT set_config('lock_timeout', ${timeoutVal}, true)`
+        return runUpsert(tx)
+      })
+    } else {
+      rows = await runUpsert(prisma)
+    }
+
     const next = Number(rows[0]?.gen ?? 1)
-    if (myGen === generation) {
+    if (!forStop && !stopped && myGen === generation) {
       dbGeneration = next
     }
     return next
   })()
-  dbGenerationPromise = p
+  if (!forStop) {
+    dbGenerationPromise = p
+  }
   try {
     return await p
   } finally {
-    if (dbGenerationPromise === p) dbGenerationPromise = null
+    if (!forStop && dbGenerationPromise === p) dbGenerationPromise = null
   }
 }
 
 /**
- * Advance the in-memory sync generation and detach any in-flight run.
- * Called on ChainSyncService start/stop alongside `bumpOwnerSetGeneration()`
- * so a stalled RPC or already-admitted DB write from a prior service
- * generation can never write TokenOwnerSince rows, regress the cursor, or
- * trigger recovery callbacks after a restart.
+ * Advance the in-memory sync generation, clear the stopped latch, and detach
+ * any in-flight run. Called on ChainSyncService start alongside
+ * `bumpOwnerSetGeneration()` so a stalled RPC or already-admitted DB write
+ * from a prior service generation can never write TokenOwnerSince rows,
+ * regress the cursor, or trigger recovery callbacks after a restart.
  */
 export function resetOwnerSetSync(): void {
+  stopped = false
+  generation++
+  dbGeneration = null
+  dbGenerationPromise = null
+  inFlight = null
+}
+
+/**
+ * Immediately latch the OwnerSet sync into the stopped state and invalidate
+ * any in-flight generation so no new syncs or DB writes can start while
+ * ChainSyncService is shutting down.
+ */
+export function markOwnerSetSyncStopped(): void {
+  stopped = true
   generation++
   dbGeneration = null
   dbGenerationPromise = null
@@ -97,7 +143,7 @@ async function firstActionBlock(chainId: number): Promise<number | null> {
 export async function setCursor(block: number, expectedGen: number): Promise<void> {
   const blockBig = BigInt(block)
   const expectedGenBig = BigInt(expectedGen)
-  await prisma.$executeRaw`
+  const updated = Number(await prisma.$executeRaw`
     INSERT INTO "ChainData" ("key", "value", "createdAt", "updatedAt")
     SELECT ${SYNC_BLOCK_KEY}, jsonb_build_object('block', ${blockBig})::json, NOW(), NOW()
     WHERE EXISTS (
@@ -117,7 +163,18 @@ export async function setCursor(block: number, expectedGen: number): Promise<voi
           AND ("value"->>'gen')::bigint = ${expectedGenBig}
         FOR SHARE
       )
-  `
+  `)
+  if (updated === 0) {
+    const genRow = await prisma.chainData.findUnique({ where: { key: OWNER_SET_GEN_KEY } })
+    const rawGen = (genRow?.value as any)?.gen
+    const currentGen = (typeof rawGen === 'number' || typeof rawGen === 'bigint') ? Number(rawGen) : null
+    if (currentGen !== expectedGen) {
+      dbGeneration = null
+      throw new StaleGenerationError(
+        `OwnerSet DB generation fenced: expected ${expectedGen}, current ${currentGen ?? 'missing'}`,
+      )
+    }
+  }
 }
 
 /** Throws on a failure: the cursor stays and the next tick retries; recordOwnerSet is idempotent. */
@@ -127,14 +184,14 @@ export async function syncOwnerSetEvents(
   makeContract: (provider: any) => { filters: { OwnerSet(): any }; queryFilter(f: any, from: number, to: number): Promise<any[]> } =
     p => new Contract(CAW_NAMES_L2_ADDRESS, OWNER_SET_ABI as any, p) as any,
 ): Promise<void> {
-  if (!l2Provider) return
+  if (!l2Provider || stopped) return
   // If a prior tick is still in flight (e.g. a stalled RPC), await it rather
   // than returning immediately so ChainSyncService does not beat the loop's
   // heartbeat while no synchronization progress is being made.
   if (inFlight) return inFlight
 
   const myGen = generation
-  const isStale = () => myGen !== generation
+  const isStale = () => stopped || myGen !== generation
 
   const run = (async () => {
     const myDbGen = dbGeneration ?? (await bumpOwnerSetGeneration())
@@ -183,8 +240,8 @@ export async function syncOwnerSetEvents(
         )
       }
       if (isStale()) return
-      seen += events.length
       await setCursor(to, myDbGen)
+      seen += events.length
       cursor = to + 1
     }
     if (seen > 0) console.log(`[ChainSync:OwnerSet] Indexed ${seen} event(s) through block ${cursor - 1}`)
@@ -199,17 +256,11 @@ export async function syncOwnerSetEvents(
 }
 
 /**
- * What ChainSyncService runs each tick. It does not reject: a failed run is
- * logged and the next tick retries from the cursor.
- *
- * ChainSyncService beats a loop's heartbeat only when its task resolves, and
- * its watchdog restarts the whole service when a declared loop has not beaten
- * for its timeout. A task that rejects would therefore take the session/auth
- * loop and the others down with it every 4 minutes for as long as its RPC or
- * database trouble lasts, for a note that is only a display aid. L2Events
- * catches its own errors the same way. `onError` is for the caller's recovery
- * (ChainSyncService passes its provider rebuild, which acts on connection
- * errors only).
+ * What ChainSyncService runs each tick. Transient RPC/DB errors are logged and
+ * absorbed so the next tick retries from the cursor without triggering a full
+ * service restart; however, `StaleGenerationError` (another instance fenced our
+ * DB generation) is rethrown so the loop stops beating its heartbeat instead of
+ * silently idling forever.
  */
 export async function runOwnerSetSync(
   l2Provider: Parameters<typeof syncOwnerSetEvents>[0],
@@ -220,7 +271,11 @@ export async function runOwnerSetSync(
   try {
     await syncOwnerSetEvents(l2Provider, makeContract)
   } catch (err: any) {
-    if (myGen !== generation) return
+    if (stopped || myGen !== generation) return
+    if (err instanceof StaleGenerationError) {
+      console.error('[ChainSync:OwnerSet] Fenced by newer DB generation:', String(err.message).slice(0, 200))
+      throw err
+    }
     console.error('[ChainSync:OwnerSet] Sync failed, the next tick retries from the cursor:', String(err?.message ?? err).slice(0, 200))
     onError?.(err)
   }
