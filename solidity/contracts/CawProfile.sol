@@ -474,13 +474,13 @@ contract CawProfile is
   ///      when no LZ message will fire (lzDestId == 0 / mainnetLzId / empty queue).
   ///      Shared by withdrawTo + transferAndSync so the refund guard isn't
   ///      duplicated (duplication grows bytecode at runs=1 — EIP-170 headroom).
-  function _flushOwnersOrRefund(uint32 lzDestId, uint256 lzEthAmount, uint256 lzTokenAmount) internal {
+  function _flushOwnersOrRefund(uint32 lzDestId, uint256 lzEthAmount, uint256 lzTokenAmount, address extraOwner, uint32 extraTokenId) internal {
     if (lzDestId != 0 && lzDestId != mainnetLzId && updatesNeededForPeer(lzDestId) > 0) {
-      _updateNewOwners(lzDestId, lzEthAmount, lzTokenAmount);
+      _updateNewOwners(lzDestId, lzEthAmount, lzTokenAmount, extraOwner, extraTokenId);
     } else {
       // bypassLZ direct call still benefits from a flush (keeps L2 in step) and
       // costs only gas — no LZ ETH consumed; refund the unused ETH.
-      if (lzDestId == mainnetLzId) _updateNewOwners(lzDestId, 0, 0);
+      if (lzDestId == mainnetLzId) _updateNewOwners(lzDestId, 0, 0, address(0), 0);
       _refundUnusedLzEth(lzEthAmount);
     }
   }
@@ -760,7 +760,7 @@ contract CawProfile is
     CAW.transfer(recipient, raw);
     // Opportunistic owner-update flush + refund of unused LZ ETH on the no-op
     // branches (shared helper — see _flushOwnersOrRefund).
-    _flushOwnersOrRefund(lzDestId, lzEthAmount, lzTokenAmount);
+    _flushOwnersOrRefund(lzDestId, lzEthAmount, lzTokenAmount, address(0), 0);
     // Withdraw is observable via the ERC20 Transfer fired by CAW.transfer
     // above (from = address(this), to = recipient). No bespoke event
     // needed — see event-declarations comment near `Deposited`.
@@ -792,20 +792,14 @@ contract CawProfile is
   function transferAndSync(address to, uint256 tokenId, uint32 lzDestId, uint256 lzTokenAmount) external payable {
     address owner = ownerOf(tokenId);
     if (!(owner == msg.sender || isApprovedForAll(owner, msg.sender) || getApproved(tokenId) == msg.sender)) revert NotApproved();
+    uint256 endBefore = pendingTransferEnd[lzDestId];
     _transfer(owner, to, tokenId);
-    // _afterTokenTransfer queued this token onto every chosen-chain — flush the
-    // caller-specified destination via LZ. Mainnet bypassLZ is handled
-    // synchronously by _afterTokenTransfer itself, so callers can safely pass
-    // mainnetLzId here (this branch will be a no-op for mainnet because the
-    // pending-transfer queue for mainnet stays empty).
-    //
-    // REFUND GUARD (shared _flushOwnersOrRefund): only the LZ-firing branch
-    // consumes msg.value via lzSend. On the no-op branches (lzDestId == 0 /
-    // mainnetLzId / empty queue) the forwarded msg.value would otherwise be
-    // STRANDED — refund it. lzDestId is now caller-supplied (the marketplace
-    // passes the token's L2 eid), so a caller could pass mainnetLzId + ETH; the
-    // refund goes to tx.origin (the funding EOA), not the marketplace contract.
-    _flushOwnersOrRefund(lzDestId, msg.value, lzTokenAmount);
+    uint256 endAfter = pendingTransferEnd[lzDestId];
+    bool overflow;
+    unchecked {
+      overflow = endAfter > endBefore && endAfter - pendingTransferStart[lzDestId] > transferUpdateLimit;
+    }
+    _flushOwnersOrRefund(lzDestId, msg.value, lzTokenAmount, overflow ? to : address(0), overflow ? uint32(tokenId) : 0);
   }
 
   /**
@@ -816,7 +810,7 @@ contract CawProfile is
    */
   function syncTransfer(uint32 lzDestId, uint256 lzTokenAmount) external payable {
     if (updatesNeededForPeer(lzDestId) == 0) revert NoPending();
-    _updateNewOwners(lzDestId, msg.value, lzTokenAmount);
+    _updateNewOwners(lzDestId, msg.value, lzTokenAmount, address(0), 0);
   }
 
   // ============================================
@@ -850,9 +844,11 @@ contract CawProfile is
     //   - bypassLZ: mainnetLzId by construction (L1 co-deployment)
     uint32 srcEid = fromLZ ? _lzSrcEid : mainnetLzId;
     uint256 totalAmount;
-    for (uint256 i = 0; i < tokenIds.length; i++) {
+    uint256 len = tokenIds.length;
+    for (uint256 i; i < len; ) {
       withdrawable[tokenIds[i]] += amounts[i];
       totalAmount += amounts[i];
+      unchecked { ++i; }
     }
     // Per-peer debit. A forged setWithdrawable from a compromised LZ
     // pathway (or from a malicious peer added later via PathwayExpander)
@@ -873,18 +869,23 @@ contract CawProfile is
   // or via eth_getStorageAt. The ABI-getter was ~30 bytes; reclaimed for KYC refactor.
 
   function _afterTokenTransfer(address from, address to, uint256 tokenId, uint256 batchSize) internal virtual override {
+    if (from == to) return;
     uint32 token = uint32(tokenId);
     EnumerableSet.UintSet storage chainIds = chosenChainIds[token];
-    for (uint256 i = 0; i < chainIds.length(); i++) {
+    uint256 len = chainIds.length();
+    for (uint256 i; i < len; ) {
       uint32 chainId = uint32(chainIds.at(i));
       if (chainId == mainnetLzId) cawProfileLedger.setOwnerOf(token, to, uint64(block.number));
       else pendingTransfers[chainId][pendingTransferEnd[chainId]++] = token;
+      unchecked { ++i; }
     }
     if (from != address(0)) emit TransferPendingSync(token, from, to);
   }
 
   function updatesNeededForPeer(uint32 lzDestId) internal view returns (uint256) {
-    return Math.min(transferUpdateLimit, pendingTransferEnd[lzDestId] - pendingTransferStart[lzDestId]);
+    unchecked {
+      return Math.min(transferUpdateLimit, pendingTransferEnd[lzDestId] - pendingTransferStart[lzDestId]);
+    }
   }
 
   function pendingTransferUpdates(uint32 lzDestId, address newOwner, uint32 tokenId) external view returns (uint32[] memory, address[] memory, uint64[] memory) {
@@ -895,10 +896,13 @@ contract CawProfile is
     uint64[] memory stamps = new uint64[](updateCount + includeOwner);
     uint64 stamp = uint64(block.number);
 
-    for (uint256 i = 0; i < updateCount; i++) {
-      tokenIds[i] = pendingTransfers[lzDestId][pendingTransferStart[lzDestId] + i];
-      owners[i] = ownerOf(tokenIds[i]);
+    uint256 start = pendingTransferStart[lzDestId];
+    for (uint256 i; i < updateCount; ) {
+      uint32 tid = pendingTransfers[lzDestId][start + i];
+      tokenIds[i] = tid;
+      owners[i] = ownerOf(tid);
       stamps[i] = stamp;
+      unchecked { ++i; }
     }
 
     if (includeOwner == 1) {
@@ -918,13 +922,16 @@ contract CawProfile is
     uint64[] memory stamps = new uint64[](updateCount + includeOwner);
     uint64 stamp = uint64(block.number);
 
-    for (uint256 i = 0; i < updateCount; i++) {
-      tokenIds[i] = pendingTransfers[lzDestId][pendingTransferStart[lzDestId]];
-      delete pendingTransfers[lzDestId][pendingTransferStart[lzDestId]];
-      owners[i] = ownerOf(tokenIds[i]);
+    uint256 start = pendingTransferStart[lzDestId];
+    for (uint256 i; i < updateCount; ) {
+      uint32 tid = pendingTransfers[lzDestId][start];
+      delete pendingTransfers[lzDestId][start];
+      tokenIds[i] = tid;
+      owners[i] = ownerOf(tid);
       stamps[i] = stamp;
-      pendingTransferStart[lzDestId]++;
+      unchecked { ++start; ++i; }
     }
+    pendingTransferStart[lzDestId] = start;
 
     if (includeOwner == 1) {
       tokenIds[updateCount] = tokenId;
@@ -942,7 +949,7 @@ contract CawProfile is
   ///      can't write networkId=0 (no owner), so this slot stays at 0 forever
   ///      unless a future amendment adds a controlled path. Acceptable: the
   ///      updateOwners handler is the lowest-risk one in the system.
-  function _updateNewOwners(uint32 lzDestId, uint256 lzEthAmount, uint256 lzTokenAmount) internal {
+  function _updateNewOwners(uint32 lzDestId, uint256 lzEthAmount, uint256 lzTokenAmount, address extraOwner, uint32 extraTokenId) internal {
     // Sentinel 0 from peerWithMaxPendingTransfers means "no peers
     // configured" — nothing to flush.
     if (lzDestId == 0) return;
@@ -951,7 +958,7 @@ contract CawProfile is
     address[] memory owners;
     uint64[] memory stamps;
 
-    (tokenIds, owners, stamps) = extractPendingTransferUpdates(lzDestId, address(0), 0);
+    (tokenIds, owners, stamps) = extractPendingTransferUpdates(lzDestId, extraOwner, extraTokenId);
     if (tokenIds.length > 0) {
       if (lzDestId == mainnetLzId)
         cawProfileLedger.updateOwners(tokenIds, owners, stamps);
