@@ -39,7 +39,7 @@ ELASTICSEARCH_NODE=http://localhost:9200
 # ES_INDEX_PREFIX=your-instance-prefix
 ```
 
-Use a distinct index prefix when multiple independent CAW instances share the same Elasticsearch cluster. Verify the effective index names before performing maintenance.
+Use a distinct effective index prefix when multiple independent CAW instances share the same Elasticsearch cluster. Different configured prefixes can normalize to the same value. Verify the effective index names and ensure that they are not shared by independent instances before performing maintenance.
 
 The Elasticsearch command examples in this guide assume a local endpoint without authentication. Adapt the endpoint, TLS settings, and authentication to your deployment.
 
@@ -47,7 +47,7 @@ The Elasticsearch command examples in this guide assume a local endpoint without
 
 The Elasticsearch service initializes automatically when the CAW application starts and starts synchronization after successful initialization.
 
-If Elasticsearch is unavailable at application startup, the service retries the connection and can synchronize automatically after Elasticsearch becomes available, without requiring an application restart.
+If Elasticsearch is unavailable at application startup, the service retries the connection every 30 seconds, up to five retry attempts. If Elasticsearch becomes available during these retries, synchronization can start automatically without an application restart. If the retries are exhausted, restart the CAW application after confirming that Elasticsearch is available.
 
 Do not assume that a connection interruption after successful initialization will always trigger another full synchronization. After recovery, check the application logs and index contents. If data is missing, an administrator can request a manual synchronization.
 
@@ -59,7 +59,7 @@ Send an authenticated request to:
 POST /api/search/sync
 ```
 
-This endpoint requires an authenticated administrator session. Regular users and moderators are not authorized to trigger synchronization.
+This endpoint requires an authenticated administrator session via the CAW session cookie or the legacy `x-session-token` header. Regular users and moderators are not authorized to trigger synchronization. The endpoint returns HTTP 503 when the service reports Elasticsearch as unavailable.
 
 The synchronization runs in the background. A successful HTTP response does not by itself confirm that indexing has completed. Monitor the application logs for synchronization progress and errors, and verify the resulting indices.
 
@@ -71,7 +71,7 @@ The synchronization runs in the background. A successful HTTP response does not 
 2. **notifications**: Stores notifications with grouping keys
 3. **users**: Stores user profiles for search
 
-These are the logical index names. The actual index names depend on the configured `ES_INDEX_PREFIX`.
+These are the logical index names. The actual index names depend on the configured `ES_INDEX_PREFIX` after normalization. Different configured prefixes can normalize to the same value.
 
 Before querying, monitoring, or rebuilding indices, confirm the effective configuration of the target CAW instance and inspect the index names in Elasticsearch:
 
@@ -192,7 +192,7 @@ Before rebuilding:
 
 1. Verify that a usable PostgreSQL backup is available. PostgreSQL remains the source of truth.
 2. Confirm the Elasticsearch endpoint, PostgreSQL database, and effective `ES_INDEX_PREFIX` of the target CAW instance.
-3. List the indices and identify the exact caws, notifications, and users index names belonging to that instance.
+3. List the indices and identify the exact caws, notifications, and users index names belonging exclusively to that instance. Check the effective configuration of other instances sharing the cluster to rule out normalized prefix collisions. If exclusive ownership cannot be established, do not proceed with deletion.
 4. Stop the target CAW application and ensure no other process is writing to those indices. Other independent CAW instances using separate indices do not need to be stopped.
 
 ```bash
@@ -262,7 +262,7 @@ docker-compose -f docker-compose.elasticsearch.yml logs elasticsearch
 1. Check API logs for indexing errors
 2. Verify ES connection: `curl http://localhost:9200`
 3. Check the configured `ES_INDEX_PREFIX` and actual index names: `curl http://localhost:9200/_cat/indices?v`
-4. If Elasticsearch was unavailable at application startup, check whether initialization and automatic synchronization have completed after recovery.
+4. If Elasticsearch was unavailable at application startup, check whether initialization and automatic synchronization have completed after recovery. If the five startup retries have been exhausted, restart the CAW application after confirming Elasticsearch is available.
 5. If Elasticsearch recovered from an interruption during normal operation, check for missing indexed data rather than assuming that a full synchronization has occurred.
 6. If necessary, request manual synchronization through the administrator-only `POST /api/search/sync` endpoint.
 7. Monitor the background synchronization logs and verify the resulting index contents.
