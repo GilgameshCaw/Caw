@@ -19,6 +19,45 @@ contract StubURI_GB {
     function generate(string memory) external pure returns (string memory) { return ""; }
 }
 
+/// @dev Thin harness exposing CawProfile's internal gasBaseFor / gasLimitFor
+///      so tests execute lzReceive using the sender's actual configured budget
+///      (fails on base 250k / passes on candidate 800k).
+contract CawProfileGasHarness is CawProfile {
+    constructor(
+        address _cawToken,
+        address _uriGenerator,
+        address _buyAndBurn,
+        address _networkManager,
+        address _lzEndpoint,
+        uint32 _mainnetLzId,
+        address _uniswapV3Pool,
+        address _ledger,
+        address _minter,
+        address _pathwayExpander
+    )
+        CawProfile(
+            _cawToken,
+            _uriGenerator,
+            _buyAndBurn,
+            _networkManager,
+            _lzEndpoint,
+            _mainnetLzId,
+            _uniswapV3Pool,
+            _ledger,
+            _minter,
+            _pathwayExpander
+        )
+    {}
+
+    function exposedGasBaseFor(bytes4 selector) external view returns (uint128) {
+        return gasBaseFor[selector];
+    }
+
+    function exposedGasLimitFor(uint32 cawNetworkId, bytes4 selector, uint256 n) external view returns (uint128) {
+        return gasLimitFor(cawNetworkId, selector, n);
+    }
+}
+
 contract LzBundleGasBudgetTest is Test {
     uint32 constant L1_EID = 1;
     uint32 constant L2_EID = 2;
@@ -42,7 +81,7 @@ contract LzBundleGasBudgetTest is Test {
     function _deployCrossChain(bool withOracle) internal returns (
         CawNetworkManager nm,
         CawProfileLedger ledger,
-        CawProfile profile,
+        CawProfileGasHarness profile,
         MockLayerZeroEndpoint ep1,
         MockLayerZeroEndpoint ep2,
         CawCapOracle oracle,
@@ -84,7 +123,7 @@ contract LzBundleGasBudgetTest is Test {
         );
         require(address(ledger) == predictedLedger, "ledger mismatch");
 
-        profile = new CawProfile(
+        profile = new CawProfileGasHarness(
             address(cawToken),
             address(uriGen),
             address(bnb),
@@ -133,7 +172,7 @@ contract LzBundleGasBudgetTest is Test {
 
     // 0. Regression control: old 315_000 gas budget (250k + 65k*1) OOGs on 255-byte username
     function test_255ByteUsername_old315kBudget_revertsOOG() public {
-        (, CawProfileLedger ledger, CawProfile profile, , MockLayerZeroEndpoint ep2, , ) = _deployCrossChain(false);
+        (, CawProfileLedger ledger, CawProfileGasHarness profile, , MockLayerZeroEndpoint ep2, , ) = _deployCrossChain(false);
 
         uint32[] memory tids = new uint32[](1);
         address[] memory owners = new address[](1);
@@ -156,9 +195,10 @@ contract LzBundleGasBudgetTest is Test {
         assertFalse(ok, "Expected old 315,000 gas budget to OOG on 255-byte username");
     }
 
-    // 1. 255-byte username, no oracle push, n=1 (budget = 600_000 + 65_000 = 665_000)
-    function test_255ByteUsername_noOraclePush_succeedsWithin665kBudget() public {
-        (, CawProfileLedger ledger, CawProfile profile, , MockLayerZeroEndpoint ep2, , ) = _deployCrossChain(false);
+    // 1. Cold state, 255-byte username, no oracle push, n=1
+    //    Uses sender's actual gasLimitFor(1, _lzBundleSelector, 1) (800_000 + 65_000 = 865_000)
+    function test_255ByteUsername_noOraclePush_succeedsWithinProfileBudget() public {
+        (, CawProfileLedger ledger, CawProfileGasHarness profile, , MockLayerZeroEndpoint ep2, , ) = _deployCrossChain(false);
 
         uint32[] memory tids = new uint32[](1);
         address[] memory owners = new address[](1);
@@ -174,7 +214,10 @@ contract LzBundleGasBudgetTest is Test {
             nonce: 1
         });
 
-        uint256 budget = 665_000;
+        uint256 base = profile.exposedGasBaseFor(CawProfileLedger.lzDepositMintSession.selector);
+        uint256 budget = profile.exposedGasLimitFor(1, CawProfileLedger.lzDepositMintSession.selector, 1);
+        assertEq(budget, base + 65_000, "gasLimitFor mismatch");
+
         vm.prank(address(ep2));
         uint256 g0 = gasleft();
         (bool ok, ) = address(ledger).call{gas: budget}(
@@ -182,15 +225,19 @@ contract LzBundleGasBudgetTest is Test {
         );
         uint256 gasUsed = g0 - gasleft();
 
-        assertTrue(ok, "Expected lzReceive to succeed within 665,000 gas");
+        assertTrue(ok, "Expected lzReceive to succeed within CawProfile gasLimitFor budget");
+        assertEq(base, 800_000, "Expected _lzBundleSelector gasBaseFor == 800_000");
+        assertEq(budget, 865_000, "Expected n=1 budget == 865_000");
         assertEq(ledger.ownerOf(1), owners[0]);
+        emit log_named_uint("n=1 255B username (no oracle push) budget", budget);
         emit log_named_uint("n=1 255B username (no oracle push) gasUsed", gasUsed);
         emit log_named_uint("n=1 255B username (no oracle push) headroom", budget - gasUsed);
     }
 
-    // 2. Worst case: 255-byte username + live CawCapOracle push (cap + tip ratios), n=1 (budget = 665_000)
-    function test_255ByteUsername_withLiveOraclePush_succeedsWithin665kBudget() public {
-        (, CawProfileLedger ledger, CawProfile profile, , MockLayerZeroEndpoint ep2, CawCapOracle oracle, MockCawActionsCapTarget capTarget) = _deployCrossChain(true);
+    // 2. Worst case (cold state): 255-byte username + live CawCapOracle push (cap + tip ratios), n=1
+    //    Uses sender's actual gasLimitFor(1, _lzBundleSelector, 1) (865_000)
+    function test_255ByteUsername_withLiveOraclePush_succeedsWithinProfileBudget() public {
+        (, CawProfileLedger ledger, CawProfileGasHarness profile, , MockLayerZeroEndpoint ep2, CawCapOracle oracle, MockCawActionsCapTarget capTarget) = _deployCrossChain(true);
 
         uint256 now_ = block.timestamp;
         uint32 t0 = uint32(now_ - MIN_WINDOW_SECS - 60);
@@ -215,7 +262,8 @@ contract LzBundleGasBudgetTest is Test {
             nonce: 1
         });
 
-        uint256 budget = 665_000;
+        uint256 budget = profile.exposedGasLimitFor(1, CawProfileLedger.lzDepositMintSession.selector, 1);
+
         vm.prank(address(ep2));
         uint256 g0 = gasleft();
         (bool ok, ) = address(ledger).call{gas: budget}(
@@ -223,16 +271,18 @@ contract LzBundleGasBudgetTest is Test {
         );
         uint256 gasUsed = g0 - gasleft();
 
-        assertTrue(ok, "Expected worst-case lzReceive (255B + oracle push) to succeed within 665,000 gas");
+        assertTrue(ok, "Expected worst-case lzReceive (255B + oracle push) to succeed within CawProfile budget");
+        assertEq(budget, 865_000, "Expected n=1 budget == 865_000");
         assertEq(ledger.ownerOf(1), owners[0]);
         assertGt(capTarget.setRatioCallCount(), 0, "Expected real setCapRatio push during _lzReceive");
+        emit log_named_uint("WORST CASE (n=1, 255B + live oracle push) budget", budget);
         emit log_named_uint("WORST CASE (n=1, 255B + live oracle push) gasUsed", gasUsed);
-        emit log_named_uint("WORST CASE headroom vs 665,000 budget", budget - gasUsed);
+        emit log_named_uint("WORST CASE headroom vs 865,000 budget", budget - gasUsed);
     }
 
-    // 3. Pending transfer piggyback (n=2, budget = 600_000 + 65_000 * 2 = 730_000) + 255B + live oracle push
-    function test_255ByteUsername_withPendingTransfer_n2_succeedsWithin730kBudget() public {
-        (, CawProfileLedger ledger, CawProfile profile, , MockLayerZeroEndpoint ep2, , MockCawActionsCapTarget capTarget) = _deployCrossChain(true);
+    // 3. Pending transfer piggyback (n=2, budget = 800_000 + 65_000 * 2 = 930_000) + 255B + live oracle push
+    function test_255ByteUsername_withPendingTransfer_n2_succeedsWithinProfileBudget() public {
+        (, CawProfileLedger ledger, CawProfileGasHarness profile, , MockLayerZeroEndpoint ep2, , MockCawActionsCapTarget capTarget) = _deployCrossChain(true);
 
         uint256 now_ = block.timestamp;
         uint32 t0 = uint32(now_ - MIN_WINDOW_SECS - 60);
@@ -275,7 +325,8 @@ contract LzBundleGasBudgetTest is Test {
             nonce: 2
         });
 
-        uint256 budget = 730_000; // 600_000 + 65_000 * 2
+        uint256 budget = profile.exposedGasLimitFor(1, CawProfileLedger.lzDepositMintSession.selector, 2);
+
         vm.prank(address(ep2));
         uint256 g0 = gasleft();
         (bool ok, ) = address(ledger).call{gas: budget}(
@@ -283,18 +334,20 @@ contract LzBundleGasBudgetTest is Test {
         );
         uint256 gasUsed = g0 - gasleft();
 
-        assertTrue(ok, "Expected n=2 worst-case lzReceive to succeed within 730,000 gas");
+        assertTrue(ok, "Expected n=2 worst-case lzReceive to succeed within CawProfile budget");
+        assertEq(budget, 930_000, "Expected n=2 budget == 930_000");
         assertEq(ledger.ownerOf(99), owners[0]);
         assertEq(ledger.ownerOf(1), owners[1]);
         assertGt(capTarget.setRatioCallCount(), 0, "Expected real setCapRatio push during n=2 _lzReceive");
+        emit log_named_uint("n=2 WORST CASE (re-transfer + 255B + live oracle push) budget", budget);
         emit log_named_uint("n=2 WORST CASE (re-transfer + 255B + live oracle push) gasUsed", gasUsed);
-        emit log_named_uint("n=2 WORST CASE headroom vs 730,000 budget", budget - gasUsed);
+        emit log_named_uint("n=2 WORST CASE headroom vs 930,000 budget", budget - gasUsed);
     }
 
-    // 4. Max queue (transferUpdateLimit=50 re-transfers + 1 new mint = n=51, budget = 600_000 + 65_000 * 51 = 3_915_000)
+    // 4. Max queue (transferUpdateLimit=50 re-transfers + 1 new mint = n=51, budget = 800_000 + 65_000 * 51 = 4_115_000)
     //    + 255-byte username + live CawCapOracle push
-    function test_255ByteUsername_maxQueue50Transfers_n51_succeedsWithinBudget() public {
-        (, CawProfileLedger ledger, CawProfile profile, , MockLayerZeroEndpoint ep2, , MockCawActionsCapTarget capTarget) = _deployCrossChain(true);
+    function test_255ByteUsername_maxQueue50Transfers_n51_succeedsWithinProfileBudget() public {
+        (, CawProfileLedger ledger, CawProfileGasHarness profile, , MockLayerZeroEndpoint ep2, , MockCawActionsCapTarget capTarget) = _deployCrossChain(true);
 
         uint256 now_ = block.timestamp;
         uint32 t0 = uint32(now_ - MIN_WINDOW_SECS - 60);
@@ -341,7 +394,8 @@ contract LzBundleGasBudgetTest is Test {
             nonce: 2
         });
 
-        uint256 budget = 3_915_000; // 600_000 + 65_000 * 51
+        uint256 budget = profile.exposedGasLimitFor(1, CawProfileLedger.lzDepositMintSession.selector, 51);
+
         vm.prank(address(ep2));
         uint256 g0 = gasleft();
         (bool ok, ) = address(ledger).call{gas: budget}(
@@ -349,12 +403,14 @@ contract LzBundleGasBudgetTest is Test {
         );
         uint256 gasUsed = g0 - gasleft();
 
-        assertTrue(ok, "Expected n=51 max-queue worst-case lzReceive to succeed within 3,915,000 gas");
+        assertTrue(ok, "Expected n=51 max-queue lzReceive to succeed within CawProfile budget");
+        assertEq(budget, 4_115_000, "Expected n=51 budget == 4_115_000");
         assertEq(ledger.ownerOf(100), owners[0]);
         assertEq(ledger.ownerOf(149), owners[49]);
         assertEq(ledger.ownerOf(1), owners[50]);
         assertGt(capTarget.setRatioCallCount(), 0, "Expected real setCapRatio push during n=51 _lzReceive");
-        emit log_named_uint("n=51 MAX QUEUE WORST CASE (50 re-transfers + 255B + live oracle push) gasUsed", gasUsed);
-        emit log_named_uint("n=51 MAX QUEUE headroom vs 3,915,000 budget", budget - gasUsed);
+        emit log_named_uint("n=51 MAX QUEUE (50 re-transfers + 255B + live oracle push) budget", budget);
+        emit log_named_uint("n=51 MAX QUEUE (50 re-transfers + 255B + live oracle push) gasUsed", gasUsed);
+        emit log_named_uint("n=51 MAX QUEUE headroom vs 4,115,000 budget", budget - gasUsed);
     }
 }
