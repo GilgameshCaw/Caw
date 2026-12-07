@@ -47,7 +47,9 @@ The Elasticsearch command examples in this guide assume a local endpoint without
 
 The Elasticsearch service initializes automatically when the CAW application starts and starts synchronization after successful initialization.
 
-If Elasticsearch is unavailable at application startup, the service retries the connection every 30 seconds, up to five retry attempts. If Elasticsearch becomes available during these retries, synchronization can start automatically without an application restart. If the retries are exhausted, restart the CAW application after confirming that Elasticsearch is available.
+If Elasticsearch is unavailable at application startup, the CAW application retries the connection every 30 seconds. The retry limit is set to five, but attempts can overlap when Elasticsearch responds slowly. In testing, a sixth attempt started while earlier attempts were still pending. If a retry succeeds and index initialization completes, synchronization can start automatically. If retries stop while Elasticsearch is unavailable, restart the CAW application once Elasticsearch is available.
+
+If the connection recovers but synchronization does not start, check the CAW application logs for an index initialization error. An initialization failure can stop further connection retries before synchronization begins. Resolve the cause of the error, then restart the CAW application.
 
 Do not assume that a connection interruption after successful initialization will always trigger another full synchronization. After recovery, check the application logs and index contents. If data is missing, an administrator can request a manual synchronization.
 
