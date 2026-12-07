@@ -214,7 +214,7 @@ contract CawProfile is
     // generously future-proofed against EVM/LZ repricing on an immutable deploy
     // (and updateOwners couldn't use the override anyway: it sends with the
     // networkId=0 sentinel, whose override slot is unsettable).
-    gasBaseFor[_lzBundleSelector]                = 250_000;
+    gasBaseFor[_lzBundleSelector]                = 600_000;
     gasBaseFor[_updateOwnersSelector]            = 250_000;
     gasBaseFor[_allowFreeAuthSelector]           = 250_000;
     gasBaseFor[_setNetworkTipTargetSelector]     = 250_000;
