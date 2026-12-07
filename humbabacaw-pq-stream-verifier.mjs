@@ -1,12 +1,12 @@
 // Standalone offline acceptance experiment for GilgameshCaw/Caw #570.
-// Node 24: node --test docs/humbabacaw-pq-stream-verifier.mjs
+// Node 24: node --test humbabacaw-pq-stream-verifier.mjs
 // Synthetic keys and posts only. Not a CAW server, EIP-712 encoding, or deployment.
 import assert from 'node:assert/strict';
 import { generateKeyPairSync, sign, verify } from 'node:crypto';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { resolve } from 'node:path';
-import { readLabEnvelope } from './humbabacaw-pq-stream-budget.mjs';
+import { readLabEnvelope } from './docs/humbabacaw-pq-stream-budget.mjs';
 
 const SIG_BYTES = 3309;
 const SIG_CHARS = SIG_BYTES / 3 * 4;
