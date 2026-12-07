@@ -205,16 +205,17 @@ contract CawProfile is
     // allowFreeAuth / setNetworkTipTarget 80k bases had the same latent gap —
     // sized for the cheap sample-write (~35k), not the push.
     //
-    // Fix: every selector that carries the piggyback now budgets 250k base —
-    // the same value the lzDepositMintSession bundle has always used and which
-    // has covered the oracle push in production. Over-budgeting the lighter
-    // selectors is a non-issue: a gas budget is a ceiling, not a bill, and on L2
-    // at sub-gwei even ~500k gas is a fraction of a cent. This is why no
-    // per-selector recovery-override is needed on these paths — the flat 250k is
-    // generously future-proofed against EVM/LZ repricing on an immutable deploy
-    // (and updateOwners couldn't use the override anyway: it sends with the
-    // networkId=0 sentinel, whose override slot is unsettable).
-    gasBaseFor[_lzBundleSelector]                = 250_000;
+    // Fix: the three lightweight selectors keep a 250k base (covering the
+    // ~165k worst-case oracle push plus handler), while `_lzBundleSelector`
+    // uses an 800k base to absorb a max-length 255-byte username write, live
+    // oracle push, cold-state writes, and EndpointV2 executor overhead with
+    // headroom. Over-budgeting is a non-issue: a gas budget is a ceiling, not a
+    // bill, and on L2 at sub-gwei even ~800k gas is a fraction of a cent. This
+    // is why no per-selector recovery-override is needed on these paths — the
+    // base values are generously future-proofed against EVM/LZ repricing on an
+    // immutable deploy (and updateOwners couldn't use the override anyway: it
+    // sends with the networkId=0 sentinel, whose override slot is unsettable).
+    gasBaseFor[_lzBundleSelector]                = 800_000;
     gasBaseFor[_updateOwnersSelector]            = 250_000;
     gasBaseFor[_allowFreeAuthSelector]           = 250_000;
     gasBaseFor[_setNetworkTipTargetSelector]     = 250_000;
