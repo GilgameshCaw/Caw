@@ -15,6 +15,12 @@ interface ICawProfileForTipTargetPropagation {
   function broadcastTipTarget(uint32 networkId, uint32 lzDestId, uint256 lzTokenAmount) external payable;
 }
 
+/// @dev Narrow view interface for checking unwithdrawn accrued fees before
+///      releasing a retired feeAddress back to the open pool.
+interface ICawProfileAccruedFees {
+  function accruedFees(address feeAddress) external view returns (uint256);
+}
+
 struct CawNetwork {
   uint32 id;
   uint32 storageChainEid; // The L2 chain where this network's actions are processed
@@ -380,6 +386,10 @@ contract CawNetworkManager {
     // credit buyAndBurn twice per fee event; _withdrawFees then underflows
     // when subtracting protocolAmount from the already-zeroed slot → locked.
     require(feeAddress != buyAndBurnAddress, "Fee address is buyAndBurn");
+    address existingOwner = feeAddressOwner[feeAddress];
+    require(existingOwner == address(0) || existingOwner == msg.sender, "Fee address in use");
+    feeAddressOwner[feeAddress] = msg.sender;
+    feeAddressCount[feeAddress]++;
     require(tipCeilingWei <= MAX_TIP_TARGET_WEI, "tip ceiling above protocol cap");
     networks[nextNetworkId] = CawNetwork({
       id: nextNetworkId,
@@ -417,6 +427,12 @@ contract CawNetworkManager {
    */
   function changeOwner(uint32 networkId, address newOwner) public onlyNetworkOwnerNotOwnershipLocked(networkId) {
     require(newOwner != address(0), "Zero address");
+    address oldOwner = networks[networkId].ownerAddress;
+    if (newOwner != oldOwner) {
+      address feeAddr = networks[networkId].feeAddress;
+      require(feeAddressCount[feeAddr] == 1, "Shared fee address");
+      feeAddressOwner[feeAddr] = newOwner;
+    }
     networks[networkId].ownerAddress = newOwner;
   }
 
@@ -468,6 +484,12 @@ contract CawNetworkManager {
   // own authorized addresses get the exemption, so a self-sponsoring attacker
   // (who is not in this set) pays the normal fee.
   mapping(uint32 => mapping(address => bool)) private _authorizedSponsors;
+
+  // Per-feeAddress ownership & reference count (append-only after slot 9).
+  // Prevents another owner from pointing a dummy network at a victim's feeAddress
+  // and calling CawProfile.withdrawFeesFor(attackerNetId, 0) to sandwich-drain fees.
+  mapping(address => address) public feeAddressOwner;
+  mapping(address => uint256) public feeAddressCount;
 
   event AuthorizedSponsorSet(uint32 indexed networkId, address indexed sponsor, bool authorized);
 
@@ -548,7 +570,35 @@ contract CawNetworkManager {
     require(feeAddress != address(0), "Fee address required");
     // Audit fix H-1: mirror the buyAndBurn guard from createNetwork.
     require(feeAddress != buyAndBurnAddress, "Fee address is buyAndBurn");
-    networks[networkId].feeAddress = feeAddress;
+    address oldFeeAddress = networks[networkId].feeAddress;
+    if (feeAddress != oldFeeAddress) {
+      address targetOwner = feeAddressOwner[feeAddress];
+      require(targetOwner == address(0) || targetOwner == msg.sender, "Fee address in use");
+      if (--feeAddressCount[oldFeeAddress] == 0 && _canReleaseFeeAddress(oldFeeAddress)) {
+        delete feeAddressOwner[oldFeeAddress];
+      }
+      feeAddressOwner[feeAddress] = msg.sender;
+      feeAddressCount[feeAddress]++;
+      networks[networkId].feeAddress = feeAddress;
+    }
+  }
+
+  function _canReleaseFeeAddress(address feeAddr) internal view returns (bool) {
+    if (feeAddressCount[feeAddr] != 0) return false;
+    if (cawProfile == address(0)) return true;
+    try ICawProfileAccruedFees(cawProfile).accruedFees(feeAddr) returns (uint256 bal) {
+      return bal == 0;
+    } catch {
+      return false;
+    }
+  }
+
+  /// @notice Permissionlessly release a retired feeAddress once its accrued fee
+  ///         balance on CawProfile has been drained to zero.
+  function releaseUnusedFeeAddress(address feeAddr) external {
+    require(feeAddressOwner[feeAddr] != address(0), "Not bound");
+    require(_canReleaseFeeAddress(feeAddr), "Fee address in use or has accrued fees");
+    delete feeAddressOwner[feeAddr];
   }
 
   /**

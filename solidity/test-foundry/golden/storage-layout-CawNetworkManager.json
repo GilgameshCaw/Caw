@@ -82,5 +82,17 @@
     "slot": "9",
     "offset": 0,
     "type": "t_mapping(t_uint32,t_mapping(t_address,t_bool))"
+  },
+  {
+    "label": "feeAddressOwner",
+    "slot": "10",
+    "offset": 0,
+    "type": "t_mapping(t_address,t_address)"
+  },
+  {
+    "label": "feeAddressCount",
+    "slot": "11",
+    "offset": 0,
+    "type": "t_mapping(t_address,t_uint256)"
   }
 ]
