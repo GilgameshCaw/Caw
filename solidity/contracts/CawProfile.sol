@@ -792,20 +792,14 @@ contract CawProfile is
   function transferAndSync(address to, uint256 tokenId, uint32 lzDestId, uint256 lzTokenAmount) external payable {
     address owner = ownerOf(tokenId);
     if (!(owner == msg.sender || isApprovedForAll(owner, msg.sender) || getApproved(tokenId) == msg.sender)) revert NotApproved();
+    uint256 endBefore = pendingTransferEnd[lzDestId];
     _transfer(owner, to, tokenId);
-    // _afterTokenTransfer queued this token onto every chosen-chain — flush the
-    // caller-specified destination via LZ. Mainnet bypassLZ is handled
-    // synchronously by _afterTokenTransfer itself, so callers can safely pass
-    // mainnetLzId here (this branch will be a no-op for mainnet because the
-    // pending-transfer queue for mainnet stays empty).
-    //
-    // REFUND GUARD (shared _flushOwnersOrRefund): only the LZ-firing branch
-    // consumes msg.value via lzSend. On the no-op branches (lzDestId == 0 /
-    // mainnetLzId / empty queue) the forwarded msg.value would otherwise be
-    // STRANDED — refund it. lzDestId is now caller-supplied (the marketplace
-    // passes the token's L2 eid), so a caller could pass mainnetLzId + ETH; the
-    // refund goes to tx.origin (the funding EOA), not the marketplace contract.
-    _flushOwnersOrRefund(lzDestId, msg.value, lzTokenAmount, address(0), 0);
+    uint256 endAfter = pendingTransferEnd[lzDestId];
+    bool overflow;
+    unchecked {
+      overflow = endAfter > endBefore && endAfter - pendingTransferStart[lzDestId] > transferUpdateLimit;
+    }
+    _flushOwnersOrRefund(lzDestId, msg.value, lzTokenAmount, overflow ? to : address(0), overflow ? uint32(tokenId) : 0);
   }
 
   /**
@@ -875,6 +869,7 @@ contract CawProfile is
   // or via eth_getStorageAt. The ABI-getter was ~30 bytes; reclaimed for KYC refactor.
 
   function _afterTokenTransfer(address from, address to, uint256 tokenId, uint256 batchSize) internal virtual override {
+    if (from == to) return;
     uint32 token = uint32(tokenId);
     EnumerableSet.UintSet storage chainIds = chosenChainIds[token];
     uint256 len = chainIds.length();
