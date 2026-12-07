@@ -585,7 +585,7 @@ contract CawNetworkManager {
 
   function _canReleaseFeeAddress(address feeAddr) internal view returns (bool) {
     if (feeAddressCount[feeAddr] != 0) return false;
-    if (cawProfile == address(0)) return true;
+    if (cawProfile == address(0) || cawProfile.code.length == 0) return false;
     try ICawProfileAccruedFees(cawProfile).accruedFees(feeAddr) returns (uint256 bal) {
       return bal == 0;
     } catch {

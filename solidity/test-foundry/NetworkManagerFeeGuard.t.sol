@@ -105,7 +105,7 @@ contract NetworkManagerFeeGuardTest is Test {
         assertEq(networkManager.feeAddressCount(feeAddr), 2);
     }
 
-    function test_setFeeAddress_releasesOldAddressWhenCawProfileUnset() public {
+    function test_setFeeAddress_retainsOldAddressWhenCawProfileUnset_andReleasesAfterWiring() public {
         address ownerA = makeAddr("ownerA");
         address ownerB = makeAddr("ownerB");
         address newFee = makeAddr("newFee");
@@ -115,17 +115,79 @@ contract NetworkManagerFeeGuardTest is Test {
         networkManager.setFeeAddress(1, newFee);
         vm.stopPrank();
 
-        // With cawProfile == address(0), retiring feeAddr releases ownership immediately
+        // Fail-closed (F-1): with cawProfile == address(0), retiring feeAddr retains ownership
         assertEq(networkManager.feeAddressCount(feeAddr), 0);
-        assertEq(networkManager.feeAddressOwner(feeAddr), address(0));
+        assertEq(networkManager.feeAddressOwner(feeAddr), ownerA);
         assertEq(networkManager.feeAddressCount(newFee), 1);
         assertEq(networkManager.feeAddressOwner(newFee), ownerA);
 
-        // Another owner can now claim the released feeAddr
         vm.prank(ownerB);
+        vm.expectRevert("Fee address in use");
         networkManager.createNetwork("NetB", feeAddr, STORAGE_EID, 0, 0, 0, 0, 5e11);
+
+        vm.expectRevert("Fee address in use or has accrued fees");
+        networkManager.releaseUnusedFeeAddress(feeAddr);
+
+        // Once a real CawProfile (with 0 accruedFees) is wired, releaseUnusedFeeAddress succeeds
+        MintableCaw cawToken = new MintableCaw();
+        StubURI_FG uriGen = new StubURI_FG();
+        MockLayerZeroEndpoint lzL1 = new MockLayerZeroEndpoint(1);
+        MockLayerZeroEndpoint lzL2 = new MockLayerZeroEndpoint(STORAGE_EID);
+        uint64 nonce = vm.getNonce(address(this));
+        address predictedLedger = vm.computeCreateAddress(address(this), nonce);
+        address predictedProfile = vm.computeCreateAddress(address(this), nonce + 1);
+        CawProfileLedger ledger = new CawProfileLedger(
+            1, address(lzL2), address(0), predictedProfile, address(0xdead), address(0xcafe), true, address(this)
+        );
+        require(address(ledger) == predictedLedger, "ledger mismatch");
+        CawProfile realProfile = new CawProfile(
+            address(cawToken), address(uriGen), buyAndBurn, address(networkManager),
+            address(lzL1), 1, address(0), address(ledger), address(this), address(this)
+        );
+        require(address(realProfile) == predictedProfile, "profile mismatch");
+        networkManager.setCawProfile(address(realProfile));
+
+        assertEq(realProfile.accruedFees(feeAddr), 0);
+        networkManager.releaseUnusedFeeAddress(feeAddr);
+        assertEq(networkManager.feeAddressOwner(feeAddr), address(0));
+
+        // Another owner can now claim the released feeAddr (use L1_EID=1 matching realProfile's mainnetLzId)
+        vm.prank(ownerB);
+        networkManager.createNetwork("NetB", feeAddr, 1, 0, 0, 0, 0, 5e11);
         assertEq(networkManager.feeAddressOwner(feeAddr), ownerB);
         assertEq(networkManager.feeAddressCount(feeAddr), 1);
+    }
+
+    function test_setFeeAddress_retainsOldAddressWhenCawProfileIsEOA() public {
+        address eoaProfile = makeAddr("eoaProfile");
+        assertEq(eoaProfile.code.length, 0);
+
+        address ownerA = makeAddr("ownerA");
+        address ownerB = makeAddr("ownerB");
+        address newFee = makeAddr("newFee");
+
+        vm.prank(ownerA);
+        networkManager.createNetwork("NetA", feeAddr, STORAGE_EID, 0, 0, 0, 0, 5e11);
+
+        // Miswire cawProfile to a codeless EOA after network creation
+        networkManager.setCawProfile(eoaProfile);
+
+        // Fail-closed (F-3): setFeeAddress does not revert even when cawProfile is a codeless EOA
+        vm.prank(ownerA);
+        networkManager.setFeeAddress(1, newFee);
+
+        assertEq(networkManager.getNetwork(1).feeAddress, newFee);
+        assertEq(networkManager.feeAddressCount(feeAddr), 0);
+        assertEq(networkManager.feeAddressOwner(feeAddr), ownerA);
+        assertEq(networkManager.feeAddressCount(newFee), 1);
+        assertEq(networkManager.feeAddressOwner(newFee), ownerA);
+
+        vm.expectRevert("Fee address in use or has accrued fees");
+        networkManager.releaseUnusedFeeAddress(feeAddr);
+
+        vm.prank(ownerB);
+        vm.expectRevert("Fee address in use");
+        networkManager.createNetwork("NetB", feeAddr, STORAGE_EID, 0, 0, 0, 0, 5e11);
     }
 
     function test_setFeeAddress_selfAssignmentIsNoOp() public {
