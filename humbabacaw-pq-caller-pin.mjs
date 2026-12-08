@@ -1,0 +1,154 @@
+// Offline CAW PR #570 research. Run: node --test humbabacaw-pq-caller-pin.mjs
+// A local caller owns its pin separately from the receiver's SQLite file. Use
+// only the verified head returned by the in-process receiver, not a historical
+// receipt checkpoint or an untrusted remote response. CAS prevents overlapping
+// readbacks from overwriting the caller's newer view. Retry from the saved pin.
+// This does not protect a compromised/rolled-back caller file itself, implement
+// a network protocol, or attest to chain finality.
+import { DatabaseSync } from 'node:sqlite';
+import { acceptStream, initializeReceiver, readAcceptedStream } from './humbabacaw-pq-sqlite-receiver.mjs';
+import { Lab, makeCheckpoint, makeKeys, pq, signBytes, spki, wireSignature } from './humbabacaw-pq-batch.mjs';
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+import { spawnSync } from 'node:child_process';
+import { mkdtempSync, rmSync, statSync, linkSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const filename = fileURLToPath(import.meta.url);
+const snap = value => {
+  if (!value || !Number.isSafeInteger(value.count) || value.count < 0 ||
+      typeof value.digest !== 'string' || !/^[0-9a-f]{64}$/.test(value.digest)) {
+    throw new TypeError('invalid local checkpoint');
+  }
+  return { count: value.count, digest: value.digest };
+};
+function withDb(path, readOnly, operation, create = false) {
+  if (!create) statSync(path); // A missing pin is not an invitation to recreate it.
+  const db = new DatabaseSync(path, { readOnly });
+  try {
+    db.exec('PRAGMA busy_timeout=5000');
+    if (!readOnly) db.exec('PRAGMA synchronous=FULL');
+    return operation(db);
+  } finally { db.close(); }
+}
+function verifySeparate(a, b) {
+  const x = statSync(a), y = statSync(b);
+  if (x.dev === y.dev && x.ino === y.ino) throw new Error('caller pin must be stored separately');
+}
+export function initializeCallerPin(path, trustedAnchor) {
+  const pin = snap(trustedAnchor);
+  return withDb(path, false, db => {
+    db.exec('BEGIN IMMEDIATE');
+    try {
+      db.exec('CREATE TABLE IF NOT EXISTS caller_pin(id INTEGER PRIMARY KEY CHECK(id=1), count INTEGER NOT NULL, digest TEXT NOT NULL) STRICT');
+      db.prepare('INSERT INTO caller_pin VALUES(1, ?, ?)').run(pin.count, pin.digest);
+      db.exec('COMMIT');
+    } catch (e) { if (db.isTransaction) db.exec('ROLLBACK'); throw e; }
+  }, true);
+}
+function currentPin(db) {
+  return snap(db.prepare('SELECT count, digest FROM caller_pin WHERE id=1').get());
+}
+export function readCallerPin(path) { return withDb(path, true, currentPin); }
+function advance(path, expected, verified) {
+  const next = snap(verified);
+  if (next.count < expected.count ||
+      (next.count === expected.count && next.digest !== expected.digest)) {
+    throw new Error('verified head does not extend caller pin');
+  }
+  return withDb(path, false, db => {
+    const changed = db.prepare('UPDATE caller_pin SET count=?, digest=? WHERE id=1 AND count=? AND digest=?')
+      .run(next.count, next.digest, expected.count, expected.digest).changes;
+    if (changed !== 1) throw new Error('caller pin advanced during readback; retry with saved pin');
+    return next;
+  });
+}
+export async function readReceiptWithCallerPin(receiverPath, callerPath, source) {
+  verifySeparate(receiverPath, callerPath);
+  const expected = readCallerPin(callerPath);
+  const receipt = await readAcceptedStream(receiverPath, expected, source);
+  if (!receipt) return null;
+  return { receipt, callerPin: advance(callerPath, expected, receipt.verifiedHeadCheckpoint) };
+}
+
+if (process.argv[1] && resolve(process.argv[1]) === filename) {
+  if (process.argv[2] === '--read-caller-pin') {
+    console.log('CALLER_PIN ' + JSON.stringify(readCallerPin(process.argv[3])));
+  } else {
+    const clock = 1_800_000_000_000;
+    const fakeFixture = t => {
+      const dir = mkdtempSync(join(tmpdir(), 'humbaba-caller-pin-'));
+      t.after(() => rmSync(dir, { recursive: true, force: true }));
+      const receiver = join(dir, 'receiver.sqlite'), caller = join(dir, 'caller.sqlite');
+      const key = makeKeys(pq);
+      const genesis = {domain:'caller-pin-fixture', account:'synthetic', initialKey:spki(key.publicKey)};
+      const history = {genesis, records: []}, start = makeCheckpoint(history);
+      initializeReceiver(receiver, history, start);
+      initializeCallerPin(caller, start);
+      const signer = new Lab(genesis.domain, genesis.account, key.publicKey);
+      const wire = text => {
+        const {nonce} = signer.snapshot();
+        const entries = [{nonce,text}, {nonce:nonce+1,text:'鳥'}], expires = clock + 60_000;
+        const signature = signBytes(key.privateKey, signer.batchBytes(entries, expires));
+        signer.postBatch({entries, expires, signature}, clock);
+        return [Buffer.from(JSON.stringify({entries, expires, signature:wireSignature(signature)}))];
+      };
+      return {receiver, caller, start, wire, dir, history};
+    };
+    test('retains verified head across process restart without replacing the historical receipt', async t => {
+      const {receiver, caller, start, wire} = fakeFixture(t);
+      const a = wire('first'), b = wire('second');
+      const one = await acceptStream(receiver, start, a, clock);
+      const two = await acceptStream(receiver, one.checkpoint, b, clock + 1);
+      const {receipt, callerPin} = await readReceiptWithCallerPin(receiver, caller, a);
+      assert.deepEqual(receipt.checkpoint, one.checkpoint);
+      assert.deepEqual(callerPin, two.checkpoint);
+      const child = spawnSync(process.execPath, [filename, '--read-caller-pin', caller],
+        {encoding:'utf8', timeout:10000, env:{...process.env, NODE_TEST_CONTEXT:''}});
+      assert.equal(child.status, 0, child.stderr);
+      assert.equal(child.stdout.split('\n').find(line => line.startsWith('CALLER_PIN ')), 'CALLER_PIN ' + JSON.stringify(two.checkpoint));
+    });
+    test('independent caller handles do not overwrite a pin using an older verified view', async t => {
+      const {receiver, caller, start, wire} = fakeFixture(t);
+      const a = wire('first'), b = wire('second');
+      const one = await acceptStream(receiver, start, a, clock);
+      const stale = await readAcceptedStream(receiver, readCallerPin(caller), a);
+      const two = await acceptStream(receiver, one.checkpoint, b, clock + 1);
+      await readReceiptWithCallerPin(receiver, caller, b);
+      assert.throws(() => advance(caller, start, stale.verifiedHeadCheckpoint), /advanced/);
+      assert.deepEqual(readCallerPin(caller), two.checkpoint);
+    });
+    test('overlapping readbacks serialize updates and a retry sees the saved pin', async t => {
+      const {receiver, caller, start, wire} = fakeFixture(t);
+      const a = wire('first');
+      const one = await acceptStream(receiver, start, a, clock);
+      let enter, release;
+      const entered = new Promise(r => {enter = r;}), held = new Promise(r => {release = r;});
+      async function* delayed() { enter(); await held; yield* a; }
+      const wait = assert.rejects(readReceiptWithCallerPin(receiver, caller, delayed()), /caller pin advanced/);
+      await entered;
+      try { assert.deepEqual((await readReceiptWithCallerPin(receiver, caller, a)).callerPin, one.checkpoint); }
+      finally { release(); }
+      await wait;
+      assert.deepEqual((await readReceiptWithCallerPin(receiver, caller, a)).callerPin, one.checkpoint);
+    });
+    test('absent receipts, a receiver behind the caller, and aliased caller storage do not change the pin', async t => {
+      const {receiver, caller, start, wire, dir, history} = fakeFixture(t);
+      const a = wire('first');
+      assert.equal(await readReceiptWithCallerPin(receiver, caller, a), null);
+      assert.deepEqual(readCallerPin(caller), start);
+      const one = await acceptStream(receiver, start, a, clock);
+      await readReceiptWithCallerPin(receiver, caller, a);
+      const older = join(dir, 'earlier.sqlite');
+      initializeReceiver(older, history, start);
+      await assert.rejects(readReceiptWithCallerPin(older, caller, a), /truncated|checkpoint/);
+      const alias = join(dir, 'alias.sqlite');
+      linkSync(receiver, alias);
+      await assert.rejects(readReceiptWithCallerPin(receiver, alias, a), /stored separately/);
+      assert.throws(() => initializeCallerPin(caller, start), /UNIQUE/);
+      assert.deepEqual(readCallerPin(caller), one.checkpoint);
+    });
+  }
+}
