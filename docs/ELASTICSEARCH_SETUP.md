@@ -264,7 +264,7 @@ docker-compose -f docker-compose.elasticsearch.yml logs elasticsearch
 1. Check API logs for indexing errors
 2. Verify ES connection: `curl http://localhost:9200`
 3. Check the configured `ES_INDEX_PREFIX` and actual index names: `curl http://localhost:9200/_cat/indices?v`
-4. If Elasticsearch was unavailable at application startup, check whether initialization and automatic synchronization have completed after recovery. If the five startup retries have been exhausted, restart the CAW application after confirming Elasticsearch is available.
+4. If Elasticsearch was unavailable at application startup, check whether initialization and automatic synchronization have completed after recovery. If the startup retries have stopped, restart the CAW application after confirming Elasticsearch is available.
 5. If Elasticsearch recovered from an interruption during normal operation, check for missing indexed data rather than assuming that a full synchronization has occurred.
 6. If necessary, request manual synchronization through the administrator-only `POST /api/search/sync` endpoint.
 7. Monitor the background synchronization logs and verify the resulting index contents.
