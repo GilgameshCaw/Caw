@@ -289,6 +289,123 @@ export interface SponsorServiceOpts {
   maxLzFeeWei?: bigint
 }
 
+export interface BootstrapLzQuoteReader {
+  mainnetLzId(): Promise<bigint | number>
+  pendingTransferUpdates(
+    lzDestId: number,
+    newOwner: string,
+    newTokenId: number,
+  ): Promise<[Array<bigint | number>, string[], Array<bigint | number>]>
+  lzQuote(
+    cawNetworkId: number,
+    selector: string,
+    n: bigint,
+    payload: string,
+    lzDestId: number,
+    payInLzToken: boolean,
+  ): Promise<{ nativeFee?: bigint; [0]?: bigint }>
+}
+
+export interface BootstrapLzQuoteParams {
+  networkId: number
+  lzDestId: number
+  recipient: string
+  username: string
+  depositAmountCAW: bigint
+}
+
+export type BootstrapLzQuoteResult =
+  | { ok: true; paddedFee: bigint; nativeFee: bigint; bypassed: boolean; n: bigint }
+  | { ok: false; error: 'LZ_QUOTE_FAILED' | 'LZ_FEE_TOO_LARGE'; detail: string }
+
+export const LZ_BUNDLE_SELECTOR = dataSlice(
+  ethersId('lzDepositMintSession(uint32,uint32,uint256,string,address,uint64,uint256,uint64,uint32[],address[],uint64[])'),
+  0, 4,
+) as `0x${string}`
+
+/**
+ * Quote the native LayerZero fee for CawProfile.mintAndDeposit (no-session bundle).
+ *
+ * - Bypass-LZ path (`lzDestId === mainnetLzId`): returns `0n` without calling
+ *   `lzQuote` (matches `CawProfile.mintAndDeposit` and avoids `NoPeer` reverts
+ *   on single-chain deployments).
+ * - Cross-chain path: queries `pendingTransferUpdates(lzDestId, recipient, 0)` so
+ *   both the payload arrays and `n = BigInt(tokenIds.length)` (>= 1, up to 51)
+ *   match what `CawProfile.mintAndDeposit` actually sends, including the real
+ *   `username` byte length.
+ */
+export async function quoteBootstrapLzFee(
+  cawProfileReadOnly: BootstrapLzQuoteReader,
+  params: BootstrapLzQuoteParams,
+  maxLzFeeWei: bigint,
+): Promise<BootstrapLzQuoteResult> {
+  let paddedFee: bigint
+  let nativeFee = 0n
+  let n = 0n
+  const bypassed = false
+
+  try {
+    const mainnetLzId = Number(await cawProfileReadOnly.mainnetLzId())
+    if (params.lzDestId === mainnetLzId) {
+      return { ok: true, paddedFee: 0n, nativeFee: 0n, bypassed: true, n: 0n }
+    }
+
+    const [tokenIds, owners, stamps] = await cawProfileReadOnly.pendingTransferUpdates(
+      params.lzDestId,
+      params.recipient,
+      0,
+    )
+    n = BigInt(tokenIds.length)
+
+    const bundlePayload = AbiCoder.defaultAbiCoder().encode(
+      ['uint32', 'uint32', 'uint256', 'string', 'address', 'uint64', 'uint256', 'uint64', 'uint32[]', 'address[]', 'uint64[]'],
+      [
+        params.networkId,
+        0,
+        params.depositAmountCAW,
+        params.username,
+        '0x0000000000000000000000000000000000000000',
+        0,
+        0,
+        0,
+        tokenIds,
+        owners,
+        stamps,
+      ],
+    )
+    const bundlePayloadWithSelector = LZ_BUNDLE_SELECTOR + bundlePayload.slice(2)
+
+    const quote = await cawProfileReadOnly.lzQuote(
+      params.networkId,
+      LZ_BUNDLE_SELECTOR,
+      n,
+      bundlePayloadWithSelector,
+      params.lzDestId,
+      false,
+    )
+    nativeFee = quote.nativeFee ?? quote[0] ?? 0n
+    // 20% buffer to absorb fee drift between quote and inclusion.
+    // Excess ETH refunds to the user via setLzRefundTo (Minter H-1 fix).
+    paddedFee = (nativeFee * 120n) / 100n
+  } catch (e) {
+    return {
+      ok: false,
+      error: 'LZ_QUOTE_FAILED',
+      detail: `lzQuote call failed — cannot determine LayerZero fee: ${e}`,
+    }
+  }
+
+  if (paddedFee > maxLzFeeWei) {
+    return {
+      ok: false,
+      error: 'LZ_FEE_TOO_LARGE',
+      detail: `Quoted LZ fee (padded) ${paddedFee} exceeds SPONSOR_MAX_LZ_FEE_WEI (${maxLzFeeWei})`,
+    }
+  }
+
+  return { ok: true, paddedFee, nativeFee, bypassed, n }
+}
+
 export class SponsorService {
   private readonly provider: Provider
   private readonly wallet: Wallet
@@ -588,77 +705,41 @@ export class SponsorService {
       // ── Quote the native LayerZero fee and set tx.value ─────────────────
       //
       // mintAndDeposit takes the CROSS-CHAIN branch when lzDestId ≠ mainnetLzId
-      // (e.g. L1=Sepolia/40161, L2=Base Sepolia/40245). That branch calls
-      // lzSend → _payNative(nativeFee), which requires msg.value >= nativeFee.
-      // The FE sends lzTokenAmount=0 (ZRO-token path unused), so setting
-      // tx.value = lzTokenAmount = 0 causes NotEnoughNative. We must quote
-      // and attach the actual ETH fee.
-      //
-      // LZ refund routing: CawProfileMinter.mintAndDepositSponsored calls
-      // CawProfile.setLzRefundTo(payable(recipient)) BEFORE mintAndDeposit and
-      // resets to address(0) after (audit fix H-1, 2026-05-22). Any excess ETH
-      // therefore refunds to the USER, not the sponsor — so overpaying slightly
-      // via the 20% buffer is safe; the user receives the excess back.
-      //
-      // _bundleNoSession signature (CawProfile.sol line 422):
-      //   abi.encodeWithSelector(_lzBundleSelector, nid, tid, amt, uname,
-      //     address(0), 0, 0, 0, tids, owns, stmps)
-      // For a fresh mint there are no pending transfer updates (empty arrays),
-      // and newId is unknown pre-mint so we use 0 as placeholder. LZ fees
-      // depend on message byte-length not content, so placeholder values give
-      // the correct size.
-      const LZ_BUNDLE_SELECTOR = dataSlice(
-        ethersId('lzDepositMintSession(uint32,uint32,uint256,string,address,uint64,uint256,uint64,uint32[],address[],uint64[])'),
-        0, 4,
-      ) as `0x${string}`
-
-      // Encode _bundleNoSession with empty arrays (fresh mint, no pending
-      // transfer updates) and placeholder newId=0.
-      const bundlePayload = AbiCoder.defaultAbiCoder().encode(
-        // encodeWithSelector = selector + abi.encode(args); replicate that shape:
-        // We use low-level encode and prepend the selector to match the contract.
-        ['uint32', 'uint32', 'uint256', 'string', 'address', 'uint64', 'uint256', 'uint64', 'uint32[]', 'address[]', 'uint64[]'],
-        [params.networkId, 0, params.depositAmountCAW, '', '0x0000000000000000000000000000000000000000', 0, 0, 0, [], [], []],
+      // (e.g. L1=Sepolia/40161, L2=Base Sepolia/40245). On single-chain/bypassLZ
+      // deployments (lzDestId === mainnetLzId or 0), no LZ message is sent so
+      // paddedFee is 0n without calling lzQuote.
+      const cawProfileReadOnly = new Contract(
+        this.cawProfileAddress,
+        cawProfileAbi as any,
+        this.provider,
       )
-      // Prepend the 4-byte selector to match abi.encodeWithSelector output.
-      const bundlePayloadWithSelector = LZ_BUNDLE_SELECTOR + bundlePayload.slice(2)
-
-      let paddedFee: bigint
-      try {
-        const cawProfileReadOnly = new Contract(
-          this.cawProfileAddress,
-          cawProfileAbi as any,
-          this.provider,
-        )
-        const quote = await cawProfileReadOnly.lzQuote(
-          params.networkId,
-          LZ_BUNDLE_SELECTOR,
-          0n,  // n=0: no pending transfer-update entries for a fresh mint
-          bundlePayloadWithSelector,
-          params.lzDestId,
-          false, // _payInLzToken=false: pay in native ETH
-        )
-        const nativeFee: bigint = quote.nativeFee ?? quote[0]
-        // 20% buffer to absorb fee drift between quote and inclusion.
-        // Excess ETH refunds to the user via setLzRefundTo (Minter H-1 fix).
-        paddedFee = (nativeFee * 120n) / 100n
-        console.log(
-          `[sponsor:bootstrap] lzQuote nativeFee=${nativeFee} paddedFee=${paddedFee} ` +
-          `lzDestId=${params.lzDestId} networkId=${params.networkId}`,
-        )
-      } catch (e) {
+      const lzQuoteResult = await quoteBootstrapLzFee(
+        cawProfileReadOnly as unknown as BootstrapLzQuoteReader,
+        {
+          networkId: params.networkId,
+          lzDestId: params.lzDestId,
+          recipient: userEoaAddress,
+          username: params.username,
+          depositAmountCAW: params.depositAmountCAW,
+        },
+        this.maxLzFeeWei,
+      )
+      if (!lzQuoteResult.ok) {
         return {
-          error: 'LZ_QUOTE_FAILED',
-          detail: `lzQuote call failed — cannot determine LayerZero fee: ${e}`,
+          error: lzQuoteResult.error,
+          detail: lzQuoteResult.detail,
         }
       }
-
-      // Cap to prevent sponsor ETH drain via inflated fee quotes.
-      if (paddedFee > this.maxLzFeeWei) {
-        return {
-          error: 'LZ_FEE_TOO_LARGE',
-          detail: `Quoted LZ fee (padded) ${paddedFee} exceeds SPONSOR_MAX_LZ_FEE_WEI (${this.maxLzFeeWei})`,
-        }
+      const paddedFee = lzQuoteResult.paddedFee
+      if (lzQuoteResult.bypassed) {
+        console.log(
+          `[sponsor:bootstrap] bypassLZ (lzDestId=${params.lzDestId}) — paddedFee=0`,
+        )
+      } else {
+        console.log(
+          `[sponsor:bootstrap] lzQuote nativeFee=${lzQuoteResult.nativeFee} paddedFee=${paddedFee} ` +
+          `n=${lzQuoteResult.n} lzDestId=${params.lzDestId} networkId=${params.networkId}`,
+        )
       }
 
       // ── Quote the ETH-denominated network fees (sponsor pays these too) ──
