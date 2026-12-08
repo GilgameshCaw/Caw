@@ -292,6 +292,7 @@ contract CawNetworkManager {
   }
 
   function getAuthFee(uint32 networkId) public view returns (uint256) {
+    require(_networkExists(networkId), "Network does not exist");
     return networks[networkId].authFee;
   }
 
