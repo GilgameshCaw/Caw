@@ -68,6 +68,9 @@ export async function acceptStream(path, trustedPin, source, acceptedAt) {
 
 // Readback never grants a new authorization, even after the old expiry.
 // A result is unsigned local evidence, not a network receipt or finality.
+// The receipt checkpoint is historical. Retain the previously trusted pin
+// or advance it to verifiedHeadCheckpoint, not to the receipt checkpoint.
+// Both checkpoints come from the same read-only snapshot, not a second read.
 export async function readAcceptedStream(path, trustedPin, source) {
   const body = await readLabEnvelope('twoPostBatch', source);
   const fields = (value, names) => value !== null && typeof value === 'object' &&
@@ -91,8 +94,11 @@ export async function readAcceptedStream(path, trustedPin, source) {
       r.entries.every((e, i) => e.nonce === body.entries[i].nonce && e.text === body.entries[i].text));
     if (index < 0) return null;
     const sequence = index + 1;
+    const verifiedHeadCheckpoint = makeCheckpoint(history);
+    const checkpoint = sequence === verifiedHeadCheckpoint.count ? verifiedHeadCheckpoint :
+      makeCheckpoint({ genesis: history.genesis, records: history.records.slice(0, sequence) });
     return { sequence, acceptedAt: history.records[index].acceptedAt,
-      checkpoint: makeCheckpoint({ genesis: history.genesis, records: history.records.slice(0, sequence) }) };
+      checkpoint, verifiedHeadCheckpoint };
   } finally { db.close(); }
 }
 
@@ -109,12 +115,17 @@ if (process.argv[1] && resolve(process.argv[1]) === filename) {
       const path = join(dir, 'receiver.sqlite');
       const key = makeKeys(pq);
       const genesis = {domain:'sqlite-receiver-fixture', account:'sample', initialKey:spki(key.publicKey)};
-      const lab = new Lab(genesis.domain, genesis.account, key.publicKey);
       const history = { genesis, records: [] }, pin = makeCheckpoint(history);
       initializeReceiver(path, history, pin);
-      const encode = text => {
-        const entries = [{nonce:0,text}, {nonce:1,text:'สวัสดี'}], expires = clock + 60_000;
-        const signature = wireSignature(signBytes(key.privateKey, lab.batchBytes(entries, expires)));
+      const encode = (text, previousWire) => {
+        const signer = new Lab(genesis.domain, genesis.account, key.publicKey);
+        if (previousWire) {
+          const previous = JSON.parse(previousWire[0]);
+          signer.postBatch({ ...previous, signature:Buffer.from(previous.signature, 'base64url') }, clock);
+        }
+        const { nonce } = signer.snapshot();
+        const entries = [{nonce,text}, {nonce:nonce+1,text:'สวัสดี'}], expires = clock + 60_000;
+        const signature = wireSignature(signBytes(key.privateKey, signer.batchBytes(entries, expires)));
         return [Buffer.from(JSON.stringify({entries, expires, signature}))];
       };
       return { path, history, pin, encode };
@@ -161,10 +172,37 @@ if (process.argv[1] && resolve(process.argv[1]) === filename) {
       assert.equal(child.status, 0, child.stderr);
       const line = child.stdout.split('\n').find(value => value.includes('LAB_RECEIPT '));
       assert.ok(line, 'child must report the receipt');
-      assert.deepEqual(JSON.parse(line.slice(line.indexOf('LAB_RECEIPT ') + 12)), { sequence:1, acceptedAt:clock, checkpoint });
+      assert.deepEqual(JSON.parse(line.slice(line.indexOf('LAB_RECEIPT ') + 12)), { sequence:1, acceptedAt:clock, checkpoint, verifiedHeadCheckpoint:checkpoint });
       await assert.rejects(acceptStream(path, checkpoint, wire, clock + 60_001));
-      assert.deepEqual(await readAcceptedStream(path, checkpoint, wire), { sequence:1, acceptedAt:clock, checkpoint });
+      assert.deepEqual(await readAcceptedStream(path, checkpoint, wire), { sequence:1, acceptedAt:clock, checkpoint, verifiedHeadCheckpoint:checkpoint });
       assert.deepEqual(inspectReceiver(path, checkpoint).state.posts, ['committed', 'สวัสดี']);
+    });
+    test('historical receipts keep their original checkpoint without obscuring the newer verified head', async t => {
+      const { path, pin, encode } = fixture(t);
+      const firstWire = encode('first');
+      const first = await acceptStream(path, pin, firstWire, clock);
+      const secondWire = encode('second', firstWire);
+      const second = await acceptStream(path, first.checkpoint, secondWire, clock + 1);
+      assert.equal(second.checkpoint.count, first.checkpoint.count + 1);
+
+      const expected = { sequence:1, acceptedAt:clock, checkpoint:first.checkpoint,
+        verifiedHeadCheckpoint:second.checkpoint };
+      // The original receipt survives restart, even when the caller's pin
+      // already covers the second commit.
+      const child = spawnSync(process.execPath,
+        [filename, '--receipt-lab', path, JSON.stringify(second.checkpoint)],
+        { input:firstWire[0], encoding:'utf8', timeout:10000 });
+      assert.equal(child.status, 0, child.stderr);
+      const line = child.stdout.split('\n').find(value => value.includes('LAB_RECEIPT '));
+      assert.ok(line, 'child must report the receipt');
+      assert.deepEqual(JSON.parse(line.slice(line.indexOf('LAB_RECEIPT ') + 12)), expected);
+      assert.deepEqual(await readAcceptedStream(path, first.checkpoint, firstWire), expected);
+      assert.deepEqual(await readAcceptedStream(path, expected.verifiedHeadCheckpoint, secondWire), {
+        sequence:2, acceptedAt:clock + 1, checkpoint:second.checkpoint,
+        verifiedHeadCheckpoint:second.checkpoint
+      });
+      assert.deepEqual(inspectReceiver(path, expected.verifiedHeadCheckpoint), second);
+      assert.deepEqual(second.state.posts, ['first','สวัสดี','second','สวัสดี']);
     });
     test('a different valid signature or altered request cannot retrieve the receipt', async t => {
       const { path, pin, encode } = fixture(t);
