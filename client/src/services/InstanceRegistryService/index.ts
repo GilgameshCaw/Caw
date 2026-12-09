@@ -351,7 +351,7 @@ async function refreshPeers(
   // the cold scan hit RPC errors, keep it unset (cold) so the next tick
   // retries a full scan instead of switching to the cheap incremental path
   // over a truncated peer list.
-  if (!scanIncomplete && (isCold || safeHead > lastScannedBlock)) lastScannedBlock = safeHead
+  if (!scanIncomplete) lastScannedBlock = Math.max(lastScannedBlock, safeHead)
 
   const registered: any[] = []
   for (const log of regLogs) {

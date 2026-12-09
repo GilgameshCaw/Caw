@@ -45,6 +45,13 @@ describe('safeBlockHead', () => {
       expect(getL2Confirmations({ L2_CONFIRMATIONS: '0' })).to.equal(0)
       expect(getL2Confirmations({ L2_CONFIRMATIONS: '3' })).to.equal(3)
     })
+
+    it('falls back to defaults on invalid env overrides', () => {
+      expect(getL1Confirmations({ L1_CONFIRMATIONS: '' })).to.equal(DEFAULT_L1_CONFIRMATIONS)
+      expect(getL1Confirmations({ L1_CONFIRMATIONS: '-1' })).to.equal(DEFAULT_L1_CONFIRMATIONS)
+      expect(getL1Confirmations({ L1_CONFIRMATIONS: '1.5' })).to.equal(DEFAULT_L1_CONFIRMATIONS)
+      expect(getL2Confirmations({ L2_CONFIRMATIONS: 'NaN' })).to.equal(DEFAULT_L2_CONFIRMATIONS)
+    })
   })
 
   describe('computeSafeHead', () => {
