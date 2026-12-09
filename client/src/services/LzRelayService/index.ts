@@ -412,8 +412,8 @@ export const lzRelayService: Service = {
 // ============================================================================
 
 export const MIN_LZ_RECEIVE_GAS_LIMIT = 500_000n
-export const MAX_LZ_RECEIVE_GAS_LIMIT = 4_000_000n
-export const FALLBACK_LZ_RECEIVE_GAS_LIMIT = 3_500_000n
+export const MAX_LZ_RECEIVE_GAS_LIMIT = 5_000_000n
+export const FALLBACK_LZ_RECEIVE_GAS_LIMIT = 4_500_000n
 
 export async function resolveLzReceiveGasLimit(
   l2Endpoint: Contract,

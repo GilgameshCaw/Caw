@@ -91,7 +91,7 @@ function createMockL2Endpoint(opts: {
 }
 
 describe('LzRelayService gas limit, poll stall, and receiverL2 filter', () => {
-  it('uses dynamic estimateGas with +20% margin (3_000_000n for 2_500_000n bundle) instead of hardcoded 500_000', async () => {
+  it('uses dynamic estimateGas with +20% margin (3_000_000n for 2_500_000n and 4_260_000n for cold 3_550_000n bundle) instead of hardcoded 500_000', async () => {
     const pathway = makePathway()
     const packet = makePacket(1n)
     const packetMap = new Map([[makeMapKey(packet), packet]])
@@ -114,16 +114,32 @@ describe('LzRelayService gas limit, poll stall, and receiverL2 filter', () => {
     expect(mock.getLzReceiveCalls()).to.equal(1)
     expect(mock.getLastOverrides()?.gasLimit).to.equal(3_000_000n)
     expect(packetMap.size).to.equal(0)
+
+    // Cold-state bundle (~3.55M gas, +20% = 4.26M) passes through without cap truncation
+    const coldPacket = makePacket(1n)
+    const coldMap = new Map([[makeMapKey(coldPacket), coldPacket]])
+    const coldMock = createMockL2Endpoint({ estimateGas: async () => 3_550_000n })
+    await processPathway(
+      pathway as any,
+      {} as any,
+      coldMock.endpoint,
+      {} as any,
+      coldMap as any,
+      new Map(),
+      0,
+    )
+    expect(coldMock.getLzReceiveCalls()).to.equal(1)
+    expect(coldMock.getLastOverrides()?.gasLimit).to.equal(4_260_000n)
   })
 
-  it('clamps estimated gasLimit to [500_000n, 4_000_000n]', async () => {
+  it('clamps estimated gasLimit to [500_000n, 5_000_000n]', async () => {
     const pathway = makePathway()
 
-    // Upper clamp first so Base FAIL is a clear value mismatch (500_000 vs 4_000_000n):
-    // 3_600_000n * 1.2 = 4_320_000n -> clamped to 4_000_000n
+    // Upper clamp first so Base FAIL is a clear value mismatch (500_000 vs 5_000_000n):
+    // 4_500_000n * 1.2 = 5_400_000n -> clamped to 5_000_000n
     const highPacket = makePacket(1n)
     const highMap = new Map([[makeMapKey(highPacket), highPacket]])
-    const highMock = createMockL2Endpoint({ estimateGas: async () => 3_600_000n })
+    const highMock = createMockL2Endpoint({ estimateGas: async () => 4_500_000n })
     await processPathway(
       pathway as any,
       {} as any,
@@ -133,7 +149,7 @@ describe('LzRelayService gas limit, poll stall, and receiverL2 filter', () => {
       new Map(),
       0,
     )
-    expect(highMock.getLastOverrides()?.gasLimit).to.equal(4_000_000n)
+    expect(highMock.getLastOverrides()?.gasLimit).to.equal(5_000_000n)
 
     // Lower clamp: 200_000n * 1.2 = 240_000n -> clamped to 500_000n
     const lowPacket = makePacket(1n)
@@ -151,14 +167,14 @@ describe('LzRelayService gas limit, poll stall, and receiverL2 filter', () => {
     expect(lowMock.getLastOverrides()?.gasLimit).to.equal(500_000n)
   })
 
-  it('aborts without sending lzReceive when raw estimateGas exceeds MAX_LZ_RECEIVE_GAS_LIMIT (4_500_000n)', async () => {
+  it('aborts without sending lzReceive when raw estimateGas exceeds MAX_LZ_RECEIVE_GAS_LIMIT (5_500_000n)', async () => {
     const pathway = makePathway()
     const packet = makePacket(1n)
     const mapKey = makeMapKey(packet)
     const packetMap = new Map([[mapKey, packet]])
 
     const mock = createMockL2Endpoint({
-      estimateGas: async () => 4_500_000n,
+      estimateGas: async () => 5_500_000n,
     })
 
     await processPathway(
@@ -175,7 +191,7 @@ describe('LzRelayService gas limit, poll stall, and receiverL2 filter', () => {
     expect(packetMap.has(mapKey)).to.equal(true)
   })
 
-  it('falls back to FALLBACK_LZ_RECEIVE_GAS_LIMIT (3_500_000n) when estimateGas is undefined', async () => {
+  it('falls back to FALLBACK_LZ_RECEIVE_GAS_LIMIT (4_500_000n) when estimateGas is undefined', async () => {
     const pathway = makePathway()
     const packet = makePacket(1n)
     const packetMap = new Map([[makeMapKey(packet), packet]])
@@ -192,7 +208,7 @@ describe('LzRelayService gas limit, poll stall, and receiverL2 filter', () => {
     )
 
     expect(mock.getLzReceiveCalls()).to.equal(1)
-    expect(mock.getLastOverrides()?.gasLimit).to.equal(3_500_000n)
+    expect(mock.getLastOverrides()?.gasLimit).to.equal(4_500_000n)
     expect(packetMap.size).to.equal(0)
   })
 
