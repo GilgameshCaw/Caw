@@ -411,12 +411,42 @@ export const lzRelayService: Service = {
 // Per-pathway relay logic
 // ============================================================================
 
+export const MIN_LZ_RECEIVE_GAS_LIMIT = 500_000n
+export const MAX_LZ_RECEIVE_GAS_LIMIT = 4_000_000n
+export const FALLBACK_LZ_RECEIVE_GAS_LIMIT = 3_500_000n
+
+export async function resolveLzReceiveGasLimit(
+  l2Endpoint: Contract,
+  origin: { srcEid: number; sender: string; nonce: bigint },
+  receiver: string,
+  guidHex: string,
+  messageHex: string,
+): Promise<bigint> {
+  const estimateFn = (l2Endpoint.lzReceive as any)?.estimateGas
+  if (typeof estimateFn !== 'function') {
+    return FALLBACK_LZ_RECEIVE_GAS_LIMIT
+  }
+  const estimated = BigInt(
+    await estimateFn(origin, receiver, guidHex, messageHex, '0x'),
+  )
+  if (estimated > MAX_LZ_RECEIVE_GAS_LIMIT) {
+    throw new Error(
+      `estimated gas ${estimated} exceeds MAX_LZ_RECEIVE_GAS_LIMIT (${MAX_LZ_RECEIVE_GAS_LIMIT})`,
+    )
+  }
+  const withMargin = (estimated * 120n + 99n) / 100n
+  if (withMargin < MIN_LZ_RECEIVE_GAS_LIMIT) return MIN_LZ_RECEIVE_GAS_LIMIT
+  if (withMargin > MAX_LZ_RECEIVE_GAS_LIMIT) return MAX_LZ_RECEIVE_GAS_LIMIT
+  return withMargin
+}
+
 export function matchPathway(
   pathways: Pathway[],
   packet: Pick<ParsedPacket, 'senderAddress' | 'receiverAddress' | 'srcEid' | 'dstEid'>,
 ): Pathway | undefined {
   return pathways.find(p =>
     p.senderL1.toLowerCase() === packet.senderAddress.toLowerCase() &&
+    p.receiverL2.toLowerCase() === packet.receiverAddress.toLowerCase() &&
     p.srcEid === packet.srcEid &&
     p.dstEid === packet.dstEid,
   )
@@ -456,69 +486,67 @@ export async function runRelayPollCycle(deps: RelayPollCycleDeps): Promise<numbe
   let { lastScannedBlock } = deps
 
   const currentBlock = await l1Provider.getBlockNumber()
-  if (currentBlock <= lastScannedBlock) {
-    return lastScannedBlock
-  }
+  if (currentBlock > lastScannedBlock) {
+    const fromBlock = lastScannedBlock + 1
+    const toBlock = Math.min(currentBlock, fromBlock + maxBlocksPerPoll - 1)
 
-  const fromBlock = lastScannedBlock + 1
-  const toBlock = Math.min(currentBlock, fromBlock + maxBlocksPerPoll - 1)
+    // Scan L1 endpoint for PacketSent events in this window
+    const logs = await scanLogs(
+      l1Provider as JsonRpcProvider,
+      LZ_ENDPOINT_ADDRESS,
+      [PACKET_SENT_TOPIC],
+      fromBlock,
+      toBlock,
+    )
 
-  // Scan L1 endpoint for PacketSent events in this window
-  const logs = await scanLogs(
-    l1Provider as JsonRpcProvider,
-    LZ_ENDPOINT_ADDRESS,
-    [PACKET_SENT_TOPIC],
-    fromBlock,
-    toBlock,
-  )
-
-  if (logs.length > 0) {
-    console.log(`[LzRelay] Discovered ${logs.length} PacketSent log(s) from L1 block ${fromBlock}..${toBlock}`)
-  }
-
-  // Decode each log; keep only packets for our configured pathways
-  let newPackets = 0
-  for (const log of logs) {
-    let encodedPacketHex: string
-    try {
-      const iface = l1Endpoint.interface
-      const decoded = iface.parseLog({ topics: log.topics as string[], data: log.data })
-      if (!decoded) continue
-      encodedPacketHex = decoded.args[0] as string
-    } catch (decodeErr: any) {
-      console.warn(`[LzRelay] Failed to decode PacketSent log at block ${log.blockNumber}: ${decodeErr?.message}`)
-      continue
+    if (logs.length > 0) {
+      console.log(`[LzRelay] Discovered ${logs.length} PacketSent log(s) from L1 block ${fromBlock}..${toBlock}`)
     }
 
-    let blockTimestamp = Math.floor(Date.now() / 1000)
-    try {
-      const block = await l1Provider.getBlock(log.blockNumber)
-      if (block) blockTimestamp = Number(block.timestamp)
-    } catch {
-      // Non-fatal — grace period will be approximate
+    // Decode each log; keep only packets for our configured pathways
+    let newPackets = 0
+    for (const log of logs) {
+      let encodedPacketHex: string
+      try {
+        const iface = l1Endpoint.interface
+        const decoded = iface.parseLog({ topics: log.topics as string[], data: log.data })
+        if (!decoded) continue
+        encodedPacketHex = decoded.args[0] as string
+      } catch (decodeErr: any) {
+        console.warn(`[LzRelay] Failed to decode PacketSent log at block ${log.blockNumber}: ${decodeErr?.message}`)
+        continue
+      }
+
+      let blockTimestamp = Math.floor(Date.now() / 1000)
+      try {
+        const block = await l1Provider.getBlock(log.blockNumber)
+        if (block) blockTimestamp = Number(block.timestamp)
+      } catch {
+        // Non-fatal — grace period will be approximate
+      }
+
+      const packetBytes = getBytes(encodedPacketHex)
+      const packet = parsePacketBytes(packetBytes, log.blockNumber, blockTimestamp)
+      if (!packet) continue
+
+      // Filter to known pathways
+      const pathway = matchPathway(pathways, packet)
+      if (!pathway) continue
+
+      const mapKey = `${packet.srcEid}:${packet.sender32}:${packet.receiverAddress}:${packet.nonce}`
+      if (!packetMap.has(mapKey)) {
+        packetMap.set(mapKey, packet)
+        newPackets++
+      }
     }
 
-    const packetBytes = getBytes(encodedPacketHex)
-    const packet = parsePacketBytes(packetBytes, log.blockNumber, blockTimestamp)
-    if (!packet) continue
-
-    // Filter to known pathways
-    const pathway = matchPathway(pathways, packet)
-    if (!pathway) continue
-
-    const mapKey = `${packet.srcEid}:${packet.sender32}:${packet.receiverAddress}:${packet.nonce}`
-    if (!packetMap.has(mapKey)) {
-      packetMap.set(mapKey, packet)
-      newPackets++
+    if (newPackets > 0) {
+      console.log(`[LzRelay] Stored ${newPackets} new pathway-matched packet(s) (${packetMap.size} total in memory)`)
     }
-  }
 
-  if (newPackets > 0) {
-    console.log(`[LzRelay] Stored ${newPackets} new pathway-matched packet(s) (${packetMap.size} total in memory)`)
+    lastScannedBlock = toBlock
+    onStateSaved?.({ lastScannedBlock })
   }
-
-  lastScannedBlock = toBlock
-  onStateSaved?.({ lastScannedBlock })
 
   // Process each pathway: find next expected nonce, commit + execute in order.
   for (const pathway of pathways) {
@@ -662,13 +690,21 @@ export async function processPathway(
 
     console.log(`[LzRelay] ${pathway.label}: nonce ${nextNonce}: executing lzReceive...`)
     try {
+      const origin = { srcEid: pathway.srcEid, sender: sender32, nonce: nextNonce }
+      const gasLimit = await resolveLzReceiveGasLimit(
+        l2Endpoint,
+        origin,
+        receiver,
+        guidHex,
+        messageHex,
+      )
       const receiveTx = await l2Endpoint.lzReceive(
-        { srcEid: pathway.srcEid, sender: sender32, nonce: nextNonce },
+        origin,
         receiver,
         guidHex,
         messageHex,
         '0x', // extraData
-        { gasLimit: 500_000 },
+        { gasLimit },
       )
       const receiveReceipt = await receiveTx.wait()
       const gasUsed = receiveReceipt?.gasUsed?.toString() ?? 'unknown'
