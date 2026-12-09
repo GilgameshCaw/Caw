@@ -28,6 +28,7 @@ import { cawNetworkManagerAbi } from '../../abi/generated'
 import { NETWORK_MANAGER_ADDRESS } from '../../abi/addresses'
 import { isSafePublicUrl } from '../../api/util/ssrfGuard'
 import { getNetworkId } from '../../utils/networkId'
+import { computeSafeHead, getL1Confirmations } from '../../utils/safeBlockHead'
 
 async function isAcceptablePeerApiUrl(rawUrl: string): Promise<boolean> {
   if (typeof rawUrl !== 'string' || rawUrl.length === 0) return false
@@ -203,7 +204,7 @@ async function refreshPeers(
   const actSig = iface.getEvent('InstanceActivated')!.topicHash
   const networkIdTopic = '0x' + networkId.toString(16).padStart(64, '0')
 
-  const latestBlock = await provider.getBlockNumber()
+  const safeHead = computeSafeHead(await provider.getBlockNumber(), getL1Confirmations())
   const isCold = lastScannedBlock < 0
   // Use OR-of-topic-hashes to coalesce four event types into a single
   // getLogs call per range. The contract emits all four from
@@ -245,7 +246,7 @@ async function refreshPeers(
     // than caching a value this run couldn't actually establish.
     if (managerDeployBlock < 0) {
       try {
-        const resolved = await findContractDeployBlock(provider, clientManagerAddress, latestBlock)
+        const resolved = await findContractDeployBlock(provider, clientManagerAddress, safeHead)
         // A 0 return here is a live signal, not just "genuinely
         // undeployed": per @tentencaw's review, the caller can't actually
         // tell those apart. findContractDeployBlock's own re-check (see
@@ -280,7 +281,7 @@ async function refreshPeers(
     // chunk size; size it from the actual range so the ceiling can't
     // truncate the sparse history. stopOnEmptyWindow:false so a gap
     // between registration clusters doesn't bail the walk early.
-    const span = Math.max(0, latestBlock - managerDeployBlock)
+    const span = Math.max(0, safeHead - managerDeployBlock)
     const neededWindows = Math.ceil(span / 10_000) + 2
     // Spacing windows out (rather than firing eth_getLogs back-to-back as
     // fast as the RPC responds, measured at ~150ms apart) meaningfully
@@ -307,6 +308,7 @@ async function refreshPeers(
     // in-flight guard) rather than raising it alone.
     const allLogs = await scanLogsBackward(provider, clientManagerAddress, [allSigs], {
       fromBlock: managerDeployBlock,
+      toBlock: safeHead,
       stopOnEmptyWindow: false,
       maxWindows: neededWindows,
       delayMs: 50,
@@ -325,7 +327,7 @@ async function refreshPeers(
         else if (t0 === deactSig) deactLogs.push(log)
         else if (t0 === actSig)   actLogs.push(log)
     }
-  } else if (latestBlock > lastScannedBlock) {
+  } else if (safeHead > lastScannedBlock) {
     // Warm path: only scan blocks since last refresh. Cheap: 60s of
     // Sepolia is ~5 blocks, one getLogs call covers all four event
     // types via the topic OR filter.
@@ -333,7 +335,7 @@ async function refreshPeers(
       address: clientManagerAddress,
       topics: [allSigs],
       fromBlock: lastScannedBlock + 1,
-      toBlock: latestBlock,
+      toBlock: safeHead,
     })
     for (const log of incremental) {
       const t0 = (log.topics ?? [])[0]
@@ -349,7 +351,7 @@ async function refreshPeers(
   // the cold scan hit RPC errors, keep it unset (cold) so the next tick
   // retries a full scan instead of switching to the cheap incremental path
   // over a truncated peer list.
-  if (!scanIncomplete) lastScannedBlock = latestBlock
+  if (!scanIncomplete && (isCold || safeHead > lastScannedBlock)) lastScannedBlock = safeHead
 
   const registered: any[] = []
   for (const log of regLogs) {

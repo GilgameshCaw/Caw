@@ -31,6 +31,7 @@ import { makeJsonRpcProvider, getL1HttpRpcUrl, getL2HttpRpcUrl, redactRpcUrl } f
 import { CAW_NAMES_MINTER_ADDRESS, CAW_NAMES_L2_ADDRESS } from '../../abi/addresses'
 import { Service } from '../../Service'
 import { prisma } from '../../prismaClient'
+import { computeSafeHead, computeSafePollRange, getL1Confirmations, getL2Confirmations } from '../../utils/safeBlockHead'
 
 // ──────────────────────────────────────────────────────────────────────────────
 // ABI fragments — string form so we don't need to regenerate generated.ts
@@ -211,6 +212,7 @@ function makePollLoop(opts: {
   cpKey:       string
   startBlock:  number
   maxBlocks:   number
+  confirmations: number
   pollMs:      number
   heartbeat:   (name?: string) => void
   processEvents: (events: ethers.EventLog[]) => Promise<void>
@@ -223,9 +225,10 @@ function makePollLoop(opts: {
     if (!opts.alive()) return
     try {
       const current = await opts.provider.getBlockNumber()
-      if (current > lastBlock) {
-        const from = lastBlock + 1
-        const to   = Math.min(current, from + opts.maxBlocks - 1)
+      const range = computeSafePollRange(current, lastBlock, opts.confirmations, opts.maxBlocks)
+      if (range) {
+        const from = range.fromBlock
+        const to   = range.toBlock
 
         const allFilters = opts.contract.filters
         const eventNames = Object.keys(allFilters).filter(k => typeof allFilters[k] === 'function')
@@ -264,7 +267,8 @@ function makePollLoop(opts: {
       console.error(`[${opts.label}] Poll error:`, err?.message || err)
     } finally {
       if (!opts.alive()) return
-      const behind = lastBlock < (await opts.provider.getBlockNumber().catch(() => lastBlock))
+      const headNow = await opts.provider.getBlockNumber().catch(() => null)
+      const behind = headNow !== null && lastBlock < computeSafeHead(headNow, opts.confirmations)
       timer = setTimeout(poll, behind ? 250 : opts.pollMs)
     }
   }
@@ -311,9 +315,10 @@ export const sponsorRepayIndexerService: Service = {
         const l1Provider = makeJsonRpcProvider(l1RpcUrl, cfg.l1ChainId)
         const minterContract = new ethers.Contract(minterAddress, MINTER_ABI as any, l1Provider)
 
+        const l1Confirmations = getL1Confirmations()
         const l1CpKey = cpKey(String(cfg.l1ChainId), minterAddress)
         const currentL1 = await l1Provider.getBlockNumber().catch(() => 0)
-        const l1Start = await loadCheckpoint(redis, l1CpKey, cfg.l1StartBlock ?? currentL1)
+        const l1Start = await loadCheckpoint(redis, l1CpKey, cfg.l1StartBlock ?? computeSafeHead(currentL1, l1Confirmations))
 
         console.log(`[SponsorRepayIndexer:L1] Starting — minter=${minterAddress} chainId=${cfg.l1ChainId} fromBlock=${l1Start}`)
 
@@ -325,6 +330,7 @@ export const sponsorRepayIndexerService: Service = {
           cpKey:    l1CpKey,
           startBlock: l1Start,
           maxBlocks: cfg.maxBlocksPerPoll,
+          confirmations: l1Confirmations,
           pollMs:   cfg.pollIntervalMs,
           heartbeat: ctx.heartbeat,
           alive:    () => isAlive,
@@ -349,9 +355,10 @@ export const sponsorRepayIndexerService: Service = {
         const l2Provider = makeJsonRpcProvider(l2RpcUrl, cfg.l2ChainId)
         const ledgerContract = new ethers.Contract(ledgerAddress, LEDGER_ABI as any, l2Provider)
 
+        const l2Confirmations = getL2Confirmations()
         const l2CpKey = cpKey(String(cfg.l2ChainId), ledgerAddress)
         const currentL2 = await l2Provider.getBlockNumber().catch(() => 0)
-        const l2Start = await loadCheckpoint(redis, l2CpKey, cfg.l2StartBlock ?? currentL2)
+        const l2Start = await loadCheckpoint(redis, l2CpKey, cfg.l2StartBlock ?? computeSafeHead(currentL2, l2Confirmations))
 
         console.log(`[SponsorRepayIndexer:L2] Starting — ledger=${ledgerAddress} chainId=${cfg.l2ChainId} fromBlock=${l2Start}`)
 
@@ -363,6 +370,7 @@ export const sponsorRepayIndexerService: Service = {
           cpKey:    l2CpKey,
           startBlock: l2Start,
           maxBlocks: cfg.maxBlocksPerPoll,
+          confirmations: l2Confirmations,
           pollMs:   cfg.pollIntervalMs,
           heartbeat: ctx.heartbeat,
           alive:    () => isAlive,

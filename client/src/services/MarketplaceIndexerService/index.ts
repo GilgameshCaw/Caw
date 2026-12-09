@@ -7,6 +7,7 @@ import { Service } from '../../Service'
 import { prisma } from '../../prismaClient'
 import { CAW_NAME_MARKETPLACE_ADDRESS, CAW_NAMES_ADDRESS } from '../../abi/addresses'
 import { createNotificationWithGroup } from '../NotificationService'
+import { computeSafeHead, computeSafePollRange, getL1Confirmations } from '../../utils/safeBlockHead'
 
 const Config = z.object({
   l1RpcUrl:            z.string().optional(),
@@ -99,13 +100,15 @@ export const marketplaceIndexerService: Service = {
       let marketplace = new ethers.Contract(marketplaceAddress, MARKETPLACE_ABI, provider)
       let cawProfile = new ethers.Contract(cawProfileAddress, CAWNAME_TRANSFER_ABI, provider)
 
+      const confirmations = getL1Confirmations()
       // Track last processed block
       let lastBlock = await getLastProcessedBlock()
       if (lastBlock === 0) {
         // On first run, look back 10000 blocks to catch any existing listings
         const currentBlock = await provider.getBlockNumber()
-        lastBlock = Math.max(0, currentBlock - 10000)
-        console.log(`[MarketplaceIndexer] First run, scanning from block ${lastBlock} (current: ${currentBlock})`)
+        const safeHead = computeSafeHead(currentBlock, confirmations)
+        lastBlock = Math.max(0, safeHead - 10000)
+        console.log(`[MarketplaceIndexer] First run, scanning from block ${lastBlock} (safeHead: ${safeHead}, current: ${currentBlock})`)
       }
 
       // One-shot backfill: repair listings whose username was indexed before
@@ -158,10 +161,10 @@ export const marketplaceIndexerService: Service = {
         cawProfile = new ethers.Contract(cawProfileAddress, CAWNAME_TRANSFER_ABI, provider)
         try {
           const currentBlock = await provider.getBlockNumber()
-          if (currentBlock <= lastBlock) return
+          const range = computeSafePollRange(currentBlock, lastBlock, confirmations, 2000)
+          if (!range) return
 
-          const fromBlock = lastBlock + 1
-          const toBlock = Math.min(currentBlock, fromBlock + 2000) // Max 2000 blocks per poll
+          const { fromBlock, toBlock } = range
 
           console.log(`[MarketplaceIndexer] Polling blocks ${fromBlock}–${toBlock}`)
 
