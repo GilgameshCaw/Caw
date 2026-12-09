@@ -97,12 +97,11 @@ if (process.argv[1] && resolve(process.argv[1]) === filename) {
     } finally { process.disconnect(); }
   } else {
     const clock = 1_800_000_000_000;
-    const fakeFixture = t => {
+    const fakeFixture = (t, domain = 'caller-pin-fixture', key = makeKeys(pq)) => {
       const dir = mkdtempSync(join(tmpdir(), 'humbaba-caller-pin-'));
       t.after(() => rmSync(dir, { recursive: true, force: true }));
       const receiver = join(dir, 'receiver.sqlite'), caller = join(dir, 'caller.sqlite');
-      const key = makeKeys(pq);
-      const genesis = {domain:'caller-pin-fixture', account:'synthetic', initialKey:spki(key.publicKey)};
+      const genesis = {domain, account:'synthetic', initialKey:spki(key.publicKey)};
       const history = {genesis, records: []}, start = makeCheckpoint(history);
       initializeReceiver(receiver, history, start);
       initializeCallerPin(caller, start);
@@ -242,6 +241,23 @@ if (process.argv[1] && resolve(process.argv[1]) === filename) {
       assert.deepEqual(checked.callerPin,two);
       assert.deepEqual(readCallerPin(caller),two);
       assert.equal(hash(receiver),receiverHash);
+    });
+    test('separate synthetic domains retain independently verified receipts and pins', async t => {
+      const key = makeKeys(pq);
+      const a = fakeFixture(t, 'isolated-caw-post-a', key);
+      const b = fakeFixture(t, 'isolated-caw-post-b', key);
+      const aWire = a.wire('same fixture text'), bWire = b.wire('same fixture text');
+      const aHead = await acceptStream(a.receiver, a.start, aWire, clock);
+      const bHead = await acceptStream(b.receiver, b.start, bWire, clock);
+      assert.equal(aHead.checkpoint.count, bHead.checkpoint.count);
+      assert.notEqual(aHead.checkpoint.digest, bHead.checkpoint.digest);
+      assert.deepEqual((await readReceiptWithCallerPin(a.receiver, a.caller, aWire)).callerPin, aHead.checkpoint);
+      assert.deepEqual((await readReceiptWithCallerPin(b.receiver, b.caller, bWire)).callerPin, bHead.checkpoint);
+      const saved = [a.receiver, b.receiver, a.caller, b.caller].map(path => [path, readFileSync(path)]);
+      assert.equal(await readReceiptWithCallerPin(a.receiver, a.caller, bWire), null);
+      assert.equal(await readReceiptWithCallerPin(b.receiver, b.caller, aWire), null);
+      await assert.rejects(readReceiptWithCallerPin(b.receiver, a.caller, bWire), /checkpoint/);
+      for (const [path, bytes] of saved) assert.deepEqual(readFileSync(path), bytes);
     });
     test('absent receipts, a receiver behind the caller, and aliased caller storage do not change the pin', async t => {
       const {receiver, caller, start, wire, dir, history} = fakeFixture(t);
