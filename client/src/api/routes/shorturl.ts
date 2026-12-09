@@ -3,7 +3,10 @@ import { randomBytes } from 'crypto'
 import { prisma } from '../../prismaClient'
 import { publicUrl } from '../util/publicUrl'
 import { isSafePublicUrl } from '../util/ssrfGuard'
+import { readResponseTextPrefix } from '../util/boundedRead'
 import { requireAuth } from '../middleware/auth'
+
+const MAX_METADATA_HTML_BYTES = 1 * 1024 * 1024 // 1 MB
 
 const router = Router()
 
@@ -139,21 +142,25 @@ export async function extractMetadata(url: string): Promise<{
 
     const controller = new AbortController()
     const timeout = setTimeout(() => controller.abort(), 5000) // 5s timeout
+    let html: string
+    try {
+      const response = await fetch(url, {
+        signal: controller.signal,
+        headers: {
+          'User-Agent': 'Mozilla/5.0 (compatible; CAWBot/1.0)',
+          'Accept': 'text/html,application/xhtml+xml'
+        }
+      })
 
-    const response = await fetch(url, {
-      signal: controller.signal,
-      headers: {
-        'User-Agent': 'Mozilla/5.0 (compatible; CAWBot/1.0)',
-        'Accept': 'text/html,application/xhtml+xml'
+      if (!response.ok) {
+        response.body?.cancel().catch(() => {})
+        return {}
       }
-    })
-    clearTimeout(timeout)
 
-    if (!response.ok) {
-      return {}
+      html = await readResponseTextPrefix(response, MAX_METADATA_HTML_BYTES)
+    } finally {
+      clearTimeout(timeout)
     }
-
-    const html = await response.text()
 
     // Extract Open Graph tags
     const ogTitle = html.match(/<meta[^>]*property=["']og:title["'][^>]*content=["']([^"']+)["']/i)?.[1] ||
