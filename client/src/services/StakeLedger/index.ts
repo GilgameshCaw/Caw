@@ -117,10 +117,12 @@ export interface RuntimeState {
   // Cached cawOwnership[tokenId]. Loaded lazily — on first touch we read
   // from CawOwnershipCurrent (or assume 0n for never-seen tokens).
   ownership: Map<number, bigint>
-  // Block + log we've consumed up to. Used to skip already-processed
-  // actions on warm restart.
+  // Block + log + actionIndex we've consumed up to. Used to skip
+  // already-processed actions on warm restart without skipping later
+  // actions in the same multi-action ActionsProcessed log.
   lastBlock: bigint
   lastLogIndex: number
+  lastActionIndex?: number
   // Halts writes after a multiplier-checksum mismatch. Cleared by the
   // operator once they reseed.
   halted: boolean
@@ -168,6 +170,39 @@ export async function ensureBooted(): Promise<RuntimeState> {
       }
     }
 
+    let restoredLastActionIndex = -1
+    // Skip the >= 1_000_000_000 seed-block sentinel written by
+    // client/scripts/backfill-stake-ledger.ts (L362/L368).
+    if (persisted && persisted.lastLogIndex >= 0 && persisted.lastLogIndex < 1_000_000_000) {
+      const where = {
+        blockNumber: BigInt(persisted.lastBlock),
+        logIndex: persisted.lastLogIndex,
+      }
+      const ownModel = (prisma as any).cawOwnershipSnapshot
+      if (ownModel && typeof ownModel.findFirst === 'function') {
+        // Filter out deposit rows (actionIndex = null); PostgreSQL orders NULLS FIRST on DESC.
+        const lastOwn = await ownModel.findFirst({
+          where: { ...where, actionIndex: { not: null } },
+          orderBy: { actionIndex: 'desc' },
+          select: { actionIndex: true },
+        })
+        if (lastOwn && typeof lastOwn.actionIndex === 'number') {
+          restoredLastActionIndex = Math.max(restoredLastActionIndex, lastOwn.actionIndex)
+        }
+      }
+      const multModel = (prisma as any).rewardMultiplierSnapshot
+      if (multModel && typeof multModel.findFirst === 'function') {
+        const lastMult = await multModel.findFirst({
+          where,
+          orderBy: { actionIndex: 'desc' },
+          select: { actionIndex: true },
+        })
+        if (lastMult && typeof lastMult.actionIndex === 'number') {
+          restoredLastActionIndex = Math.max(restoredLastActionIndex, Math.floor(lastMult.actionIndex / 16))
+        }
+      }
+    }
+
     const next: RuntimeState = persisted
       ? {
           multiplier: BigInt(persisted.multiplier),
@@ -177,6 +212,7 @@ export async function ensureBooted(): Promise<RuntimeState> {
           ownership,
           lastBlock: BigInt(persisted.lastBlock),
           lastLogIndex: persisted.lastLogIndex,
+          lastActionIndex: restoredLastActionIndex,
           halted: false,
         }
       : {
@@ -187,6 +223,7 @@ export async function ensureBooted(): Promise<RuntimeState> {
           ownership,
           lastBlock: 0n,
           lastLogIndex: -1,
+          lastActionIndex: -1,
           halted: false,
         }
     state = next
@@ -244,10 +281,13 @@ export async function recordAction(
   if (s.halted) return null // Operator must reseed before we resume.
 
   // Skip already-processed actions on warm restart. ActionProcessor
-  // resumes from lastId; we resume from (lastBlock, lastLogIndex).
+  // resumes from lastId; we resume from (lastBlock, lastLogIndex, lastActionIndex).
   if (
     params.blockNumber < s.lastBlock ||
-    (params.blockNumber === s.lastBlock && params.logIndex <= s.lastLogIndex)
+    (params.blockNumber === s.lastBlock && params.logIndex < s.lastLogIndex) ||
+    (params.blockNumber === s.lastBlock &&
+      params.logIndex === s.lastLogIndex &&
+      params.actionIndex <= (s.lastActionIndex ?? -1))
   ) {
     return null
   }
@@ -464,7 +504,7 @@ export async function recordAction(
         // spendAndDistribute call; we split the row but recompute the
         // intermediate balance for accurate per-row final-balance.
         const balAfterRecipient = senderBalBefore - recipientPortion
-        const ownAfterRecipient = ownershipFromBalance(balAfterRecipient, s.multiplier)
+        const ownAfterRecipient = ownershipFromBalance(balAfterRecipient, localMultiplier)
         pushTouch(
           senderId,
           -recipientPortion,
@@ -613,6 +653,7 @@ export async function recordAction(
     s.totalCaw = localTotalCaw
     s.lastBlock = blockNumber
     s.lastLogIndex = logIndex
+    s.lastActionIndex = actionIndex
     for (const [tokenId, own] of stagedOwnership) {
       s.ownership.set(tokenId, own)
     }
