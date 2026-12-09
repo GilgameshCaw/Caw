@@ -29,6 +29,7 @@ import { prisma } from '../../prismaClient'
 import { CAW_NAMES_ADDRESS } from '../../abi/addresses'
 import { recordDeposit, applyDepositToMemory } from '../StakeLedger'
 import { getNetworkId } from '../../utils/networkId'
+import { computeSafeHead, computeSafePollRange, getL1Confirmations } from '../../utils/safeBlockHead'
 
 const Config = z.object({
   l1RpcUrl:          z.string().optional(),
@@ -103,6 +104,7 @@ export const depositWatcherService: Service = {
       let contract = new ethers.Contract(contractAddress, DEPOSITED_ABI, provider)
       console.log(`[DepositWatcher] Started — clientId=${CAW_CLIENT_ID}, contract=${contractAddress}, chainId=${cfg.chainId}, rpc=${redactRpcUrl(rpcUrl)}`)
 
+      const confirmations = getL1Confirmations()
       const cpKey = checkpointKey(cfg.chainId, contractAddress)
       let lastBlock: number
       const cp = await redis.get(cpKey)
@@ -117,8 +119,8 @@ export const depositWatcherService: Service = {
         // forward. Historical deposits are the backfill script's job
         // (scripts/backfill-l1-deposits.ts) — it walks from contract
         // genesis once, then this watcher takes over for the live tail.
-        lastBlock = await provider.getBlockNumber()
-        console.log(`[DepositWatcher] No checkpoint — starting from current head ${lastBlock}`)
+        lastBlock = computeSafeHead(await provider.getBlockNumber(), confirmations)
+        console.log(`[DepositWatcher] No checkpoint — starting from safe head ${lastBlock}`)
       }
 
       let behindAfterPoll = false
@@ -140,10 +142,10 @@ export const depositWatcherService: Service = {
         contract = new ethers.Contract(contractAddress, DEPOSITED_ABI, provider)
         try {
           const currentBlock = await provider.getBlockNumber()
-          if (currentBlock > lastBlock) {
-            const fromBlock = lastBlock + 1
-            const toBlock = Math.min(currentBlock, fromBlock + cfg.maxBlocksPerPoll - 1)
-            behindAfterPoll = toBlock < currentBlock
+          const range = computeSafePollRange(currentBlock, lastBlock, confirmations, cfg.maxBlocksPerPoll)
+          if (range) {
+            const { fromBlock, toBlock } = range
+            behindAfterPoll = range.behind
 
             // Filter by clientId at the RPC level — Deposited's first
             // indexed topic is cawClientId, so the RPC drops events

@@ -6,6 +6,7 @@ import { JsonRpcProvider, Contract, verifyTypedData, AbiCoder, dataSlice, id as 
 import { makeVerifiedJsonRpcProvider, getL1HttpRpcUrl, getL2HttpRpcUrl, getEthMainnetHttpRpcUrl, redactRpcUrl, isConnectionError } from '../../utils/rpcProvider'
 import { cawNetworkManagerAbi, cawProfileAbi } from '../../abi/generated'
 import { NETWORK_MANAGER_ADDRESS, CAW_NAMES_L2_ADDRESS, CAW_PAIR_ADDRESS, CAW_ADDRESS, CAW_NAMES_ADDRESS } from '../../abi/addresses'
+import { computeSafeHead, getL1Confirmations, getL2Confirmations } from '../../utils/safeBlockHead'
 
 // Mainnet token addresses for price fetching (distinct from testnet contract addresses)
 const MAINNET_CAW_ADDRESS = '0xf3b9569F82B18aEf890De263B84189bd33EBe452'
@@ -987,19 +988,20 @@ async function syncL2Events(): Promise<void> {
   // Determine starting block
   let fromBlock = await getLastSyncedL2Block()
   const latestBlock = await l2Provider.getBlockNumber()
+  const safeHead = computeSafeHead(latestBlock, getL2Confirmations())
 
   if (fromBlock === null) {
-    fromBlock = Math.max(0, latestBlock - L2_EVENT_BOOTSTRAP_LOOKBACK)
+    fromBlock = Math.max(0, safeHead - L2_EVENT_BOOTSTRAP_LOOKBACK)
     console.log(`[ChainSync:L2Events] Bootstrapping from block ${fromBlock}`)
   }
 
-  if (fromBlock >= latestBlock) return
+  if (fromBlock >= safeHead) return
 
   // Scan in chunks — public RPCs often reject getLogs with ranges > 2-5k blocks
   let cursor = fromBlock + 1
   let totalEvents = 0
-  while (cursor <= latestBlock) {
-    const toBlock = Math.min(cursor + L2_EVENT_CHUNK_SIZE - 1, latestBlock)
+  while (cursor <= safeHead) {
+    const toBlock = Math.min(cursor + L2_EVENT_CHUNK_SIZE - 1, safeHead)
 
     try {
       // Sequential to avoid ethers' RPC batching — see MarketplaceIndexer
@@ -1040,7 +1042,7 @@ async function syncL2Events(): Promise<void> {
   }
 
   if (totalEvents > 0) {
-    console.log(`[ChainSync:L2Events] Indexed ${totalEvents} events through block ${latestBlock}`)
+    console.log(`[ChainSync:L2Events] Indexed ${totalEvents} events through block ${safeHead}`)
   }
 }
 
@@ -1205,19 +1207,20 @@ async function syncL1FeeEvents(): Promise<void> {
 
   let fromBlock = await getLastSyncedL1FeeBlock()
   const latestBlock = await l1Provider.getBlockNumber()
+  const safeHead = computeSafeHead(latestBlock, getL1Confirmations())
 
   if (fromBlock === null) {
-    fromBlock = Math.max(0, latestBlock - L1_FEE_EVENT_BOOTSTRAP_LOOKBACK)
+    fromBlock = Math.max(0, safeHead - L1_FEE_EVENT_BOOTSTRAP_LOOKBACK)
     console.log(`[ChainSync:L1FeeEvents] Bootstrapping from block ${fromBlock}`)
   }
 
-  if (fromBlock >= latestBlock) return
+  if (fromBlock >= safeHead) return
 
   let cursor = fromBlock + 1
   let totalEvents = 0
 
-  while (cursor <= latestBlock) {
-    const toBlock = Math.min(cursor + L1_FEE_EVENT_CHUNK_SIZE - 1, latestBlock)
+  while (cursor <= safeHead) {
+    const toBlock = Math.min(cursor + L1_FEE_EVENT_CHUNK_SIZE - 1, safeHead)
 
     try {
       const networkCreated  = await contract.queryFilter(contract.filters.NetworkCreated(), cursor, toBlock)
@@ -1270,7 +1273,7 @@ async function syncL1FeeEvents(): Promise<void> {
   }
 
   if (totalEvents > 0) {
-    console.log(`[ChainSync:L1FeeEvents] Indexed ${totalEvents} fee events through block ${latestBlock}`)
+    console.log(`[ChainSync:L1FeeEvents] Indexed ${totalEvents} fee events through block ${safeHead}`)
   }
 }
 

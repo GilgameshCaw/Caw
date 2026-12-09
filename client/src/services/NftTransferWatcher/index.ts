@@ -17,6 +17,7 @@ import { CAW_NAMES_ADDRESS } from '../../abi/addresses'
 import { findOrCreateUser, StaleTokenError } from '../UserService'
 import { pruneTokenIdFromAllSessions } from '../../api/sessionStore'
 import dmWebSocketService from '../DmService/websocket'
+import { computeSafeHead, computeSafePollRange, getL1Confirmations } from '../../utils/safeBlockHead'
 
 const Config = z.object({
   l1RpcUrl:            z.string().optional(),
@@ -277,6 +278,7 @@ export const nftTransferWatcherService: Service = {
       let contract = new ethers.Contract(contractAddress, TRANSFER_ABI, provider)
       console.log(`[NftTransferWatcher] Started — contract=${contractAddress}, chainId=${expectedL1ChainId}, rpc=${redactRpcUrl(rpcUrl)}`)
 
+      const confirmations = getL1Confirmations()
       // Resolve start block from checkpoint, then configured startBlock, then
       // current head (never scan from 0 — blockchain-wide scans are never
       // what you want for this use case).
@@ -290,8 +292,8 @@ export const nftTransferWatcherService: Service = {
         lastBlock = cfg.startBlock
         console.log(`[NftTransferWatcher] No checkpoint — starting from configured startBlock ${lastBlock}`)
       } else {
-        lastBlock = await provider.getBlockNumber()
-        console.log(`[NftTransferWatcher] No checkpoint — starting from current head ${lastBlock}`)
+        lastBlock = computeSafeHead(await provider.getBlockNumber(), confirmations)
+        console.log(`[NftTransferWatcher] No checkpoint — starting from safe head ${lastBlock}`)
       }
 
       // Set true at the end of a poll if more blocks remain right now (we hit
@@ -325,10 +327,10 @@ export const nftTransferWatcherService: Service = {
         contract = new ethers.Contract(contractAddress, TRANSFER_ABI, provider)
         try {
           const currentBlock = await provider.getBlockNumber()
-          if (currentBlock > lastBlock) {
-            const fromBlock = lastBlock + 1
-            const toBlock = Math.min(currentBlock, fromBlock + cfg.maxBlocksPerPoll - 1)
-            behindAfterPoll = toBlock < currentBlock
+          const range = computeSafePollRange(currentBlock, lastBlock, confirmations, cfg.maxBlocksPerPoll)
+          if (range) {
+            const { fromBlock, toBlock } = range
+            behindAfterPoll = range.behind
 
             const events = await contract.queryFilter(
               contract.filters.Transfer(),
