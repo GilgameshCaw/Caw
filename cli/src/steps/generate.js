@@ -109,6 +109,7 @@ export async function generateConfig(nodeType, config, installDir) {
  * matching contract addresses out of deployments.ts, and write a per-install
  * addresses.ts. The rest of the codebase imports singular constants from
  * addresses.ts and stays multi-chain-unaware.
+ * Returns false after logging why generation was skipped, or true after writing.
  */
 export async function writeAddressesForNetwork(config, clientDir) {
   const env = config.network || 'testnet'
@@ -116,7 +117,7 @@ export async function writeAddressesForNetwork(config, clientDir) {
   const l1RpcUrl = config.l1RpcUrlHttp || config.l1RpcUrl
   if (!l1RpcUrl) {
     console.log(dim('  Skipping addresses.ts (no L1 RPC) — fill in client/src/abi/addresses.ts manually.'))
-    return
+    return false
   }
 
   // Dynamic imports so the CLI doesn't hard-require ethers up front for
@@ -145,7 +146,7 @@ export async function writeAddressesForNetwork(config, clientDir) {
   const cnmAddr = envBlock.L1?.CawNetworkManager
   if (!cnmAddr) {
     console.log(dim(`  Skipping addresses.ts (no CawNetworkManager in deployments[${env}].L1).`))
-    return
+    return false
   }
   // makeProvider injects the API Key Secret (Basic Auth) + disables network
   // background-polling — same as every other CLI L1 read. A bare provider
@@ -162,14 +163,14 @@ export async function writeAddressesForNetwork(config, clientDir) {
   } catch (e) {
     console.log(dim(`  Couldn't read storageChainEid for Network ${networkId} from L1: ${e.message?.slice(0, 80)}`))
     console.log(dim('  Skipping addresses.ts — verify the Network exists on-chain and rerun.'))
-    return
+    return false
   } finally {
     provider.destroy?.()
   }
   const chainKey = chainKeyForEid(env, eid)
   if (!chainKey) {
     console.log(dim(`  Network ${networkId} reports storage eid ${eid}, no matching chain in deployments[${env}].`))
-    return
+    return false
   }
 
   const l1 = envBlock.L1 || {}
@@ -279,6 +280,7 @@ export async function writeAddressesForNetwork(config, clientDir) {
   } catch (e) {
     console.log(warn(`  Could not append sponsor addresses to .env: ${e.message}`))
   }
+  return true
 }
 
 /**
