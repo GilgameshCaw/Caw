@@ -25,6 +25,8 @@ contract L2LedgerSessionHandler is Test {
     mapping(address => uint256) public sessionLimitByOwner;
     mapping(address => uint64) public sessionExpiryByOwner;
     mapping(address => bool) public sessionRevokedByOwner;
+    uint256 public effectiveExpiredChecks;
+    bool public expiredSessionMisbehaved;
 
     constructor(
         CawProfileLedger _ledger,
@@ -117,7 +119,7 @@ contract L2LedgerSessionHandler is Test {
 
     function registerWalletSession(uint256 ownerSeed, uint64 duration, uint256 limit) external {
         address owner = _owner(ownerSeed);
-        duration = uint64(bound(duration, 60, 7 days));
+        duration = uint64(bound(duration, 60, 2 days));
         limit = bound(limit, 1 ether, 100_000 ether);
         uint64 expiry = uint64(block.timestamp + duration);
 
@@ -152,10 +154,38 @@ contract L2LedgerSessionHandler is Test {
     }
 
     function warpAndRoll(uint64 dt) external {
-        dt = uint64(bound(dt, 1, 2 days));
+        dt = uint64(bound(dt, 1 hours, 3 days));
         vm.warp(block.timestamp + dt);
         vm.roll(block.number + 1);
+        _verifyExpiredSessions();
         successCount[msg.sig]++;
+    }
+
+    function checkExpiredSession(uint256 ownerSeed) external {
+        address o = _owner(ownerSeed);
+        uint64 expectedExpiry = sessionExpiryByOwner[o];
+        if (expectedExpiry == 0 || sessionRevokedByOwner[o]) return;
+        if (block.timestamp < expectedExpiry) {
+            vm.warp(expectedExpiry);
+            vm.roll(block.number + 1);
+        }
+        _verifyExpiredSessions();
+        successCount[msg.sig]++;
+    }
+
+    function _verifyExpiredSessions() internal {
+        for (uint256 i = 0; i < owners.length; i++) {
+            address o = owners[i];
+            uint64 expectedExpiry = sessionExpiryByOwner[o];
+            if (expectedExpiry > 0 && !sessionRevokedByOwner[o] && block.timestamp >= expectedExpiry) {
+                CawProfileLedger.StoredSession memory s = ledger.validSession(o, SESSION_KEY);
+                // Record state must retain stored expiry, and runtime expiry check (block.timestamp >= s.expiry) must reject it
+                if (s.expiry != expectedExpiry || s.expiry > block.timestamp) {
+                    expiredSessionMisbehaved = true;
+                }
+                effectiveExpiredChecks++;
+            }
+        }
     }
 }
 
@@ -204,6 +234,7 @@ contract L2LedgerSessionInvariantTest is Test {
     ///      their stored non-zero expiry <= block.timestamp (intentional M-1 design so
     ///      CawActions reverts SessionExpired instead of falling through to ERC-1271).
     function invariant_sessionRevocationAndExpiryEnforced() public view {
+        assertFalse(handler.expiredSessionMisbehaved(), "Expired session runtime check misbehaved");
         for (uint256 i = 0; i < owners.length; i++) {
             address o = owners[i];
             CawProfileLedger.StoredSession memory s = ledger.validSession(o, handler.SESSION_KEY());
@@ -214,8 +245,16 @@ contract L2LedgerSessionInvariantTest is Test {
                 // Positive check: active, unrevoked, unexpired session must be authorized
                 assertEq(s.expiry, expectedExpiry, "Active session must be returned as valid");
                 assertEq(s.spendLimit, handler.sessionLimitByOwner(o), "Active session spendLimit mismatch");
+            } else if (expectedExpiry > 0 && expectedExpiry <= block.timestamp) {
+                // Direct expired-session check: record retains stored expiry (M-1), while block.timestamp >= expiry enforces rejection
+                assertEq(s.expiry, expectedExpiry, "Expired session must retain stored expiry");
+                assertLe(s.expiry, block.timestamp, "Expired session must be <= block.timestamp");
             }
         }
+    }
+
+    function invariant_callSummary() public view {
+        console2.log("L2 effectiveExpiredChecks:", handler.effectiveExpiredChecks());
     }
 
     function invariant_noNegativeOrPhantomBalance() public view {

@@ -41,21 +41,30 @@ contract L1AccountingHandler is Test {
     mapping(uint32 => uint256) public lastAuthCeiling;
     mapping(uint32 => uint256) public lastMintCeiling;
     bool public ceilingIncreased;
+    bool public aboveCeilingAccepted;
+    uint256 public withdrawCeilingLowerCount;
+    uint256 public depositCeilingLowerCount;
+    uint256 public authCeilingLowerCount;
+    uint256 public mintCeilingLowerCount;
+    uint256 public aboveCeilingRejectedCount;
 
     constructor(
-        CawProfile _profile,
         CawNetworkManager _nm,
         MintableCaw _caw,
         StubBuyAndBurn_Inv3 _bnb,
         address[] memory _actors,
         address[] memory _feeAddrs
     ) {
-        profile = _profile;
         nm = _nm;
         caw = _caw;
         bnb = _bnb;
         actors = _actors;
         feeAddrs = _feeAddrs;
+    }
+
+    function setProfile(CawProfile _profile) external {
+        require(address(profile) == address(0), "profile already set");
+        profile = _profile;
     }
 
     function _actor(uint256 seed) internal view returns (address) {
@@ -127,15 +136,57 @@ contract L1AccountingHandler is Test {
         uint32 nid = _netId(netSeed);
         CawNetwork memory net = nm.getNetwork(nid);
 
-        if (net.mintFeeCeiling > net.mintFee) {
-            uint256 target = bound(newCeil, net.mintFee, net.mintFeeCeiling - 1);
-            vm.prank(net.ownerAddress);
-            try nm.lowerMintFeeCeiling(nid, target) {} catch {}
-        }
         if (net.withdrawFeeCeiling > net.withdrawFee) {
             uint256 target = bound(newCeil, net.withdrawFee, net.withdrawFeeCeiling - 1);
             vm.prank(net.ownerAddress);
-            try nm.lowerWithdrawFeeCeiling(nid, target) {} catch {}
+            try nm.lowerWithdrawFeeCeiling(nid, target) {
+                withdrawCeilingLowerCount++;
+                vm.prank(net.ownerAddress);
+                try nm.setWithdrawFee(nid, target + 1) {
+                    aboveCeilingAccepted = true;
+                } catch {
+                    aboveCeilingRejectedCount++;
+                }
+            } catch {}
+        }
+        if (net.depositFeeCeiling > net.depositFee) {
+            uint256 target = bound(newCeil, net.depositFee, net.depositFeeCeiling - 1);
+            vm.prank(net.ownerAddress);
+            try nm.lowerDepositFeeCeiling(nid, target) {
+                depositCeilingLowerCount++;
+                vm.prank(net.ownerAddress);
+                try nm.setDepositFee(nid, target + 1) {
+                    aboveCeilingAccepted = true;
+                } catch {
+                    aboveCeilingRejectedCount++;
+                }
+            } catch {}
+        }
+        if (net.authFeeCeiling > net.authFee) {
+            uint256 target = bound(newCeil, net.authFee, net.authFeeCeiling - 1);
+            vm.prank(net.ownerAddress);
+            try nm.lowerAuthFeeCeiling(nid, target) {
+                authCeilingLowerCount++;
+                vm.prank(net.ownerAddress);
+                try nm.setAuthFee(nid, target + 1) {
+                    aboveCeilingAccepted = true;
+                } catch {
+                    aboveCeilingRejectedCount++;
+                }
+            } catch {}
+        }
+        if (net.mintFeeCeiling > net.mintFee) {
+            uint256 target = bound(newCeil, net.mintFee, net.mintFeeCeiling - 1);
+            vm.prank(net.ownerAddress);
+            try nm.lowerMintFeeCeiling(nid, target) {
+                mintCeilingLowerCount++;
+                vm.prank(net.ownerAddress);
+                try nm.setMintFee(nid, target + 1) {
+                    aboveCeilingAccepted = true;
+                } catch {
+                    aboveCeilingRejectedCount++;
+                }
+            } catch {}
         }
 
         CawNetwork memory afterNet = nm.getNetwork(nid);
@@ -214,37 +265,40 @@ contract L1AccountingInvariantTest is Test {
         MockLayerZeroEndpoint ep = new MockLayerZeroEndpoint(1);
         nm = new CawNetworkManager(address(bnb));
 
-        uint64 nonce = vm.getNonce(address(this));
-        address predictedLedger = vm.computeCreateAddress(address(this), nonce);
-        address predictedProfile = vm.computeCreateAddress(address(this), nonce + 1);
-        address predictedHandler = vm.computeCreateAddress(address(this), nonce + 2);
-
-        ledger = new CawProfileLedger(
-            1, address(ep), address(0), predictedProfile, address(0xdead), address(0xcafe), true, address(this)
-        );
-        require(address(ledger) == predictedLedger, "ledger mismatch");
-
-        profile = new CawProfile(
-            address(caw), address(uri), address(bnb), address(nm), address(ep),
-            1, address(0), address(ledger), address(this), predictedHandler
-        );
-        require(address(profile) == predictedProfile, "profile mismatch");
-        nm.setCawProfile(address(profile));
-
         for (uint256 i = 0; i < 4; i++) {
-            address a = address(uint160(0x3000 + i));
-            actors.push(a);
-            vm.deal(a, 100 ether);
-            caw.mint(a, 10_000_000 ether);
-            vm.prank(a);
-            caw.approve(address(profile), type(uint256).max);
+            actors.push(address(uint160(0x3000 + i)));
         }
         for (uint256 i = 0; i < 6; i++) {
             feeAddrs.push(address(uint160(0x4000 + i)));
         }
 
-        handler = new L1AccountingHandler(profile, nm, caw, bnb, actors, feeAddrs);
-        require(address(handler) == predictedHandler, "handler mismatch");
+        // Deploy handler first so its address is known without nonce prediction across external calls (isolate=true safe)
+        handler = new L1AccountingHandler(nm, caw, bnb, actors, feeAddrs);
+
+        // Deploy ledger and profile back-to-back with no intervening external calls
+        uint64 nonce = vm.getNonce(address(this));
+        address predictedProfile = vm.computeCreateAddress(address(this), nonce + 1);
+
+        ledger = new CawProfileLedger(
+            1, address(ep), address(0), predictedProfile, address(0xdead), address(0xcafe), true, address(this)
+        );
+        profile = new CawProfile(
+            address(caw), address(uri), address(bnb), address(nm), address(ep),
+            1, address(0), address(ledger), address(this), address(handler)
+        );
+        require(address(profile) == predictedProfile, "profile mismatch");
+
+        handler.setProfile(profile);
+        nm.setCawProfile(address(profile));
+
+        for (uint256 i = 0; i < actors.length; i++) {
+            address a = actors[i];
+            vm.deal(a, 100 ether);
+            caw.mint(a, 10_000_000 ether);
+            vm.prank(a);
+            caw.approve(address(profile), type(uint256).max);
+        }
+
         caw.mint(address(handler), 1_000_000_000 ether);
         vm.prank(address(handler));
         caw.approve(address(profile), type(uint256).max);
@@ -269,6 +323,7 @@ contract L1AccountingInvariantTest is Test {
 
     function invariant_feeCeilingsMonotonicAndBoundCurrentFees() public view {
         assertFalse(handler.ceilingIncreased(), "Fee ceiling increased!");
+        assertFalse(handler.aboveCeilingAccepted(), "Fee update above lowered ceiling was accepted!");
         uint256 count = handler.getNetworkCount();
         for (uint256 i = 0; i < count; i++) {
             uint32 nid = handler.networkIds(i);
@@ -278,5 +333,11 @@ contract L1AccountingInvariantTest is Test {
             assertLe(net.authFee, net.authFeeCeiling, "authFee > ceiling");
             assertLe(net.mintFee, net.mintFeeCeiling, "mintFee > ceiling");
         }
+    }
+
+    function invariant_callSummary() public view {
+        console2.log("L1 ceiling lowers (w/d):", handler.withdrawCeilingLowerCount(), handler.depositCeilingLowerCount());
+        console2.log("L1 ceiling lowers (a/m):", handler.authCeilingLowerCount(), handler.mintCeilingLowerCount());
+        console2.log("L1 aboveCeilingRejectedCount:", handler.aboveCeilingRejectedCount());
     }
 }
