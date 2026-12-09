@@ -30,14 +30,15 @@ const CONTRACTS = [
 ];
 
 /**
- * Strip AST node IDs embedded in struct/enum type strings so goldens are
- * stable across recompilations. Example:
+ * Strip AST node IDs embedded in struct/enum/contract type strings so goldens are
+ * stable across recompilations. Examples:
  *   "t_struct(CawNetwork)457_storage" → "t_struct(CawNetwork)_storage"
+ *   "t_contract(ICawActions)12684" → "t_contract(ICawActions)"
  *   "t_mapping(t_uint32,t_struct(CawNetwork)457_storage)" → normalised recursively
  */
 function normaliseType(t) {
-  // Replace )NNN_ (AST ID embedded between closing paren and underscore) with )_
-  return t.replace(/\)(\d+)_/g, ')_');
+  // Replace )NNN followed by _, ,, ) or end-of-string with )
+  return t.replace(/\)(\d+)(?=_|,|\)|$)/g, ')');
 }
 
 function getStorageLayout(contractName) {
@@ -100,7 +101,15 @@ function run() {
       fs.writeFileSync(gp, current + '\n');
       console.log(`GENERATED golden: ${path.relative(SOLIDITY_DIR, gp)}`);
     } else {
-      const golden = fs.readFileSync(gp, 'utf8').trim();
+      const goldenRaw = fs.readFileSync(gp, 'utf8').trim();
+      const golden = JSON.stringify(
+        JSON.parse(goldenRaw).map(s => ({
+          ...s,
+          type: normaliseType(s.type),
+        })),
+        null,
+        2,
+      );
       if (current.trim() === golden) {
         console.log(`OK: ${name}`);
       } else {
