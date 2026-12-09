@@ -253,6 +253,10 @@ contract L2LedgerSessionInvariantTest is Test {
         }
     }
 
+    function afterInvariant() public view {
+        console2.log("RUN_L2_EXPIRED", handler.effectiveExpiredChecks());
+    }
+
     function invariant_callSummary() public view {
         console2.log("L2 effectiveExpiredChecks:", handler.effectiveExpiredChecks());
     }

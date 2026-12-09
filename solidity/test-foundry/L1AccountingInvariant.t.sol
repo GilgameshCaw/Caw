@@ -302,6 +302,19 @@ contract L1AccountingInvariantTest is Test {
         caw.mint(address(handler), 1_000_000_000 ether);
         vm.prank(address(handler));
         caw.approve(address(profile), type(uint256).max);
+
+        // Seed one initial network with non-zero ceilings so lowerCeilings / setFees / mintAndDeposit
+        // can execute meaningful transitions from the first call of every run
+        handler.createNetwork(0, 0.05 ether, 0.05 ether, 0.05 ether, 0.05 ether);
+
+        bytes4[] memory selectors = new bytes4[](6);
+        selectors[0] = handler.createNetwork.selector;
+        selectors[1] = handler.setFees.selector;
+        selectors[2] = handler.lowerCeilings.selector;
+        selectors[3] = handler.lockFees.selector;
+        selectors[4] = handler.mintAndDeposit.selector;
+        selectors[5] = handler.withdrawFees.selector;
+        targetSelector(FuzzSelector({addr: address(handler), selectors: selectors}));
         targetContract(address(handler));
     }
 
@@ -333,6 +346,12 @@ contract L1AccountingInvariantTest is Test {
             assertLe(net.authFee, net.authFeeCeiling, "authFee > ceiling");
             assertLe(net.mintFee, net.mintFeeCeiling, "mintFee > ceiling");
         }
+    }
+
+    function afterInvariant() public view {
+        console2.log("RUN_L1_WD", handler.withdrawCeilingLowerCount(), handler.depositCeilingLowerCount());
+        console2.log("RUN_L1_AM", handler.authCeilingLowerCount(), handler.mintCeilingLowerCount());
+        console2.log("RUN_L1_REJ", handler.aboveCeilingRejectedCount());
     }
 
     function invariant_callSummary() public view {

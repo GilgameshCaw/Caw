@@ -461,6 +461,9 @@ contract MarketplaceEscrowInvariantTest is Test {
         }
 
         handler = new MarketplaceHandler(mp, profile, payToken, actors, tokenIds);
+        // Seed one ETH and one ERC20 English auction (ListingType.ENGLISH_AUCTION == 2) so all 5 auction handlers have active targets from call 1
+        handler.createListing(0, 2, false, 0.05 ether, 0, 1 days);
+        handler.createListing(1, 2, true, 0.05 ether, 0, 1 days);
         targetContract(address(handler));
     }
 
@@ -526,6 +529,14 @@ contract MarketplaceEscrowInvariantTest is Test {
         }
 
         assertEq(payToken.balanceOf(address(mp)), expectedTok, "ERC20 escrow mismatch (trapped or insolvent tokens)");
+    }
+
+    function afterInvariant() public view {
+        console2.log("RUN_MP_BID", handler.placeBidEffective(), handler.placeBidInvocations());
+        console2.log("RUN_MP_BIDTOK", handler.placeBidWithTokenEffective(), handler.placeBidWithTokenInvocations());
+        console2.log("RUN_MP_SETTLE", handler.settleAuctionEffective(), handler.settleAuctionInvocations());
+        console2.log("RUN_MP_RECLAIM", handler.reclaimBidEffective(), handler.reclaimBidInvocations());
+        console2.log("RUN_MP_REFUND", handler.refundDefaultedAuctionEffective(), handler.refundDefaultedAuctionInvocations());
     }
 
     function invariant_callSummary() public view {
