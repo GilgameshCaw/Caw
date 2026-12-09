@@ -358,6 +358,10 @@ export async function planMigrations(installDir) {
 }
 
 export function readDatabaseUrl(installDir) {
+  return readDatabaseConnection(installDir)?.url ?? null
+}
+
+function readDatabaseConnection(installDir) {
   const envPath = path.join(installDir, 'client', '.env')
   if (!fs.existsSync(envPath)) return null
   const txt = fs.readFileSync(envPath, 'utf8')
@@ -369,9 +373,8 @@ export function readDatabaseUrl(installDir) {
   let url = m[1].replace(/^["']|["']$/g, '')
   // Strip Prisma-only query params before handing to psql. Prisma
   // understands connection_limit / pool_timeout / schema etc, but
-  // psql rejects them with "invalid URI query parameter". We use psql
-  // for migration-status reads (the JS layer never touches these
-  // params), so it's safe to drop them.
+  // psql rejects them with "invalid URI query parameter". Keep the Prisma
+  // schema separately for the schema verification query.
   //
   // Preserve params libpq DOES understand: sslmode, sslcert, sslkey,
   // sslrootcert, sslcompression, application_name, fallback_application_name,
@@ -389,15 +392,18 @@ export function readDatabaseUrl(installDir) {
     'client_encoding', 'hostaddr', 'requirepeer', 'channel_binding',
   ])
   const qIdx = url.indexOf('?')
+  let schema = 'public'
   if (qIdx !== -1) {
     const base = url.slice(0, qIdx)
-    const params = url.slice(qIdx + 1)
+    const query = url.slice(qIdx + 1)
+    schema = new URLSearchParams(query).get('schema') ?? schema
+    const params = query
       .split('&')
       .map(p => p.trim())
       .filter(p => p && LIBPQ_KEYS.has(p.split('=')[0]))
     url = params.length > 0 ? `${base}?${params.join('&')}` : base
   }
-  return url
+  return { url, schema }
 }
 
 /**
@@ -674,8 +680,8 @@ function parsePrismaSchemaTables(schemaText) {
 export async function verifySchema(installDir) {
   const sp = ora('Verifying database schema matches schema.prisma...').start()
   const schemaPath = path.join(installDir, 'client', 'prisma', 'schema.prisma')
-  const dbUrl = readDatabaseUrl(installDir)
-  if (!dbUrl) {
+  const connection = readDatabaseConnection(installDir)
+  if (!connection) {
     sp.warn('Skipping schema verification (no DATABASE_URL in client/.env)')
     return
   }
@@ -694,10 +700,19 @@ export async function verifySchema(installDir) {
 
   let live
   try {
-    const out = execSync(
-      `psql "${dbUrl}" -t -A -F '|' -c ` +
-      `"select table_name, column_name from information_schema.columns where table_schema='public' order by table_name, column_name"`,
-      { stdio: 'pipe', encoding: 'utf8' },
+    const psqlArgs = [
+      '-X', '-t', '-A', '-F', '|',
+      '-v', 'ON_ERROR_STOP=1', '-v', `caw_schema=${connection.schema}`,
+      '--dbname', connection.url,
+    ]
+    const out = execFileSync(
+      'psql',
+      psqlArgs,
+      {
+        encoding: 'utf8',
+        input: `select table_name, column_name from information_schema.columns
+                where table_schema = :'caw_schema' order by table_name, column_name;\n`,
+      },
     )
     live = {}
     for (const line of out.split('\n')) {
@@ -708,9 +723,9 @@ export async function verifySchema(installDir) {
     }
   } catch (e) {
     sp.fail('Could not read information_schema (psql failed)')
-    const msg = (e.stderr || '') + (e.stdout || '') + (e.message || '')
+    const msg = (e.stderr || '') + (e.stdout || '')
     if (msg) for (const line of msg.split('\n').slice(-10)) console.log(dim(`    ${line}`))
-    throw e
+    throw new Error(`Database schema verification query failed${e.code === 'ENOENT' ? ': psql not found' : ''}`)
   }
 
   const missingTables = []
