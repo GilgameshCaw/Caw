@@ -68,20 +68,43 @@ export async function tryClaimChallengeLock(
   return taken.count === 1
 }
 
-/** Release a lock by marking its outcome and letting it expire naturally. */
+/**
+ * Release a lock by marking its outcome.
+ * - On 'success': keep `expiresAt` intact so other nodes do not duplicate a
+ *   challenge that already landed on-chain.
+ * - On 'error': set `expiresAt` to epoch 0 so the next poll cycle or another
+ *   monitor node can immediately reclaim and retry instead of waiting out the
+ *   full 10-minute TTL during a fraud-proof window.
+ */
 export async function releaseChallengeLock(
   kind: string,
   submissionId: bigint | number,
   checkpointId: bigint | number,
   outcome: 'success' | 'error',
   txHash?: string,
+  holder?: string,
+  db: Pick<typeof prisma, 'challengeLock'> = prisma,
 ): Promise<void> {
   const key = lockKey(kind, submissionId, checkpointId)
   try {
-    await prisma.challengeLock.update({
-      where: { key },
-      data: { outcome, txHash: txHash ?? null },
-    })
+    const data: { outcome: 'success' | 'error'; txHash: string | null; expiresAt?: Date } = {
+      outcome,
+      txHash: txHash ?? null,
+    }
+    if (outcome === 'error') {
+      data.expiresAt = new Date(0)
+    }
+    if (holder !== undefined) {
+      await db.challengeLock.updateMany({
+        where: { key, holder },
+        data,
+      })
+    } else {
+      await db.challengeLock.update({
+        where: { key },
+        data,
+      })
+    }
   } catch { /* lock was cleaned up or never existed — ignore */ }
 }
 
