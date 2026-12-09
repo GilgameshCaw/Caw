@@ -109,12 +109,23 @@ describe('boundedRead', () => {
       const head = '<html><head><meta property="og:title" content="Bounded Title"></head><body>'
       const filler = Buffer.alloc(1024, 0x78) // 'x' * 1024
       const res = makeChunkedResponse([Buffer.from(head), filler, filler, filler], {
+        headers: { 'content-length': '50000' },
         onCancel: () => { cancelled = true },
       })
       const text = await readResponseTextPrefix(res, 200)
       expect(Buffer.byteLength(text, 'utf8')).to.be.at.most(200)
       expect(text).to.include('Bounded Title')
       expect(cancelled).to.equal(true)
+    })
+
+    it('preserves multi-byte UTF-8 characters split across chunk boundaries', async () => {
+      const html = '<html><head><meta property="og:title" content="日本語タイトルテスト"></head></html>'
+      const raw = Buffer.from(html, 'utf8')
+      // Split right in the middle of a 3-byte Japanese UTF-8 character
+      const splitIdx = raw.indexOf(Buffer.from('日本語', 'utf8')) + 1
+      const res = makeChunkedResponse([raw.subarray(0, splitIdx), raw.subarray(splitIdx)])
+      const text = await readResponseTextPrefix(res, 1024)
+      expect(text).to.equal(html)
     })
 
     it('rejects when AbortController aborts a stalling HTML stream', async () => {
@@ -195,6 +206,37 @@ describe('boundedRead', () => {
       const meta = await extractMetadata('https://93.184.216.34/stall')
       expect(meta).to.deep.equal({})
       expect(signalAborted).to.equal(true)
+    })
+
+    it('skips body read and cancels stream for non-text Content-Type responses', async () => {
+      let pullCount = 0
+      let cancelled = false
+
+      globalThis.fetch = (async () => {
+        const stream = new ReadableStream<Uint8Array>({
+          pull(controller) {
+            pullCount++
+            if (pullCount <= 5) {
+              controller.enqueue(Buffer.alloc(1024, 0xff))
+            } else {
+              controller.close()
+            }
+          },
+          cancel() {
+            cancelled = true
+          },
+        })
+        return new Response(stream, {
+          status: 200,
+          headers: { 'content-type': 'application/octet-stream' },
+        })
+      }) as any
+
+      const meta = await extractMetadata('https://93.184.216.34/blob.bin')
+      expect(meta).to.deep.equal({})
+      expect(cancelled).to.equal(true)
+      // ReadableStream may pre-pull 1 chunk due to default highWaterMark=1, but must not drain the stream
+      expect(pullCount).to.be.at.most(1)
     })
   })
 })

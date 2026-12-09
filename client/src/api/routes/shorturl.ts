@@ -157,6 +157,12 @@ export async function extractMetadata(url: string): Promise<{
         return {}
       }
 
+      const ct = (response.headers.get('content-type') || '').toLowerCase()
+      if (ct && !ct.includes('text/') && !ct.includes('html') && !ct.includes('xml')) {
+        response.body?.cancel().catch(() => {})
+        return {}
+      }
+
       html = await readResponseTextPrefix(response, MAX_METADATA_HTML_BYTES)
     } finally {
       clearTimeout(timeout)
