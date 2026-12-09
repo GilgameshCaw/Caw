@@ -192,7 +192,12 @@ let lastScannedBlock = -1
 // (~log2(head) calls, cheap and one-shot). -1 = not yet resolved.
 let managerDeployBlock = -1
 
-async function refreshPeers(
+export function _resetInstanceRegistryStateForTest(): void {
+  lastScannedBlock = -1
+  managerDeployBlock = -1
+}
+
+export async function refreshPeers(
   provider: AbstractProvider,
   clientManagerAddress: string,
   networkId: number,
