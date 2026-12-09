@@ -5760,23 +5760,20 @@ export function createSubmitProcessActions(deps: SubmitProcessActionsDeps) {
       await prev
     } catch { /* prior failed — fine, continue */ }
 
-    const feeData = await httpProvider.getFeeData()
-
-    // Pre-fetch nonce so sendTransaction doesn't need to (throttle handles spacing)
-    const nonce = await httpProvider.getTransactionCount(signer.getAddress(), 'pending')
-
-    // Bump gas fees on retry to handle REPLACEMENT_UNDERPRICED errors
-    let maxFeePerGas = feeData.maxFeePerGas ?? BigInt(0)
-    let maxPriorityFeePerGas = feeData.maxPriorityFeePerGas ?? BigInt(0)
-
-    if (retryCount > 0) {
-      const multiplier = BigInt(100 + (gasBumpPercent * retryCount))
-      maxFeePerGas = (maxFeePerGas * multiplier) / BigInt(100)
-      maxPriorityFeePerGas = (maxPriorityFeePerGas * multiplier) / BigInt(100)
-      console.log(`[submitProcessActions] Retry ${retryCount}/${maxRetries}, bumped gas by ${gasBumpPercent * retryCount}%`)
-    }
-
     try {
+      const feeData = await httpProvider.getFeeData()
+
+      // Bump gas fees on retry to handle REPLACEMENT_UNDERPRICED errors
+      let maxFeePerGas = feeData.maxFeePerGas ?? BigInt(0)
+      let maxPriorityFeePerGas = feeData.maxPriorityFeePerGas ?? BigInt(0)
+
+      if (retryCount > 0) {
+        const multiplier = BigInt(100 + (gasBumpPercent * retryCount))
+        maxFeePerGas = (maxFeePerGas * multiplier) / BigInt(100)
+        maxPriorityFeePerGas = (maxPriorityFeePerGas * multiplier) / BigInt(100)
+        console.log(`[submitProcessActions] Retry ${retryCount}/${maxRetries}, bumped gas by ${gasBumpPercent * retryCount}%`)
+      }
+
       // Encode calldata. Picks the ZK path when ZK_PROVER_ENABLED=1 AND a
       // proof is staged for this exact tuple; otherwise sig path. The proof
       // is consumed here (single-use) so a retry doesn't accidentally reuse
@@ -5839,8 +5836,12 @@ export function createSubmitProcessActions(deps: SubmitProcessActionsDeps) {
       // extends that ordering across modules. The existing retry loop here
       // (gasBumpPercent × retryCount on REPLACEMENT_UNDERPRICED) still covers
       // the residual read-then-send window.
-      const tx = await withWalletLock(signer.getAddress(), () =>
-        signer.asEthersSigner().sendTransaction({
+      const tx = await withWalletLock(signer.getAddress(), async () => {
+        // Read the pending nonce INSIDE the lock so no other send (session
+        // register/revoke, ERC-1271 submit) can grab the same nonce between
+        // the read and the broadcast.
+        const nonce = await httpProvider.getTransactionCount(signer.getAddress(), 'pending')
+        return signer.asEthersSigner().sendTransaction({
           to: cawActionsAddress,
           data: txData,
           value: quote.nativeFee,
@@ -5851,7 +5852,7 @@ export function createSubmitProcessActions(deps: SubmitProcessActionsDeps) {
           chainId: 84532,
           type: 2,
         })
-      )
+      })
       // Submission is in the mempool — release the nonce-serialization
       // slot so the next caller can fetch its own nonce. We don't wait
       // for tx confirmation here, which would needlessly block parallel
@@ -5902,6 +5903,11 @@ export function createSubmitProcessActions(deps: SubmitProcessActionsDeps) {
       console.log(`[submitProcessActions] Confirmed in block ${receipt?.blockNumber} (${processed.length} action(s))${skipNote}`)
       return { processed, receipt }
     } catch (err: any) {
+      // Release the serialization slot immediately before any backoff sleep or
+      // recursive retry so sibling callers (e.g. submitERC1271Actions) are not
+      // blocked during retry backoff. Idempotent with finally { releaseSlot() }.
+      releaseSlot()
+
       // Handle "oversized data" — tx calldata exceeds the 128KB protocol limit.
       // Split the batch in half and try again. Uses recursion with a shrinking
       // multiData so at worst we end up submitting one action at a time.
