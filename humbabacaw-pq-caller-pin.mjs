@@ -6,12 +6,14 @@
 // This does not protect a compromised/rolled-back caller file itself, implement
 // a network protocol, or attest to chain finality.
 import { DatabaseSync } from 'node:sqlite';
+import { createHash } from 'node:crypto';
 import { acceptStream, initializeReceiver, readAcceptedStream } from './humbabacaw-pq-sqlite-receiver.mjs';
 import { Lab, makeCheckpoint, makeKeys, pq, signBytes, spki, wireSignature } from './humbabacaw-pq-batch.mjs';
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { spawnSync } from 'node:child_process';
-import { mkdtempSync, rmSync, statSync, linkSync } from 'node:fs';
+import { fork, spawnSync } from 'node:child_process';
+import { once } from 'node:events';
+import { mkdtempSync, rmSync, statSync, linkSync, readFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -76,6 +78,23 @@ export async function readReceiptWithCallerPin(receiverPath, callerPath, source)
 if (process.argv[1] && resolve(process.argv[1]) === filename) {
   if (process.argv[2] === '--read-caller-pin') {
     console.log('CALLER_PIN ' + JSON.stringify(readCallerPin(process.argv[3])));
+  } else if (process.argv[2] === '--test-concurrent-pin-reader') {
+    const [, , , receiver, caller, encoded] = process.argv;
+    async function* delayed() {
+      const release = once(process, 'message');
+      process.send('PIN_READ_READY');
+      const [command] = await release;
+      if (command !== 'continue') throw new Error('invalid fixture release command');
+      yield Buffer.from(encoded, 'base64');
+    }
+    try {
+      const verified = await readReceiptWithCallerPin(receiver, caller, delayed());
+      if (!verified) throw new Error('fixture receipt unexpectedly absent');
+      process.send({callerPin:verified.callerPin});
+    } catch (error) {
+      if (!/^caller pin advanced during readback/.test(error.message)) throw error;
+      process.send('PIN_STALE');
+    } finally { process.disconnect(); }
   } else {
     const clock = 1_800_000_000_000;
     const fakeFixture = t => {
@@ -133,6 +152,96 @@ if (process.argv[1] && resolve(process.argv[1]) === filename) {
       finally { release(); }
       await wait;
       assert.deepEqual((await readReceiptWithCallerPin(receiver, caller, a)).callerPin, one.checkpoint);
+    });
+    test('an older caller pin cannot commit after another process advances it', {timeout:15000}, async t => {
+      const {receiver, caller, start, wire} = fakeFixture(t);
+      const a = wire('first'), b = wire('second');
+      const one = await acceptStream(receiver, start, a, clock);
+      const two = await acceptStream(receiver, one.checkpoint, b, clock + 1);
+      const children = [];
+      t.after(() => { for (const child of children) child.kill(); });
+      const launch = bytes => {
+        const child = fork(filename, [
+          '--test-concurrent-pin-reader', receiver, caller, bytes[0].toString('base64')
+        ], {execArgv:[],stdio:['ignore','ignore','inherit','ipc'],env:{...process.env,NODE_TEST_CONTEXT:''}});
+        children.push(child);
+        const exited = new Promise(done => child.once('exit', (code,signal) => done({code,signal})));
+        const message = () => Promise.race([
+          once(child,'message').then(([data]) => data),
+          exited.then(({code,signal}) => {throw new Error(`fixture exited before IPC message: ${code ?? signal}`);})
+        ]);
+        return {child, ready:message(), message, exited};
+      };
+      const first = launch(a), second = launch(b);
+      assert.deepEqual(await Promise.all([first.ready,second.ready]),['PIN_READ_READY','PIN_READ_READY']);
+      const secondResult=second.message();
+      second.child.send('continue');
+      assert.deepEqual(await secondResult,{callerPin:two.checkpoint});
+      assert.equal((await second.exited).code,0);
+      const firstResult=first.message();
+      first.child.send('continue');
+      assert.equal(await firstResult,'PIN_STALE');
+      assert.equal((await first.exited).code,0);
+      const retry = await readReceiptWithCallerPin(receiver,caller,a);
+      assert.deepEqual(retry.receipt.checkpoint,one.checkpoint);
+      assert.deepEqual(retry.callerPin,two.checkpoint);
+      assert.deepEqual(readCallerPin(caller),two.checkpoint);
+    });
+    test('readback without a matching receipt leaves both files unchanged even when the receiver is ahead', async t => {
+      const {receiver, caller, start, wire} = fakeFixture(t);
+      const accepted = wire('authorized local fixture'), notYetAccepted = wire('not committed');
+      const one = await acceptStream(receiver, start, accepted, clock);
+      const hash = path => createHash('sha256').update(readFileSync(path)).digest('hex');
+      const initial = [hash(receiver), hash(caller)];
+      assert.equal(await readReceiptWithCallerPin(receiver, caller, notYetAccepted), null);
+      assert.deepEqual([hash(receiver), hash(caller)], initial);
+      assert.deepEqual(readCallerPin(caller), start);
+      const check = await readReceiptWithCallerPin(receiver, caller, accepted);
+      assert.deepEqual(check.receipt.checkpoint, one.checkpoint);
+      assert.deepEqual(check.callerPin, one.checkpoint);
+      assert.equal(hash(receiver), initial[0]);
+    });
+    test('a paused receipt stream verifies an independently reopened receiver after a committed append',
+      {timeout:10000}, async t => {
+      const {receiver, caller, start, wire} = fakeFixture(t);
+      const a = wire('before receiver reopen'), b = wire('after receiver reopen');
+      const one = await acceptStream(receiver, start, a, clock);
+      let signalEntered, release;
+      const entered = new Promise(done => { signalEntered = done; });
+      const resume = new Promise(done => { release = done; });
+      async function* pausedReceipt() {
+        yield a[0].subarray(0, 64);
+        signalEntered();
+        await resume;
+        yield a[0].subarray(64);
+      }
+      const result = readReceiptWithCallerPin(receiver, caller, pausedReceipt());
+      await entered;
+      let two, receiverHash;
+      const hash = path => createHash('sha256').update(readFileSync(path)).digest('hex');
+      try {
+        const receiverModule = new URL('./humbabacaw-pq-sqlite-receiver.mjs', import.meta.url).href;
+        const childCode = `import {acceptStream} from ${JSON.stringify(receiverModule)};
+          const [file, pin, request, at] = process.argv.slice(1);
+          const result = await acceptStream(file, JSON.parse(pin), [Buffer.from(request,'base64')], Number(at));
+          console.log('APPEND_CHECKPOINT '+JSON.stringify(result.checkpoint));`;
+        const appended = spawnSync(process.execPath, ['--input-type=module','-e',childCode,
+          receiver, JSON.stringify(one.checkpoint), b[0].toString('base64'), String(clock+1)],
+          {encoding:'utf8',timeout:6000,env:{...process.env,NODE_TEST_CONTEXT:''}});
+        assert.equal(appended.status,0,appended.stderr);
+        const reported = appended.stdout.split('\n').filter(line => line.startsWith('APPEND_CHECKPOINT '));
+        assert.equal(reported.length,1,appended.stdout);
+        two = JSON.parse(reported[0].slice('APPEND_CHECKPOINT '.length));
+        assert.equal(two.count,one.checkpoint.count+1);
+        assert.deepEqual(readCallerPin(caller),start);
+        receiverHash = hash(receiver);
+      } finally { release(); }
+      const checked = await result;
+      assert.deepEqual(checked.receipt.checkpoint,one.checkpoint);
+      assert.deepEqual(checked.receipt.verifiedHeadCheckpoint,two);
+      assert.deepEqual(checked.callerPin,two);
+      assert.deepEqual(readCallerPin(caller),two);
+      assert.equal(hash(receiver),receiverHash);
     });
     test('absent receipts, a receiver behind the caller, and aliased caller storage do not change the pin', async t => {
       const {receiver, caller, start, wire, dir, history} = fakeFixture(t);
