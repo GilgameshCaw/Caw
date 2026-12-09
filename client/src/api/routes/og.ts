@@ -7,6 +7,7 @@ import { Resvg } from '@resvg/resvg-js'
 import { prisma } from '../../prismaClient'
 import { publicUrl } from '../util/publicUrl'
 import { isSafePublicUrl } from '../util/ssrfGuard'
+import { readResponseBytes } from '../util/boundedRead'
 import { stripPollMarker } from '../../tools/pollMarker'
 import { t as i18nT } from '../util/i18n'
 import { hasLocale } from '../util/localePrefix'
@@ -219,6 +220,8 @@ const HTML_FETCH_BYTES_CAP = 1_000_000
 const VIDEO_FETCH_BYTES_CAP = 50_000_000  // 50MB; first-frame extraction
                                           // doesn't need the whole file
                                           // but most caw videos fit in this.
+const MAX_OG_IMAGE_BYTES = 8 * 1024 * 1024   // 8 MB
+const MAX_TWEMOJI_SVG_BYTES = 256 * 1024     // 256 KB
 
 // Fetch an external resource with size + timeout caps. Returns the body
 // or null on timeout / size cap / non-2xx. SSRF-checked for absolute
@@ -227,31 +230,21 @@ async function fetchBoundedBytes(rawUrl: string, capBytes: number, timeoutMs = 4
   const isAbsolute = /^https?:\/\//.test(rawUrl)
   const url = isAbsolute ? rawUrl : `${publicUrl()}${rawUrl.startsWith('/') ? '' : '/'}${rawUrl}`
   if (isAbsolute && !(await isSafePublicUrl(url))) return null
+  const ctrl = new AbortController()
+  const t = setTimeout(() => ctrl.abort(), timeoutMs)
   try {
-    const ctrl = new AbortController()
-    const t = setTimeout(() => ctrl.abort(), timeoutMs)
     const res = await fetch(url, { signal: ctrl.signal })
-    clearTimeout(t)
-    if (!res.ok) return null
-    const cl = Number(res.headers.get('content-length') || 0)
-    if (cl > 0 && cl > capBytes) return null
-    // Stream-read with a running cap so we don't load oversized bodies
-    // into memory just to discard them.
-    const reader = res.body?.getReader()
-    if (!reader) return null
-    const chunks: Uint8Array[] = []
-    let total = 0
-    while (true) {
-      const { done, value } = await reader.read()
-      if (done) break
-      total += value.byteLength
-      if (total > capBytes) { reader.cancel().catch(() => {}); return null }
-      chunks.push(value)
+    if (!res.ok) {
+      res.body?.cancel().catch(() => {})
+      return null
     }
-    const buf = Buffer.concat(chunks.map(c => Buffer.from(c)))
+    const buf = await readResponseBytes(res, capBytes)
+    if (!buf) return null
     return { buf, contentType: (res.headers.get('content-type') || '').toLowerCase() }
   } catch {
     return null
+  } finally {
+    clearTimeout(t)
   }
 }
 
@@ -377,15 +370,21 @@ async function fetchImageDataUri(rawUrl: string): Promise<string | null> {
     : `${publicUrl()}${rawUrl.startsWith('/') ? '' : '/'}${rawUrl}`
   const safe = isAbsolute ? await isSafePublicUrl(url) : RELATIVE_OK.test(rawUrl)
   if (!safe) return null
+  const ctrl = new AbortController()
+  const t = setTimeout(() => ctrl.abort(), 4000)
   try {
-    const ctrl = new AbortController()
-    const t = setTimeout(() => ctrl.abort(), 4000)
     const res = await fetch(url, { signal: ctrl.signal })
-    clearTimeout(t)
-    if (!res.ok) return null
+    if (!res.ok) {
+      res.body?.cancel().catch(() => {})
+      return null
+    }
     const ct = (res.headers.get('content-type') || '').toLowerCase()
-    if (!ct.startsWith('image/')) return null
-    const buf = Buffer.from(await res.arrayBuffer())
+    if (!ct.startsWith('image/')) {
+      res.body?.cancel().catch(() => {})
+      return null
+    }
+    const buf = await readResponseBytes(res, MAX_OG_IMAGE_BYTES)
+    if (!buf) return null
     // Magic-byte check rejects HTML "soft 404s" served with image/*.
     if (!looksLikeImage(buf)) return null
     // Satori can't decode WebP — converts crash with "u is not
@@ -400,6 +399,8 @@ async function fetchImageDataUri(rawUrl: string): Promise<string | null> {
     return `data:${ct};base64,${buf.toString('base64')}`
   } catch {
     return null
+  } finally {
+    clearTimeout(t)
   }
 }
 
@@ -2454,13 +2455,19 @@ async function loadTwemojiSvg(emoji: string): Promise<string> {
     const url = `https://cdn.jsdelivr.net/gh/twitter/twemoji@14.0.2/assets/svg/${slug}.svg`
     const ctrl = new AbortController()
     const t = setTimeout(() => ctrl.abort(), 4000)
-    const res = await fetch(url, { signal: ctrl.signal })
-    clearTimeout(t)
-    if (!res.ok) return ''
-    const buf = Buffer.from(await res.arrayBuffer())
-    if (buf.length === 0) return ''
-    fs.writeFileSync(cacheFile, buf)
-    return `data:image/svg+xml;base64,${buf.toString('base64')}`
+    try {
+      const res = await fetch(url, { signal: ctrl.signal })
+      if (!res.ok) {
+        res.body?.cancel().catch(() => {})
+        return ''
+      }
+      const buf = await readResponseBytes(res, MAX_TWEMOJI_SVG_BYTES)
+      if (!buf || buf.length === 0) return ''
+      fs.writeFileSync(cacheFile, buf)
+      return `data:image/svg+xml;base64,${buf.toString('base64')}`
+    } finally {
+      clearTimeout(t)
+    }
   } catch {
     return ''
   }
