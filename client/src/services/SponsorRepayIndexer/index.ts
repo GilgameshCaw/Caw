@@ -204,7 +204,7 @@ async function handleSponsorRepayForgiven(args: ethers.Result): Promise<void> {
 // Poll loop factory — shared logic for L1 and L2 sides
 // ──────────────────────────────────────────────────────────────────────────────
 
-function makePollLoop(opts: {
+export function makePollLoop(opts: {
   label:       string
   provider:    ethers.JsonRpcProvider
   contract:    ethers.Contract
