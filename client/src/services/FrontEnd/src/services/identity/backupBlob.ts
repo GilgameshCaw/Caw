@@ -19,7 +19,9 @@
  * blob is valid JSON and human-readable in a text editor.
  */
 
+import { privateKeyToAccount } from 'viem/accounts'
 import { deriveKey, deriveKeyPbkdf2, ARGON2_PARAMS, type DerivedKeyResult } from './vaultPassword'
+import { prfSecretToAesKey, DM_RECOVERY_HKDF_INFO } from './prf'
 import { requireSecureCrypto } from '~/utils/secureContext'
 
 // ─── Types ───────────────────────────────────────────────────────────────────
@@ -53,12 +55,19 @@ export type BackupBlob = {
  * only per-blob material is the AES-GCM iv. The `kdf: 'prf'` tag disambiguates it
  * from the password blob at the storage/read boundary.
  */
+export type PrfBlobPurpose = 'dm-recovery' | 'session-key'
+
 export type PrfBackupBlob = {
   version: 2
   kdf: 'prf'
+  purpose?: PrfBlobPurpose    // domain tag bound via AES-GCM AAD (absent on legacy v2 blobs)
   iv: `0x${string}`           // 12 bytes, AES-GCM nonce, hex
   ciphertext: `0x${string}`   // encrypted 32-byte private key, hex
   pubkeyAddress: `0x${string}` // derived Ethereum address for verification
+}
+
+export function buildPrfBlobAad(purpose: PrfBlobPurpose, pubkeyAddress: string): Uint8Array {
+  return new TextEncoder().encode(`caw-prf-blob/v2:${purpose}:${pubkeyAddress.toLowerCase()}`)
 }
 
 // ─── Helpers ─────────────────────────────────────────────────────────────────
@@ -212,24 +221,30 @@ export async function encryptBackupBlobWithKey(
   privateKey: Uint8Array,
   aesKey: CryptoKey,
   address: `0x${string}`,
+  opts?: { purpose?: PrfBlobPurpose },
 ): Promise<PrfBackupBlob> {
   requireSecureCrypto('PRF backup blob encryption')
   if (privateKey.length !== 32) {
     throw new Error(`Private key must be 32 bytes; got ${privateKey.length}`)
   }
   const iv = crypto.getRandomValues(new Uint8Array(12))
+  const algorithm: AesGcmParams = opts?.purpose
+    ? { name: 'AES-GCM', iv, additionalData: buildPrfBlobAad(opts.purpose, address) as BufferSource }
+    : { name: 'AES-GCM', iv }
   const ciphertextBuffer = await crypto.subtle.encrypt(
-    { name: 'AES-GCM', iv },
+    algorithm,
     aesKey,
     privateKey as BufferSource,
   )
-  return {
+  const blob: PrfBackupBlob = {
     version: 2,
     kdf: 'prf',
     iv: bytesToHex(iv),
     ciphertext: bytesToHex(new Uint8Array(ciphertextBuffer)),
     pubkeyAddress: address,
   }
+  if (opts?.purpose) blob.purpose = opts.purpose
+  return blob
 }
 
 /**
@@ -241,16 +256,23 @@ export async function encryptBackupBlobWithKey(
 export async function decryptBackupBlobWithKey(
   blob: PrfBackupBlob,
   aesKey: CryptoKey,
+  expectedPurpose?: PrfBlobPurpose,
 ): Promise<Uint8Array> {
   requireSecureCrypto('PRF backup blob decryption')
   if (blob.version !== 2 || blob.kdf !== 'prf') {
     throw new Error('decryptBackupBlobWithKey: not a PRF (version 2) blob')
   }
+  if (expectedPurpose !== undefined && blob.purpose !== undefined && blob.purpose !== expectedPurpose) {
+    throw new Error(`decryptBackupBlobWithKey: purpose mismatch (expected ${expectedPurpose}, got ${blob.purpose})`)
+  }
   const iv = hexToBytes(blob.iv)
   const ciphertext = hexToBytes(blob.ciphertext)
+  const algorithm: AesGcmParams = blob.purpose
+    ? { name: 'AES-GCM', iv: iv as BufferSource, additionalData: buildPrfBlobAad(blob.purpose, blob.pubkeyAddress) as BufferSource }
+    : { name: 'AES-GCM', iv: iv as BufferSource }
   let decrypted: ArrayBuffer
   try {
-    decrypted = await crypto.subtle.decrypt({ name: 'AES-GCM', iv }, aesKey, ciphertext as BufferSource)
+    decrypted = await crypto.subtle.decrypt(algorithm, aesKey, ciphertext as BufferSource)
   } catch {
     throw new Error('PRF unwrap failed (wrong passkey secret or corrupted blob).')
   }
@@ -261,13 +283,41 @@ export async function decryptBackupBlobWithKey(
   return privateKey
 }
 
+/**
+ * Unwrap a DM recovery key from a PrfBackupBlob and verify that the decrypted
+ * private key derives both `expectedOwnerAddress` and `blob.pubkeyAddress`.
+ * Zeroes the key buffer before throwing on any mismatch.
+ */
+export async function unwrapDmRecoveryKeyWithPrf(
+  blob: PrfBackupBlob,
+  prfSecret: Uint8Array,
+  expectedOwnerAddress: string,
+): Promise<Uint8Array> {
+  const dmAesKey = await prfSecretToAesKey(prfSecret, DM_RECOVERY_HKDF_INFO)
+  const recoveryKey = await decryptBackupBlobWithKey(blob, dmAesKey, 'dm-recovery')
+  const derived = privateKeyToAccount(bytesToHex(recoveryKey)).address.toLowerCase()
+  if (
+    derived !== expectedOwnerAddress.toLowerCase() ||
+    derived !== blob.pubkeyAddress.toLowerCase()
+  ) {
+    recoveryKey.fill(0)
+    throw new Error('PRF DM recovery key address mismatch')
+  }
+  return recoveryKey
+}
+
 /** Shape guard for a PrfBackupBlob loaded from the server/storage. */
 export function validatePrfBackupBlobShape(obj: unknown): obj is PrfBackupBlob {
   if (!obj || typeof obj !== 'object') return false
   const b = obj as Record<string, unknown>
+  const purposeOk =
+    b.purpose === undefined ||
+    b.purpose === 'dm-recovery' ||
+    b.purpose === 'session-key'
   return (
     b.version === 2 &&
     b.kdf === 'prf' &&
+    purposeOk &&
     typeof b.iv === 'string' &&
     typeof b.ciphertext === 'string' &&
     typeof b.pubkeyAddress === 'string'

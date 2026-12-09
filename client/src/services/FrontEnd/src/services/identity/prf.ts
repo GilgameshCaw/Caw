@@ -50,9 +50,10 @@ export async function buildPrfSalt(ownerAddress: string): Promise<Uint8Array> {
 
 // ─── AES key from the PRF secret ─────────────────────────────────────────────
 
-// HKDF info string — domain-separates the AES key from any other use of the
-// same PRF secret.
-const HKDF_INFO = new TextEncoder().encode('caw-dm-recovery-aes-gcm-256/v1')
+// HKDF info strings — domain-separate derived AES keys by purpose so a
+// session-key PRF blob can never decrypt under the DM recovery key (and vice versa).
+export const DM_RECOVERY_HKDF_INFO = 'caw-dm-recovery-aes-gcm-256/v1'
+export const SESSION_KEY_HKDF_INFO = 'caw-session-key-aes-gcm-256/v1'
 
 /**
  * Turn a 32-byte PRF secret into a non-extractable AES-GCM-256 CryptoKey via
@@ -63,7 +64,10 @@ const HKDF_INFO = new TextEncoder().encode('caw-dm-recovery-aes-gcm-256/v1')
  * separation + fixed output shaping, with an empty salt (RFC 5869 allows this
  * when the input keying material is already a uniformly random secret).
  */
-export async function prfSecretToAesKey(prfSecret: Uint8Array): Promise<CryptoKey> {
+export async function prfSecretToAesKey(
+  prfSecret: Uint8Array,
+  info: string = DM_RECOVERY_HKDF_INFO,
+): Promise<CryptoKey> {
   requireSecureCrypto('PRF key derivation')
   if (prfSecret.length !== 32) {
     throw new Error(`prfSecretToAesKey: expected 32-byte PRF secret, got ${prfSecret.length}`)
@@ -76,7 +80,7 @@ export async function prfSecretToAesKey(prfSecret: Uint8Array): Promise<CryptoKe
       name: 'HKDF',
       hash: 'SHA-256',
       salt: new Uint8Array(0),
-      info: HKDF_INFO,
+      info: new TextEncoder().encode(info),
     },
     ikm,
     { name: 'AES-GCM', length: 256 },

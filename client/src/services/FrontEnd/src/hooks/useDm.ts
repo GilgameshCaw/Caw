@@ -20,7 +20,7 @@ import {
   type SenderEnvelope,
 } from '~/services/DmCryptoService'
 import { useDmUnreadStore } from '~/store/dmUnreadStore'
-import { decryptBackupBlob, validateBackupBlobShape, decryptBackupBlobWithKey, encryptBackupBlobWithKey, validatePrfBackupBlobShape } from '~/services/identity/backupBlob'
+import { decryptBackupBlob, validateBackupBlobShape, unwrapDmRecoveryKeyWithPrf, encryptBackupBlobWithKey, validatePrfBackupBlobShape } from '~/services/identity/backupBlob'
 import { signWithPasskey } from '~/services/identity/passkey'
 import { getPasskeyCredential } from '~/constants/passkeyStorage'
 import { buildPrfSalt, prfSecretToAesKey, prfCapableForCredential, markPrfCapable } from '~/services/identity/prf'
@@ -443,10 +443,9 @@ export function useDmClient(tokenId?: number, username?: string) {
       const parsed = JSON.parse(prfBlob)
       if (!validatePrfBackupBlobShape(parsed)) return null
 
-      const aesKey = await prfSecretToAesKey(result.prfSecret)
       let recoveryKey: Uint8Array | null = null
       try {
-        recoveryKey = await decryptBackupBlobWithKey(parsed, aesKey)
+        recoveryKey = await unwrapDmRecoveryKeyWithPrf(parsed, result.prfSecret, ownerAddress)
         const acct = privateKeyToAccount(bytesToHex(recoveryKey))
         const dmSignMessage = (msg: string): Promise<string> =>
           acct.signMessage({ message: msg }).then(sig => sig as string)
@@ -485,7 +484,7 @@ export function useDmClient(tokenId?: number, username?: string) {
       if (!result.prfSecret) return
       const aesKey = await prfSecretToAesKey(result.prfSecret)
       const addr = ownerAddress as `0x${string}`
-      const prfBlob = await encryptBackupBlobWithKey(recoveryKey, aesKey, addr)
+      const prfBlob = await encryptBackupBlobWithKey(recoveryKey, aesKey, addr, { purpose: 'dm-recovery' })
       await apiFetch('/api/wallet/blob/prf', {
         method: 'POST', headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({

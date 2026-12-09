@@ -547,7 +547,7 @@ export async function bootstrapNewUser(opts: {
         try {
           markPrfCapable(credentialId, true)
           const aesKey = await prfSecretToAesKey(capturedPrfSecret)
-          const prfBlob = await encryptBackupBlobWithKey(keypair.privateKey, aesKey, owner)
+          const prfBlob = await encryptBackupBlobWithKey(keypair.privateKey, aesKey, owner, { purpose: 'dm-recovery' })
           // No challenge/signature: the server accepts a FIRST prfBlob write when
           // the caller's session (JWT) is authorized for this address's token AND
           // no prfBlob exists yet. Overwrites still require the passkey gate.
@@ -576,7 +576,7 @@ export async function bootstrapNewUser(opts: {
         markPrfCapable(credentialId, !!sig.prfSecret)
         if (!sig.prfSecret) return false
         const aesKey = await prfSecretToAesKey(sig.prfSecret)
-        const prfBlob = await encryptBackupBlobWithKey(keypair.privateKey, aesKey, owner)
+        const prfBlob = await encryptBackupBlobWithKey(keypair.privateKey, aesKey, owner, { purpose: 'dm-recovery' })
         await apiFetch('/api/wallet/blob/prf', {
           method: 'POST',
           body: JSON.stringify({

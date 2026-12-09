@@ -25,7 +25,7 @@ import { baseSepolia } from 'wagmi/chains'
 import { apiFetch, retryOnIndexing } from '~/api/client'
 import { signWithPasskeyDiscoverable } from '~/services/identity/passkey'
 import { buildPrfSalt, prfSecretToAesKey } from '~/services/identity/prf'
-import { decryptBackupBlobWithKey, validatePrfBackupBlobShape } from '~/services/identity/backupBlob'
+import { unwrapDmRecoveryKeyWithPrf, validatePrfBackupBlobShape } from '~/services/identity/backupBlob'
 import { privateKeyToAccount } from 'viem/accounts'
 import { useIdentitySigning } from '~/components/identity/IdentitySigningProvider'
 import { useAuthStore } from '~/store/authStore'
@@ -259,8 +259,7 @@ export function usePasskeySignIn(): UsePasskeySignIn {
           if (!prfBlob) return
           const parsed = JSON.parse(prfBlob)
           if (!validatePrfBackupBlobShape(parsed)) return
-          const aesKey = await prfSecretToAesKey(signInPrfSecret)
-          recoveryKey = await decryptBackupBlobWithKey(parsed, aesKey)
+          recoveryKey = await unwrapDmRecoveryKeyWithPrf(parsed, signInPrfSecret, ownerAddr)
           let hex = '0x'
           for (let i = 0; i < recoveryKey.length; i++) hex += recoveryKey[i].toString(16).padStart(2, '0')
           const acct = privateKeyToAccount(hex as `0x${string}`)
