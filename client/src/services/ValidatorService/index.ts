@@ -7,7 +7,7 @@ import { prisma }  from '../../prismaClient'
 import getActionType from '../../abi/getActionType'
 import { cawActionsAbi } from '../../abi/generated'
 import { CAW_ACTIONS_ADDRESS, CAW_ACTIONS_ERC1271_ADDRESS, CAW_ADDRESS, WETH_ADDRESS, CAW_ACTIONS_ARCHIVE_ADDRESS, CAW_CHALLENGE_RELAY_ADDRESS } from '../../abi/addresses'
-import { deployments, type Env, type ChainKey } from '../../abi/deployments'
+import { deployments, lzEids, type Env, type ChainKey } from '../../abi/deployments'
 import { WebSocketProvider, JsonRpcProvider, Contract, Interface, keccak256, solidityPacked, AbiCoder } from 'ethers'
 import { packActions, packSignatures, packGroupedSignatures, bytesToHex, getPackedActionSlices, unpackActions, unpackPerActionSigs } from '../../utils/packActions'
 import { buildCheckpointMerkleTree } from '../../utils/checkpointMerkle'
@@ -4301,20 +4301,8 @@ console.log("succeededKeys", succeededKeys)
     // contract when an operator replicates *across* chains — the most
     // common case. Reading deployments[env][chainKey].CawActionsArchive
     // gives the archive that lives on the chain we're actually submitting to.
-    const REPLICATION_CHAIN_META: Record<string, { chainId: number; env: Env; chainKey: ChainKey }> = {
-      'arbitrum-sepolia': { chainId: 421614, env: 'testnet', chainKey: 'L2b' },
-      'arbitrum-one':     { chainId: 42161,  env: 'mainnet', chainKey: 'L2b' },
-      'arbitrum':         { chainId: 42161,  env: 'mainnet', chainKey: 'L2b' },
-      'base-sepolia':     { chainId: 84532,  env: 'testnet', chainKey: 'L2'  },
-      'base':             { chainId: 8453,   env: 'mainnet', chainKey: 'L2'  },
-    }
-    function resolveReplicationArchive(replicationChain: string): { address: string; chainId: number } {
-      const meta = REPLICATION_CHAIN_META[replicationChain]
-      if (!meta) {
-        throw new Error(
-          `REPLICATION_CHAIN="${replicationChain}" — supported keys: ${Object.keys(REPLICATION_CHAIN_META).join(', ')}`
-        )
-      }
+    function resolveReplicationArchive(replicationChain: string): { address: string; chainId: number; lzEid: number } {
+      const meta = resolveReplicationChainMeta(replicationChain)
       const block = deployments[meta.env]?.[meta.chainKey]
       const address = block?.CawActionsArchive
       if (!address) {
@@ -4323,7 +4311,7 @@ console.log("succeededKeys", succeededKeys)
           `(REPLICATION_CHAIN=${replicationChain}) in client/src/abi/deployments.ts`
         )
       }
-      return { address, chainId: meta.chainId }
+      return { address, chainId: meta.chainId, lzEid: meta.lzEid }
     }
 
     // Resolved once getL2bContracts() runs. The fallback to the install-time
@@ -4332,6 +4320,9 @@ console.log("succeededKeys", succeededKeys)
     // operator's storage chain happens to equal their replication chain
     // (rare, but harmless when it's true).
     let OPTIMISTIC_ARCHIVE_ADDRESS: string = CAW_ACTIONS_ARCHIVE_ADDRESS
+    let OPTIMISTIC_ARCHIVE_LZ_EID: number = resolveReplicationChainMeta(
+      process.env.REPLICATION_CHAIN || 'arbitrum-sepolia'
+    ).lzEid
     // One-shot guard so the CLI stake-setup prompt prints once per process,
     // not every 30s when the replicator loop re-fires.
     let underStakedWarned = false
@@ -4448,6 +4439,7 @@ console.log("succeededKeys", succeededKeys)
       const replicationChain = process.env.REPLICATION_CHAIN || 'arbitrum-sepolia'
       const resolved = resolveReplicationArchive(replicationChain)
       OPTIMISTIC_ARCHIVE_ADDRESS = resolved.address
+      OPTIMISTIC_ARCHIVE_LZ_EID = resolved.lzEid
       const expectedChainId = resolved.chainId
 
       const provider = makeJsonRpcProvider(l2bRpcUrl, expectedChainId)
@@ -5543,24 +5535,16 @@ console.log("succeededKeys", succeededKeys)
             // entryHash from the originating tx's calldata.
             const submitted = await decodeArchiveSubmissionFromTx(l2bProvider!, archivedEv.transactionHash)
             if (!submitted) throw new Error('Could not decode submitReplication tx')
-            const submitterPackedHex = submitted.packedActions
-            const submitterR = submitted.r.map(x => String(x))
-
-            const entryHash = startCp === 1
-              ? '0x' + '00'.repeat(32)
-              : await actionsView.networkHashAtCheckpoint(networkId, startCp - 1)
-
-            const packedBytes = Buffer.from(submitterPackedHex.slice(2), 'hex')
-            submitterHashes = foldCheckpointHashes(
-              new Uint8Array(packedBytes), submitterR, entryHash, startCp, endCp, OPTIMISTIC_CHECKPOINT_INTERVAL,
+            const rebuilt = rebuildSubmitterView(
+              submitted,
+              merkleRoot,
+              startCp,
+              endCp,
+              OPTIMISTIC_CHECKPOINT_INTERVAL,
             )
-            if (!submitterHashes) throw new Error('submitter action count mismatch')
-
-            const checkpointIds = Array.from({ length: numCp }, (_, i) => startCp + i)
-            submitterTree = buildCheckpointMerkleTree(checkpointIds, submitterHashes)
-            if (submitterTree.root.toLowerCase() !== merkleRoot.toLowerCase()) {
-              modeA = true
-            }
+            submitterHashes = rebuilt.submitterHashes
+            submitterTree = rebuilt.submitterTree
+            modeA = rebuilt.modeA
           } catch (e: any) {
             console.warn(`[Monitor] Could not rebuild submitter tree for submission ${submissionId}: ${e?.message}`)
           }
@@ -5593,17 +5577,25 @@ console.log("succeededKeys", succeededKeys)
                 return
               }
 
-              const claimedLock = await tryClaimChallengeLock('resolve', submissionId, cpId, w.getAddress().toLowerCase(), 10 * 60 * 1000)
+              const resolveHolder = w.getAddress().toLowerCase()
+              const claimedLock = await tryClaimChallengeLock('resolve', submissionId, cpId, resolveHolder, 10 * 60 * 1000)
               if (!claimedLock) return
 
               console.log(`[Monitor] Resolving challenge for submission ${submissionId} checkpoint ${cpId}...`)
               try {
-                const resolveTx = await archiveW.resolveChallenge(submissionId, cpId, claimedHash, proof, { gasLimit: 500_000 })
+                const gasLimit = await resolveChallengeGasLimit(
+                  archiveW,
+                  submissionId,
+                  cpId,
+                  claimedHash,
+                  proof,
+                )
+                const resolveTx = await archiveW.resolveChallenge(submissionId, cpId, claimedHash, proof, { gasLimit })
                 const resolveReceipt = await resolveTx.wait()
                 console.log(`[Monitor] SLASHED submission ${submissionId}! tx: ${resolveReceipt?.hash}`)
-                await releaseChallengeLock('resolve', submissionId, cpId, 'success', resolveReceipt?.hash)
+                await releaseChallengeLock('resolve', submissionId, cpId, 'success', resolveReceipt?.hash, resolveHolder)
               } catch (e) {
-                await releaseChallengeLock('resolve', submissionId, cpId, 'error')
+                await releaseChallengeLock('resolve', submissionId, cpId, 'error', undefined, resolveHolder)
                 throw e
               }
             } catch (resolveErr: any) {
@@ -5649,7 +5641,7 @@ console.log("succeededKeys", succeededKeys)
             const lockClaimed = await tryClaimChallengeLock('relayBatch', submissionId, 0, holder, 10 * 60 * 1000)
             if (!lockClaimed) return
 
-            const L2B_EID = 40231
+            const L2B_EID = OPTIMISTIC_ARCHIVE_LZ_EID
             const relayAbi = [
               'function relayChallengeBatch(uint32 destEid, uint256 submissionId, uint32 networkId, uint256[] checkpointIds) payable',
               'function quoteChallengeBatch(uint32 destEid, uint256 submissionId, uint32 networkId, uint256[] checkpointIds, bool payInLzToken) view returns (tuple(uint256 nativeFee, uint256 lzTokenFee))',
@@ -5675,9 +5667,9 @@ console.log("succeededKeys", succeededKeys)
               )
               const relayReceipt = await relayTx.wait()
               console.log(`[Monitor] Challenge batch relayed (${reason}) for submission ${submissionId} cps=[${notYetDelivered.join(',')}]. tx: ${relayReceipt?.hash}`)
-              await releaseChallengeLock('relayBatch', submissionId, 0, 'success', relayReceipt?.hash)
+              await releaseChallengeLock('relayBatch', submissionId, 0, 'success', relayReceipt?.hash, holder)
             } catch (e) {
-              await releaseChallengeLock('relayBatch', submissionId, 0, 'error')
+              await releaseChallengeLock('relayBatch', submissionId, 0, 'error', undefined, holder)
               throw e
             }
           }
@@ -5714,13 +5706,9 @@ console.log("succeededKeys", succeededKeys)
                 const submitterPackedHex = submitted.packedActions
                 const submitterR = submitted.r.map(x => String(x))
 
-                // entryHash: honest L2's networkHashAtCheckpoint at startCp-1.
-                // If submitter lied about entryHash, the contract's
-                // dataCommitment check will fail — but that's Mode B which
-                // was caught above, so reaching here means entryHash matched.
-                const entryHash = startCp === 1
-                  ? '0x' + '00'.repeat(32)
-                  : await actionsView.networkHashAtCheckpoint(networkId, startCp - 1)
+                // Always pass the submitter's own committed entryHash so
+                // CawActionsArchive's sub.dataCommitment check matches 100%.
+                const entryHash = submitted.entryHash
 
                 console.log(`[Monitor] Calling slashIncoherentRoot(${submissionId})...`)
                 // slashIncoherentRoot does: keccak check, full hash-chain
@@ -5732,10 +5720,10 @@ console.log("succeededKeys", succeededKeys)
                 )
                 const slashReceipt = await slashTx.wait()
                 console.log(`[Monitor] Mode A SLASHED submission ${submissionId}! tx: ${slashReceipt?.hash}`)
-                await releaseChallengeLock('slashIncoherent', submissionId, 0, 'success', slashReceipt?.hash)
+                await releaseChallengeLock('slashIncoherent', submissionId, 0, 'success', slashReceipt?.hash, lockHolder)
               } catch (e: any) {
                 console.error(`[Monitor] slashIncoherentRoot failed for ${submissionId}: ${e?.shortMessage || e?.message}`)
-                await releaseChallengeLock('slashIncoherent', submissionId, 0, 'error')
+                await releaseChallengeLock('slashIncoherent', submissionId, 0, 'error', undefined, lockHolder)
               }
               continue
             }
@@ -5956,5 +5944,99 @@ console.log("succeededKeys", succeededKeys)
       }
     }
   }
+}
+
+export const REPLICATION_CHAIN_META: Record<
+  string,
+  { chainId: number; env: Env; chainKey: ChainKey }
+> = {
+  'arbitrum-sepolia': { chainId: 421614, env: 'testnet', chainKey: 'L2b' },
+  'arbitrum-one':     { chainId: 42161,  env: 'mainnet', chainKey: 'L2b' },
+  'arbitrum':         { chainId: 42161,  env: 'mainnet', chainKey: 'L2b' },
+  'base-sepolia':     { chainId: 84532,  env: 'testnet', chainKey: 'L2'  },
+  'base':             { chainId: 8453,   env: 'mainnet', chainKey: 'L2'  },
+}
+
+export function resolveReplicationChainMeta(replicationChain: string): {
+  chainId: number
+  env: Env
+  chainKey: ChainKey
+  lzEid: number
+} {
+  const meta = REPLICATION_CHAIN_META[replicationChain]
+  if (!meta) {
+    throw new Error(
+      `REPLICATION_CHAIN="${replicationChain}" — supported keys: ${Object.keys(REPLICATION_CHAIN_META).join(', ')}`
+    )
+  }
+  const lzEid = lzEids[meta.env]?.[meta.chainKey]
+  if (lzEid === undefined) {
+    throw new Error(
+      `No LayerZero EID configured in lzEids for ${meta.env}/${meta.chainKey} (REPLICATION_CHAIN="${replicationChain}")`
+    )
+  }
+  return { ...meta, lzEid }
+}
+
+export function rebuildSubmitterView(
+  submitted: { packedActions: string; r: readonly unknown[]; entryHash: string },
+  merkleRoot: string,
+  startCp: number,
+  endCp: number,
+  checkpointInterval: number = 32,
+): {
+  entryHash: string
+  submitterHashes: string[]
+  submitterTree: ReturnType<typeof buildCheckpointMerkleTree>
+  modeA: boolean
+} {
+  const numCp = endCp - startCp + 1
+  const submitterR = submitted.r.map(x => String(x))
+  const entryHash = submitted.entryHash
+  const packedBytes = Buffer.from(
+    submitted.packedActions.startsWith('0x') ? submitted.packedActions.slice(2) : submitted.packedActions,
+    'hex',
+  )
+  const submitterHashes = foldCheckpointHashes(
+    new Uint8Array(packedBytes),
+    submitterR,
+    entryHash,
+    startCp,
+    endCp,
+    checkpointInterval,
+  )
+  if (!submitterHashes) throw new Error('submitter action count mismatch')
+
+  const checkpointIds = Array.from({ length: numCp }, (_, i) => startCp + i)
+  const submitterTree = buildCheckpointMerkleTree(checkpointIds, submitterHashes)
+  const modeA = submitterTree.root.toLowerCase() !== merkleRoot.toLowerCase()
+  return { entryHash, submitterHashes, submitterTree, modeA }
+}
+
+export const MIN_RESOLVE_CHALLENGE_GAS_LIMIT = 500_000n
+export const MAX_RESOLVE_CHALLENGE_GAS_LIMIT = 10_000_000n
+export const FALLBACK_RESOLVE_CHALLENGE_GAS_LIMIT = 1_500_000n
+
+export async function resolveChallengeGasLimit(
+  archiveW: Contract | { resolveChallenge?: { estimateGas?: (...args: any[]) => Promise<bigint> } },
+  submissionId: bigint | number,
+  cpId: number,
+  claimedHash: string,
+  proof: string[],
+): Promise<bigint> {
+  const estimateFn = (archiveW as any).resolveChallenge?.estimateGas
+  if (typeof estimateFn !== 'function') {
+    return FALLBACK_RESOLVE_CHALLENGE_GAS_LIMIT
+  }
+  const estimated = BigInt(await estimateFn(submissionId, cpId, claimedHash, proof))
+  if (estimated > MAX_RESOLVE_CHALLENGE_GAS_LIMIT) {
+    throw new Error(
+      `estimated gas ${estimated} exceeds MAX_RESOLVE_CHALLENGE_GAS_LIMIT (${MAX_RESOLVE_CHALLENGE_GAS_LIMIT})`,
+    )
+  }
+  const withMargin = (estimated * 120n + 99n) / 100n
+  if (withMargin < MIN_RESOLVE_CHALLENGE_GAS_LIMIT) return MIN_RESOLVE_CHALLENGE_GAS_LIMIT
+  if (withMargin > MAX_RESOLVE_CHALLENGE_GAS_LIMIT) return MAX_RESOLVE_CHALLENGE_GAS_LIMIT
+  return withMargin
 }
 
