@@ -167,80 +167,94 @@ contract MarketplaceHandler is Test {
         return address(0);
     }
 
+    function _ensureActiveAuction(uint256 seed, bool useToken) internal returns (uint256) {
+        address wantPayTok = useToken ? address(payToken) : address(0);
+        uint256 len = activeAuctionIds.length;
+        for (uint256 i = 0; i < len; i++) {
+            uint256 lid = activeAuctionIds[(seed + i) % len];
+            (, , address payTok, CawProfileMarketplace.ListingType lt, , , , uint64 endTime, , , bool active) = mp.listings(lid);
+            if (active && lt == CawProfileMarketplace.ListingType.ENGLISH_AUCTION && payTok == wantPayTok && block.timestamp < endTime) {
+                return lid;
+            }
+        }
+        // No live auction of the requested currency; create one on any unlisted token
+        uint256 tlen = tokenIds.length;
+        for (uint256 i = 0; i < tlen; i++) {
+            uint32 tid = tokenIds[(seed + i) % tlen];
+            if (mp.listingByTokenId(tid) != 0) continue;
+            address seller = profile.ownerOf(tid);
+            vm.prank(seller);
+            try mp.createListing(tid, CawProfileMarketplace.ListingType.ENGLISH_AUCTION, wantPayTok, 0.05 ether, 0, 1 days) returns (uint256 lid) {
+                if (lid > maxListingId) maxListingId = lid;
+                activeAuctionIds.push(lid);
+                return lid;
+            } catch {}
+        }
+        return 0;
+    }
+
     function placeBid(uint256 listingSeed, uint256 bidderSeed, uint256 bidInc) external {
         placeBidInvocations++;
-        uint256 len = activeAuctionIds.length;
-        if (len == 0) return;
+        uint256 lid = _ensureActiveAuction(listingSeed, false);
+        if (lid == 0) return;
 
-        for (uint256 i = 0; i < len; i++) {
-            uint256 lid = activeAuctionIds[(listingSeed + i) % len];
-            (
-                ,
-                address seller,
-                address payTok,
-                CawProfileMarketplace.ListingType lt,
-                uint256 startPrice,
-                ,
-                ,
-                uint64 endTime,
-                uint256 highestBid,
-                address highestBidder,
-                bool active
-            ) = mp.listings(lid);
-            if (!active || lt != CawProfileMarketplace.ListingType.ENGLISH_AUCTION || payTok != address(0)) continue;
-            if (block.timestamp >= endTime) continue;
+        (
+            ,
+            address seller,
+            ,
+            ,
+            uint256 startPrice,
+            ,
+            ,
+            ,
+            uint256 highestBid,
+            address highestBidder,
+            
+        ) = mp.listings(lid);
 
-            address bidder = _pickOtherActor(bidderSeed, seller, highestBidder);
-            if (bidder == address(0)) continue;
+        address bidder = _pickOtherActor(bidderSeed, seller, highestBidder);
+        if (bidder == address(0)) return;
 
-            uint256 minBid = highestBid == 0 ? startPrice : highestBid + (highestBid * 500) / 10_000 + 1;
-            uint256 amount = minBid + bound(bidInc, 0, 0.2 ether);
-            if (bidder.balance < amount) vm.deal(bidder, amount + 1 ether);
+        uint256 minBid = highestBid == 0 ? startPrice : highestBid + (highestBid * 500) / 10_000 + 1;
+        uint256 amount = minBid + bound(bidInc, 0, 0.2 ether);
+        if (bidder.balance < amount) vm.deal(bidder, amount + 1 ether);
 
-            vm.prank(bidder);
-            try mp.placeBid{value: amount}(lid) {
-                placeBidEffective++;
-            } catch {}
-            return;
-        }
+        vm.prank(bidder);
+        try mp.placeBid{value: amount}(lid) {
+            placeBidEffective++;
+        } catch {}
     }
 
     function placeBidWithToken(uint256 listingSeed, uint256 bidderSeed, uint256 bidInc) external {
         placeBidWithTokenInvocations++;
-        uint256 len = activeAuctionIds.length;
-        if (len == 0) return;
+        uint256 lid = _ensureActiveAuction(listingSeed, true);
+        if (lid == 0) return;
 
-        for (uint256 i = 0; i < len; i++) {
-            uint256 lid = activeAuctionIds[(listingSeed + i) % len];
-            (
-                ,
-                address seller,
-                address payTok,
-                CawProfileMarketplace.ListingType lt,
-                uint256 startPrice,
-                ,
-                ,
-                uint64 endTime,
-                uint256 highestBid,
-                address highestBidder,
-                bool active
-            ) = mp.listings(lid);
-            if (!active || lt != CawProfileMarketplace.ListingType.ENGLISH_AUCTION || payTok == address(0)) continue;
-            if (block.timestamp >= endTime) continue;
+        (
+            ,
+            address seller,
+            ,
+            ,
+            uint256 startPrice,
+            ,
+            ,
+            ,
+            uint256 highestBid,
+            address highestBidder,
+            
+        ) = mp.listings(lid);
 
-            address bidder = _pickOtherActor(bidderSeed, seller, highestBidder);
-            if (bidder == address(0)) continue;
+        address bidder = _pickOtherActor(bidderSeed, seller, highestBidder);
+        if (bidder == address(0)) return;
 
-            uint256 minBid = highestBid == 0 ? startPrice : highestBid + (highestBid * 500) / 10_000 + 1;
-            uint256 amount = minBid + bound(bidInc, 0, 0.2 ether);
-            if (payToken.balanceOf(bidder) < amount) payToken.mint(bidder, amount + 1 ether);
+        uint256 minBid = highestBid == 0 ? startPrice : highestBid + (highestBid * 500) / 10_000 + 1;
+        uint256 amount = minBid + bound(bidInc, 0, 0.2 ether);
+        if (payToken.balanceOf(bidder) < amount) payToken.mint(bidder, amount + 1 ether);
 
-            vm.prank(bidder);
-            try mp.placeBidWithToken(lid, amount) {
-                placeBidWithTokenEffective++;
-            } catch {}
-            return;
-        }
+        vm.prank(bidder);
+        try mp.placeBidWithToken(lid, amount) {
+            placeBidWithTokenEffective++;
+        } catch {}
     }
 
     function cancelListing(uint256 listingSeed) external {
@@ -537,13 +551,5 @@ contract MarketplaceEscrowInvariantTest is Test {
         console2.log("RUN_MP_SETTLE", handler.settleAuctionEffective(), handler.settleAuctionInvocations());
         console2.log("RUN_MP_RECLAIM", handler.reclaimBidEffective(), handler.reclaimBidInvocations());
         console2.log("RUN_MP_REFUND", handler.refundDefaultedAuctionEffective(), handler.refundDefaultedAuctionInvocations());
-    }
-
-    function invariant_callSummary() public view {
-        console2.log("placeBid (effective/invocations):", handler.placeBidEffective(), handler.placeBidInvocations());
-        console2.log("placeBidWithToken (effective/invocations):", handler.placeBidWithTokenEffective(), handler.placeBidWithTokenInvocations());
-        console2.log("settleAuction (effective/invocations):", handler.settleAuctionEffective(), handler.settleAuctionInvocations());
-        console2.log("reclaimBid (effective/invocations):", handler.reclaimBidEffective(), handler.reclaimBidInvocations());
-        console2.log("refundDefaultedAuction (effective/invocations):", handler.refundDefaultedAuctionEffective(), handler.refundDefaultedAuctionInvocations());
     }
 }

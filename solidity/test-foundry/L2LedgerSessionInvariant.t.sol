@@ -257,10 +257,6 @@ contract L2LedgerSessionInvariantTest is Test {
         console2.log("RUN_L2_EXPIRED", handler.effectiveExpiredChecks());
     }
 
-    function invariant_callSummary() public view {
-        console2.log("L2 effectiveExpiredChecks:", handler.effectiveExpiredChecks());
-    }
-
     function invariant_noNegativeOrPhantomBalance() public view {
         assertEq(ledger.cawBalanceOf(handler.UNDEPOSITED_TOKEN()), 0, "Undeposited token gained phantom balance");
         for (uint256 i = 0; i < activeTokens.length; i++) {

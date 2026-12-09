@@ -353,10 +353,4 @@ contract L1AccountingInvariantTest is Test {
         console2.log("RUN_L1_AM", handler.authCeilingLowerCount(), handler.mintCeilingLowerCount());
         console2.log("RUN_L1_REJ", handler.aboveCeilingRejectedCount());
     }
-
-    function invariant_callSummary() public view {
-        console2.log("L1 ceiling lowers (w/d):", handler.withdrawCeilingLowerCount(), handler.depositCeilingLowerCount());
-        console2.log("L1 ceiling lowers (a/m):", handler.authCeilingLowerCount(), handler.mintCeilingLowerCount());
-        console2.log("L1 aboveCeilingRejectedCount:", handler.aboveCeilingRejectedCount());
-    }
 }
