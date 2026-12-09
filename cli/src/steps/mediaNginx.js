@@ -263,8 +263,9 @@ export async function configureMediaNginx(installDir) {
 
   // Refuse to clobber a hand-managed file. The marker comment is our
   // signal that this file came from us.
-  const existing = fs.existsSync(sitesAvailable) ? fs.readFileSync(sitesAvailable, 'utf8') : null
-  if (existing && !existing.startsWith(MARKER)) {
+  const existing = fs.existsSync(sitesAvailable) ? fs.readFileSync(sitesAvailable) : null
+  const existingText = existing?.toString('utf8')
+  if (existingText && !existingText.startsWith(MARKER)) {
     console.log(warn(`  ${sitesAvailable} exists and was not written by caw — leaving it alone.`))
     console.log(dim(`  If you want caw to manage this file, delete it and re-run 'caw update'.`))
     return { status: 'foreign-file', mediaHost }
@@ -277,7 +278,7 @@ export async function configureMediaNginx(installDir) {
   // nginx-test belt-and-braces is cheap and surfaces problems like a
   // missing /var/cache/nginx that earlier attempts left behind.
   const symlinkPresent = fs.existsSync(sitesEnabled)
-  if (existing === conf && symlinkPresent) {
+  if (existingText === conf && symlinkPresent) {
     try {
       execSync('nginx -t', { stdio: 'pipe' })
       return { status: 'unchanged', mediaHost }
@@ -293,23 +294,31 @@ export async function configureMediaNginx(installDir) {
   if (prefix) console.log(dim(`  bucket prefix: ${prefix} (per-install isolation)`))
 
   const spinner = ora('Writing media-host server block...').start()
+  let linkCreated = false
   try {
     fs.writeFileSync(sitesAvailable, conf)
-    if (!fs.existsSync(sitesEnabled)) fs.symlinkSync(sitesAvailable, sitesEnabled)
+    if (!fs.existsSync(sitesEnabled)) {
+      fs.symlinkSync(sitesAvailable, sitesEnabled)
+      linkCreated = true
+    }
     spinner.succeed(`Wrote ${sitesAvailable}`)
-  } catch (e) {
-    spinner.fail('Failed to write media nginx config')
-    throw e
-  }
 
-  const reload = ora('Testing + reloading nginx...').start()
-  try {
+    spinner.start('Testing + reloading nginx...')
     execSync('nginx -t', { stdio: 'pipe' })
     execSync('systemctl reload nginx', { stdio: 'pipe' })
-    reload.succeed('nginx reloaded')
+    spinner.succeed('nginx reloaded')
   } catch (e) {
-    reload.fail('nginx config test failed')
-    console.log(warn(`  Inspect with: nginx -t`))
+    spinner.fail('Media nginx setup failed — restoring the previous vhost state')
+    try {
+      try {
+        if (linkCreated) fs.unlinkSync(sitesEnabled)
+      } finally {
+        if (existing === null) fs.rmSync(sitesAvailable, { force: true })
+        else fs.writeFileSync(sitesAvailable, existing)
+      }
+    } catch (rollbackError) {
+      throw new AggregateError([e, rollbackError], `Media nginx setup failed and rollback failed: ${rollbackError.message}`)
+    }
     throw e
   }
 
