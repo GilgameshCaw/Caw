@@ -2233,276 +2233,16 @@ export const validatorService: Service = {
     // 2026-05-13.
     let _submitChain: Promise<unknown> = Promise.resolve()
 
-    async function submitProcessActions(
-      validatorId: number,
-      multiData: { actions: any[]; v: number[]; r: string[]; s: string[]; packedActions: string; packedSigs: string },
-      quote: { nativeFee: bigint; withdrawFee: bigint; withdrawLzTokenAmount: bigint },
-      rawGasLimit: bigint,
-      retryCount: number = 0
-    ) {
-      const maxRetries = 3
-      const gasBumpPercent = 15 // Increase gas by 15% on each retry
-
-      // Wait until any prior submission has at least read its nonce and
-      // submitted. We don't wait for the receipt — that would unnecessarily
-      // serialize all on-chain confirmation latency. Just the "fetch nonce
-      // → sendTransaction" race is what we're fixing.
-      const prev = _submitChain
-      let releaseSlot: () => void = () => {}
-      _submitChain = new Promise<void>(resolve => { releaseSlot = resolve })
-      try {
-        await prev
-      } catch { /* prior failed — fine, continue */ }
-
-      const feeData = await httpProvider.getFeeData();
-
-      // Pre-fetch nonce so sendTransaction doesn't need to (throttle handles spacing)
-      const nonce = await httpProvider.getTransactionCount(signer.getAddress(), 'pending')
-
-      // Bump gas fees on retry to handle REPLACEMENT_UNDERPRICED errors
-      let maxFeePerGas = feeData.maxFeePerGas ?? BigInt(0)
-      let maxPriorityFeePerGas = feeData.maxPriorityFeePerGas ?? BigInt(0)
-
-      if (retryCount > 0) {
-        const multiplier = BigInt(100 + (gasBumpPercent * retryCount))
-        maxFeePerGas = (maxFeePerGas * multiplier) / BigInt(100)
-        maxPriorityFeePerGas = (maxPriorityFeePerGas * multiplier) / BigInt(100)
-        console.log(`[submitProcessActions] Retry ${retryCount}/${maxRetries}, bumped gas by ${gasBumpPercent * retryCount}%`)
-      }
-
-      try {
-        // Encode calldata. Picks the ZK path when ZK_PROVER_ENABLED=1 AND a
-        // proof is staged for this exact tuple; otherwise sig path. The proof
-        // is consumed here (single-use) so a retry doesn't accidentally reuse
-        // a stale proof — retries fall back to sig path automatically.
-        const { calldata: txData, isZk } = encodeProcessActionsCalldata(
-          validatorId,
-          multiData,
-          quote,
-          { consume: true },
-        )
-
-        if (!txData || txData === '0x' || txData.length < 10) {
-          console.error('[submitProcessActions] CRITICAL: encodeFunctionData returned empty/invalid data:', {
-            txData,
-            validatorId,
-            actionsCount: multiData.actions.length,
-            withdrawFee: quote.withdrawFee.toString(),
-            withdrawLzTokenAmount: quote.withdrawLzTokenAmount.toString(),
-          })
-          throw new Error(`encodeFunctionData produced invalid calldata: "${txData}"`)
-        }
-        if (isZk) {
-          console.log(`[submitProcessActions] ZK path: ${multiData.actions.length} action(s) with staged proof`)
-        }
-
-        // TEMPORARY (task #163 diagnostic): capture large-batch calldata so
-        // we can replay estimateGas against it on multiple RPCs to verify
-        // whether the April 21 "Infura fails on large calldata" issue still
-        // reproduces. Captures batches with ≥ 50 actions. Safe to delete
-        // once task #163 is complete.
-        if (multiData.actions.length >= 50) {
-          try {
-            const fs = require('fs')
-            const path = require('path')
-            const capture = {
-              ts: new Date().toISOString(),
-              actionsCount: multiData.actions.length,
-              calldataBytes: (txData.length - 2) / 2,
-              to: CAW_ACTIONS_ADDRESS,
-              from: signer.getAddress(),
-              data: txData,
-              value: quote.nativeFee.toString(),
-              gasLimit: rawGasLimit.toString(),
-              chainId: 84532,
-            }
-            const dir = '/tmp/caw-large-batch-captures'
-            fs.mkdirSync(dir, { recursive: true })
-            const file = path.join(dir, `batch-${multiData.actions.length}-${Date.now()}.json`)
-            fs.writeFileSync(file, JSON.stringify(capture, null, 2))
-            console.log(`[CAPTURE] Wrote large-batch payload (${multiData.actions.length} actions, ${capture.calldataBytes}B calldata) → ${file}`)
-          } catch (e) {
-            console.warn(`[CAPTURE] Failed to write batch capture: ${e}`)
-          }
-        }
-
-        // All params pre-populated so ethers makes exactly 1 RPC call (eth_sendRawTransaction)
-        // Funnel through the shared-wallet lock so this ECDSA submit can't race
-        // the Quick-Sign session register/revoke (sessions.ts) for the same
-        // nonce. _submitChain already orders ECDSA vs ERC-1271; withWalletLock
-        // extends that ordering across modules. The existing retry loop here
-        // (gasBumpPercent × retryCount on REPLACEMENT_UNDERPRICED) still covers
-        // the residual read-then-send window.
-        const tx = await withWalletLock(signer.getAddress(), () =>
-          signer.asEthersSigner().sendTransaction({
-            to:    CAW_ACTIONS_ADDRESS,
-            data:  txData,
-            value: quote.nativeFee,
-            nonce,
-            gasLimit: rawGasLimit,
-            maxFeePerGas,
-            maxPriorityFeePerGas,
-            chainId: 84532,
-            type: 2,
-          })
-        )
-        // Submission is in the mempool — release the nonce-serialization
-        // slot so the next caller can fetch its own nonce. We don't wait
-        // for tx confirmation here, which would needlessly block parallel
-        // submissions on chain latency.
-        releaseSlot()
-        console.log(`[submitProcessActions] Sent ${multiData.actions.length} action(s), tx=${tx.hash}`)
-
-        const receipt = await tx.wait()
-
-        // ActionsProcessed / ActionsProcessedZk are now calldata commitments
-        // (event carries batchHash + counts; the packedActions blob lives in
-        // tx.input). We don't need to fetch bytes back from the event because
-        // we already have them in scope as multiData.packedActions, but we
-        // still parse the log to confirm the contract emitted it and to read
-        // the ZK actionsExecutedBitmap when present.
-        const evt = receipt?.logs
-          ?.map(log => { try { return iface.parseLog(log) } catch { return null } })
-          ?.find(x => x?.name === 'ActionsProcessed' || x?.name === 'ActionsProcessedZk')
-
-        if (!evt) {
-          console.error("[submitProcessActions] ActionsProcessed[Zk] event missing from receipt!")
-          console.error("[submitProcessActions] Receipt logs:", receipt?.logs)
-          throw new Error('ActionsProcessed event missing')
-        }
-
-        // Decode packed bytes from the local multiData we just submitted —
-        // the source of truth, identical to what's in tx.input.
-        const packedHex = multiData.packedActions
-        const packedBuf = new Uint8Array((packedHex.startsWith('0x') ? packedHex.slice(2) : packedHex).match(/.{2}/g)!.map(b => parseInt(b, 16)))
-        const decoded = unpackActions(packedBuf)
-
-        // ZK path: filter by actionsExecutedBitmap. A 0 bit means the action
-        // was skip-don't-revert'd (e.g. cawonce already used by a competing
-        // sig-path tx). Only the executed actions should flow downstream as
-        // 'processed' — the others will be retried via the normal lifecycle.
-        const bitmap: bigint = evt.name === 'ActionsProcessedZk'
-          ? BigInt(evt.args.actionsExecutedBitmap?.toString() ?? '0')
-          : ((1n << BigInt(decoded.length)) - 1n)
-        const processed = decoded
-          .map((a, i) => ({ a, executed: (bitmap & (1n << BigInt(i))) !== 0n }))
-          .filter(x => x.executed)
-          .map(x => ({
-            senderId: Number(x.a.senderId),
-            cawonce:  Number(x.a.cawonce),
-          }))
-        const skipped = decoded.length - processed.length
-        const skipNote = skipped > 0 ? ` [zk-skipped ${skipped}]` : ''
-        console.log(`[submitProcessActions] Confirmed in block ${receipt?.blockNumber} (${processed.length} action(s))${skipNote}`)
-        return { processed, receipt }
-      } catch (err: any) {
-        // Handle "oversized data" — tx calldata exceeds the 128KB protocol limit.
-        // Split the batch in half and try again. Uses recursion with a shrinking
-        // multiData so at worst we end up submitting one action at a time.
-        if (err.message?.includes('oversized data') && multiData.actions.length > 1) {
-          const halfLen = Math.floor(multiData.actions.length / 2)
-          console.warn(`[submitProcessActions] Oversized tx (${multiData.actions.length} actions). Splitting in half — sending first ${halfLen}, deferring the rest.`)
-          const slicedActions = multiData.actions.slice(0, halfLen)
-          const slicedV = multiData.v.slice(0, halfLen)
-          const slicedR = multiData.r.slice(0, halfLen)
-          const slicedS = multiData.s.slice(0, halfLen)
-          // H-1: repack the sliced sub-arrays so the recursive call receives valid
-          // packed bytes instead of undefined (which caused an ABI-encode throw or
-          // zero-length calldata → on-chain revert).
-          //
-          // For packedActions: same mapping buildMultiActionData uses at line ~1463.
-          // For packedSigs: multiData.v/r/s are FLAT per-action arrays; the grouped
-          // structure (groupSize > 1 for ActionBatch rows) is not preserved in
-          // multiData. We use packSignatures (groupSize=1 per action) here because:
-          //   (a) The calldata-size cap in fetchBoundedCandidates already rolls back
-          //       any partial ActionBatch group before it overflows, so in practice
-          //       all batch-group rows either fit together or are deferred — meaning
-          //       the oversized-data split won't bisect a live batch group.
-          //   (b) Even if it did, the on-chain revert is the same behaviour as the
-          //       existing bug (which crashed before even reaching the RPC).
-          // A future improvement is to carry groups[] in multiData and slice them
-          // here, but that requires broader refactoring beyond this surgical fix.
-          const firstHalf = {
-            actions: slicedActions,
-            v: slicedV,
-            r: slicedR,
-            s: slicedS,
-            packedActions: bytesToHex(packActions(slicedActions.map((a: any) => ({
-              actionType: Number(a.actionType),
-              senderId: Number(a.senderId),
-              receiverId: Number(a.receiverId || 0),
-              receiverCawonce: Number(a.receiverCawonce || 0),
-              // v1→v2 rename leftover: ActionForPacking requires `networkId`.
-              networkId: Number(a.networkId),
-              cawonce: Number(a.cawonce),
-              recipients: (a.recipients || []).map(Number),
-              amounts: a.amounts.map((x: any) => BigInt(x)),
-              text: a.text || '0x',
-            })))),
-            packedSigs: bytesToHex(packSignatures(
-              slicedV.map((v: number, i: number) => ({ v, r: slicedR[i], s: slicedS[i] }))
-            )),
-          }
-          // Note: quote was computed for the full batch. The withdraw-related
-          // portion should still be ≥ what we need for this smaller batch.
-          return submitProcessActions(validatorId, firstHalf, quote, rawGasLimit, 0)
-        }
-
-        // Handle REPLACEMENT_UNDERPRICED - retry with higher gas
-        if (err.code === 'REPLACEMENT_UNDERPRICED' || err.message?.includes('replacement transaction underpriced')) {
-          if (retryCount < maxRetries) {
-            console.log(`[submitProcessActions] REPLACEMENT_UNDERPRICED error - retrying with higher gas (attempt ${retryCount + 1}/${maxRetries})`)
-            // Wait a moment for the mempool to update
-            await new Promise(resolve => setTimeout(resolve, 1000))
-            return submitProcessActions(validatorId, multiData, quote, rawGasLimit, retryCount + 1)
-          } else {
-            console.error(`[submitProcessActions] Max retries (${maxRetries}) exceeded for REPLACEMENT_UNDERPRICED error`)
-          }
-        }
-
-        // Handle "already known" - transaction is already in mempool, wait for it
-        if (err.code === 'ALREADY_KNOWN' || err.message?.includes('already known')) {
-          console.log('[submitProcessActions] Transaction already known in mempool - waiting for confirmation...')
-          // Wait and check if it gets mined
-          await new Promise(resolve => setTimeout(resolve, 5000))
-          // The transaction might have been mined by now, but we can't track it without the hash
-          // Just propagate the error and let it retry on next poll
-        }
-
-        // Handle nonce issues - get fresh nonce and retry
-        if (err.message?.includes('nonce') && retryCount < maxRetries) {
-          console.log(`[submitProcessActions] Nonce issue detected - waiting and retrying (attempt ${retryCount + 1}/${maxRetries})`)
-          await new Promise(resolve => setTimeout(resolve, 2000))
-          return submitProcessActions(validatorId, multiData, quote, rawGasLimit, retryCount + 1)
-        }
-
-        // Handle transient RPC/network errors - retry with backoff
-        const isTransient = err.code === 'UNKNOWN_ERROR' ||
-          err.code === 'SERVER_ERROR' ||
-          err.code === 'TIMEOUT' ||
-          err.code === 'NETWORK_ERROR' ||
-          err.message?.includes('error sending request') ||
-          err.message?.includes('could not coalesce') ||
-          err.message?.includes('ECONNREFUSED') ||
-          err.message?.includes('ETIMEDOUT') ||
-          err.message?.includes('fetch failed') ||
-          err.message?.includes('network error')
-
-        if (isTransient && retryCount < maxRetries) {
-          const delay = Math.min(2000 * (retryCount + 1), 10000)
-          console.log(`[submitProcessActions] Transient RPC error - retrying in ${delay}ms (attempt ${retryCount + 1}/${maxRetries}): ${err.message?.substring(0, 100)}`)
-          await new Promise(resolve => setTimeout(resolve, delay))
-          return submitProcessActions(validatorId, multiData, quote, rawGasLimit, retryCount + 1)
-        }
-
-        throw err
-      } finally {
-        // Always release the nonce-serialization slot, even if sendTransaction
-        // threw before we reached the success-path release above. Idempotent —
-        // resolving an already-resolved promise is a no-op.
-        releaseSlot()
-      }
-    }
+    const submitProcessActions = createSubmitProcessActions({
+      getSubmitChain: () => _submitChain,
+      setSubmitChain: (next) => { _submitChain = next },
+      httpProvider,
+      signer,
+      cawActionsAddress: CAW_ACTIONS_ADDRESS,
+      iface,
+      encodeProcessActionsCalldata,
+      withWalletLock,
+    })
 
     // Recovery for batch tx reverts that aren't transient. Two cases:
     //   (a) Mirror race: re-simulation flags one or more cawonces as used.
@@ -5954,6 +5694,309 @@ console.log("succeededKeys", succeededKeys)
         const count = await prisma.txQueue.count({ where: { status: 'pending' } })
         return `pending=${count}`
       }
+    }
+  }
+}
+
+export interface SubmitProcessActionsDeps {
+  getSubmitChain: () => Promise<unknown>
+  setSubmitChain: (next: Promise<unknown>) => void
+  httpProvider: {
+    getFeeData: () => Promise<{ maxFeePerGas?: bigint | null; maxPriorityFeePerGas?: bigint | null }>
+    getTransactionCount: (address: string, blockTag: string) => Promise<number>
+  }
+  signer: {
+    getAddress: () => string
+    asEthersSigner: () => {
+      sendTransaction: (tx: any) => Promise<{
+        hash: string
+        wait: () => Promise<{ blockNumber?: number; logs?: readonly any[] } | null>
+      }>
+    }
+  }
+  cawActionsAddress: string
+  iface: { parseLog: (log: any) => any }
+  encodeProcessActionsCalldata: (
+    validatorId: number,
+    multiData: any,
+    quote: any,
+    opts: { consume: boolean },
+  ) => { calldata: string; isZk: boolean }
+  withWalletLock: <T>(address: string, fn: () => Promise<T>) => Promise<T>
+  sleep?: (ms: number) => Promise<void>
+}
+
+export function createSubmitProcessActions(deps: SubmitProcessActionsDeps) {
+  const {
+    getSubmitChain,
+    setSubmitChain,
+    httpProvider,
+    signer,
+    cawActionsAddress,
+    iface,
+    encodeProcessActionsCalldata,
+    withWalletLock,
+    sleep = (ms: number) => new Promise(resolve => setTimeout(resolve, ms)),
+  } = deps
+
+  return async function submitProcessActions(
+    validatorId: number,
+    multiData: { actions: any[]; v: number[]; r: string[]; s: string[]; packedActions: string; packedSigs: string },
+    quote: { nativeFee: bigint; withdrawFee: bigint; withdrawLzTokenAmount: bigint },
+    rawGasLimit: bigint,
+    retryCount: number = 0,
+  ): Promise<{ processed: { senderId: number; cawonce: number }[]; receipt: any }> {
+    const maxRetries = 3
+    const gasBumpPercent = 15 // Increase gas by 15% on each retry
+
+    // Wait until any prior submission has at least read its nonce and
+    // submitted. We don't wait for the receipt — that would unnecessarily
+    // serialize all on-chain confirmation latency. Just the "fetch nonce
+    // → sendTransaction" race is what we're fixing.
+    const prev = getSubmitChain()
+    let releaseSlot: () => void = () => {}
+    setSubmitChain(new Promise<void>(resolve => { releaseSlot = resolve }))
+    try {
+      await prev
+    } catch { /* prior failed — fine, continue */ }
+
+    try {
+      const feeData = await httpProvider.getFeeData()
+
+      // Bump gas fees on retry to handle REPLACEMENT_UNDERPRICED errors
+      let maxFeePerGas = feeData.maxFeePerGas ?? BigInt(0)
+      let maxPriorityFeePerGas = feeData.maxPriorityFeePerGas ?? BigInt(0)
+
+      if (retryCount > 0) {
+        const multiplier = BigInt(100 + (gasBumpPercent * retryCount))
+        maxFeePerGas = (maxFeePerGas * multiplier) / BigInt(100)
+        maxPriorityFeePerGas = (maxPriorityFeePerGas * multiplier) / BigInt(100)
+        console.log(`[submitProcessActions] Retry ${retryCount}/${maxRetries}, bumped gas by ${gasBumpPercent * retryCount}%`)
+      }
+
+      // Encode calldata. Picks the ZK path when ZK_PROVER_ENABLED=1 AND a
+      // proof is staged for this exact tuple; otherwise sig path. The proof
+      // is consumed here (single-use) so a retry doesn't accidentally reuse
+      // a stale proof — retries fall back to sig path automatically.
+      const { calldata: txData, isZk } = encodeProcessActionsCalldata(
+        validatorId,
+        multiData,
+        quote,
+        { consume: true },
+      )
+
+      if (!txData || txData === '0x' || txData.length < 10) {
+        console.error('[submitProcessActions] CRITICAL: encodeFunctionData returned empty/invalid data:', {
+          txData,
+          validatorId,
+          actionsCount: multiData.actions.length,
+          withdrawFee: quote.withdrawFee.toString(),
+          withdrawLzTokenAmount: quote.withdrawLzTokenAmount.toString(),
+        })
+        throw new Error(`encodeFunctionData produced invalid calldata: "${txData}"`)
+      }
+      if (isZk) {
+        console.log(`[submitProcessActions] ZK path: ${multiData.actions.length} action(s) with staged proof`)
+      }
+
+      // TEMPORARY (task #163 diagnostic): capture large-batch calldata so
+      // we can replay estimateGas against it on multiple RPCs to verify
+      // whether the April 21 "Infura fails on large calldata" issue still
+      // reproduces. Captures batches with ≥ 50 actions. Safe to delete
+      // once task #163 is complete.
+      if (multiData.actions.length >= 50) {
+        try {
+          const fs = require('fs')
+          const path = require('path')
+          const capture = {
+            ts: new Date().toISOString(),
+            actionsCount: multiData.actions.length,
+            calldataBytes: (txData.length - 2) / 2,
+            to: cawActionsAddress,
+            from: signer.getAddress(),
+            data: txData,
+            value: quote.nativeFee.toString(),
+            gasLimit: rawGasLimit.toString(),
+            chainId: 84532,
+          }
+          const dir = '/tmp/caw-large-batch-captures'
+          fs.mkdirSync(dir, { recursive: true })
+          const file = path.join(dir, `batch-${multiData.actions.length}-${Date.now()}.json`)
+          fs.writeFileSync(file, JSON.stringify(capture, null, 2))
+          console.log(`[CAPTURE] Wrote large-batch payload (${multiData.actions.length} actions, ${capture.calldataBytes}B calldata) → ${file}`)
+        } catch (e) {
+          console.warn(`[CAPTURE] Failed to write batch capture: ${e}`)
+        }
+      }
+
+      // All params pre-populated so ethers makes exactly 1 RPC call (eth_sendRawTransaction)
+      // Funnel through the shared-wallet lock so this ECDSA submit can't race
+      // the Quick-Sign session register/revoke (sessions.ts) for the same
+      // nonce. _submitChain already orders ECDSA vs ERC-1271; withWalletLock
+      // extends that ordering across modules. The existing retry loop here
+      // (gasBumpPercent × retryCount on REPLACEMENT_UNDERPRICED) still covers
+      // the residual read-then-send window.
+      const tx = await withWalletLock(signer.getAddress(), async () => {
+        // Read the pending nonce INSIDE the lock so no other send (session
+        // register/revoke, ERC-1271 submit) can grab the same nonce between
+        // the read and the broadcast.
+        const nonce = await httpProvider.getTransactionCount(signer.getAddress(), 'pending')
+        return signer.asEthersSigner().sendTransaction({
+          to: cawActionsAddress,
+          data: txData,
+          value: quote.nativeFee,
+          nonce,
+          gasLimit: rawGasLimit,
+          maxFeePerGas,
+          maxPriorityFeePerGas,
+          chainId: 84532,
+          type: 2,
+        })
+      })
+      // Submission is in the mempool — release the nonce-serialization
+      // slot so the next caller can fetch its own nonce. We don't wait
+      // for tx confirmation here, which would needlessly block parallel
+      // submissions on chain latency.
+      releaseSlot()
+      console.log(`[submitProcessActions] Sent ${multiData.actions.length} action(s), tx=${tx.hash}`)
+
+      const receipt = await tx.wait()
+
+      // ActionsProcessed / ActionsProcessedZk are now calldata commitments
+      // (event carries batchHash + counts; the packedActions blob lives in
+      // tx.input). We don't need to fetch bytes back from the event because
+      // we already have them in scope as multiData.packedActions, but we
+      // still parse the log to confirm the contract emitted it and to read
+      // the ZK actionsExecutedBitmap when present.
+      const evt = receipt?.logs
+        ?.map((log: any) => { try { return iface.parseLog(log) } catch { return null } })
+        ?.find((x: any) => x?.name === 'ActionsProcessed' || x?.name === 'ActionsProcessedZk')
+
+      if (!evt) {
+        console.error('[submitProcessActions] ActionsProcessed[Zk] event missing from receipt!')
+        console.error('[submitProcessActions] Receipt logs:', receipt?.logs)
+        throw new Error('ActionsProcessed event missing')
+      }
+
+      // Decode packed bytes from the local multiData we just submitted —
+      // the source of truth, identical to what's in tx.input.
+      const packedHex = multiData.packedActions
+      const packedBuf = new Uint8Array((packedHex.startsWith('0x') ? packedHex.slice(2) : packedHex).match(/.{2}/g)!.map(b => parseInt(b, 16)))
+      const decoded = unpackActions(packedBuf)
+
+      // ZK path: filter by actionsExecutedBitmap. A 0 bit means the action
+      // was skip-don't-revert'd (e.g. cawonce already used by a competing
+      // sig-path tx). Only the executed actions should flow downstream as
+      // 'processed' — the others will be retried via the normal lifecycle.
+      const bitmap: bigint = evt.name === 'ActionsProcessedZk'
+        ? BigInt(evt.args.actionsExecutedBitmap?.toString() ?? '0')
+        : ((1n << BigInt(decoded.length)) - 1n)
+      const processed = decoded
+        .map((a, i) => ({ a, executed: (bitmap & (1n << BigInt(i))) !== 0n }))
+        .filter(x => x.executed)
+        .map(x => ({
+          senderId: Number(x.a.senderId),
+          cawonce: Number(x.a.cawonce),
+        }))
+      const skipped = decoded.length - processed.length
+      const skipNote = skipped > 0 ? ` [zk-skipped ${skipped}]` : ''
+      console.log(`[submitProcessActions] Confirmed in block ${receipt?.blockNumber} (${processed.length} action(s))${skipNote}`)
+      return { processed, receipt }
+    } catch (err: any) {
+      // Release the serialization slot immediately before any backoff sleep or
+      // recursive retry so sibling callers (e.g. submitERC1271Actions) are not
+      // blocked during retry backoff. Idempotent with finally { releaseSlot() }.
+      releaseSlot()
+
+      // Handle "oversized data" — tx calldata exceeds the 128KB protocol limit.
+      // Split the batch in half and try again. Uses recursion with a shrinking
+      // multiData so at worst we end up submitting one action at a time.
+      if (err.message?.includes('oversized data') && multiData.actions.length > 1) {
+        const halfLen = Math.floor(multiData.actions.length / 2)
+        console.warn(`[submitProcessActions] Oversized tx (${multiData.actions.length} actions). Splitting in half — sending first ${halfLen}, deferring the rest.`)
+        const slicedActions = multiData.actions.slice(0, halfLen)
+        const slicedV = multiData.v.slice(0, halfLen)
+        const slicedR = multiData.r.slice(0, halfLen)
+        const slicedS = multiData.s.slice(0, halfLen)
+        const firstHalf = {
+          actions: slicedActions,
+          v: slicedV,
+          r: slicedR,
+          s: slicedS,
+          packedActions: bytesToHex(packActions(slicedActions.map((a: any) => ({
+            actionType: Number(a.actionType),
+            senderId: Number(a.senderId),
+            receiverId: Number(a.receiverId || 0),
+            receiverCawonce: Number(a.receiverCawonce || 0),
+            // v1→v2 rename leftover: ActionForPacking requires `networkId`.
+            networkId: Number(a.networkId),
+            cawonce: Number(a.cawonce),
+            recipients: (a.recipients || []).map(Number),
+            amounts: a.amounts.map((x: any) => BigInt(x)),
+            text: a.text || '0x',
+          })))),
+          packedSigs: bytesToHex(packSignatures(
+            slicedV.map((v: number, i: number) => ({ v, r: slicedR[i], s: slicedS[i] }))
+          )),
+        }
+        // Note: quote was computed for the full batch. The withdraw-related
+        // portion should still be ≥ what we need for this smaller batch.
+        return submitProcessActions(validatorId, firstHalf, quote, rawGasLimit, 0)
+      }
+
+      // Handle REPLACEMENT_UNDERPRICED - retry with higher gas
+      if (err.code === 'REPLACEMENT_UNDERPRICED' || err.message?.includes('replacement transaction underpriced')) {
+        if (retryCount < maxRetries) {
+          console.log(`[submitProcessActions] REPLACEMENT_UNDERPRICED error - retrying with higher gas (attempt ${retryCount + 1}/${maxRetries})`)
+          // Wait a moment for the mempool to update
+          await sleep(1000)
+          return submitProcessActions(validatorId, multiData, quote, rawGasLimit, retryCount + 1)
+        } else {
+          console.error(`[submitProcessActions] Max retries (${maxRetries}) exceeded for REPLACEMENT_UNDERPRICED error`)
+        }
+      }
+
+      // Handle "already known" - transaction is already in mempool, wait for it
+      if (err.code === 'ALREADY_KNOWN' || err.message?.includes('already known')) {
+        console.log('[submitProcessActions] Transaction already known in mempool - waiting for confirmation...')
+        // Wait and check if it gets mined
+        await sleep(5000)
+        // The transaction might have been mined by now, but we can't track it without the hash
+        // Just propagate the error and let it retry on next poll
+      }
+
+      // Handle nonce issues - get fresh nonce and retry
+      if (err.message?.includes('nonce') && retryCount < maxRetries) {
+        console.log(`[submitProcessActions] Nonce issue detected - waiting and retrying (attempt ${retryCount + 1}/${maxRetries})`)
+        await sleep(2000)
+        return submitProcessActions(validatorId, multiData, quote, rawGasLimit, retryCount + 1)
+      }
+
+      // Handle transient RPC/network errors - retry with backoff
+      const isTransient = err.code === 'UNKNOWN_ERROR' ||
+        err.code === 'SERVER_ERROR' ||
+        err.code === 'TIMEOUT' ||
+        err.code === 'NETWORK_ERROR' ||
+        err.message?.includes('error sending request') ||
+        err.message?.includes('could not coalesce') ||
+        err.message?.includes('ECONNREFUSED') ||
+        err.message?.includes('ETIMEDOUT') ||
+        err.message?.includes('fetch failed') ||
+        err.message?.includes('network error')
+
+      if (isTransient && retryCount < maxRetries) {
+        const delay = Math.min(2000 * (retryCount + 1), 10000)
+        console.log(`[submitProcessActions] Transient RPC error - retrying in ${delay}ms (attempt ${retryCount + 1}/${maxRetries}): ${err.message?.substring(0, 100)}`)
+        await sleep(delay)
+        return submitProcessActions(validatorId, multiData, quote, rawGasLimit, retryCount + 1)
+      }
+
+      throw err
+    } finally {
+      // Always release the nonce-serialization slot, even if sendTransaction
+      // threw before we reached the success-path release above. Idempotent —
+      // resolving an already-resolved promise is a no-op.
+      releaseSlot()
     }
   }
 }
