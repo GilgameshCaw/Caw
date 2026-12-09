@@ -78,14 +78,30 @@ type Config = z.infer<typeof Config>
 const cpKey = (chain: string, contract: string) =>
   `sponsor-repay-indexer:${chain}:${contract.toLowerCase()}:last-block`
 
-async function loadCheckpoint(redis: Redis, key: string, fallback: number): Promise<number> {
-  const stored = await redis.get(key)
-  if (stored) return parseInt(stored, 10)
-  return fallback
+async function saveCheckpoint(redis: Pick<Redis, 'set'>, key: string, block: number): Promise<void> {
+  await redis.set(key, String(block))
 }
 
-async function saveCheckpoint(redis: Redis, key: string, block: number): Promise<void> {
-  await redis.set(key, String(block))
+export async function resolveStartBlock(opts: {
+  redis: Pick<Redis, 'get'>
+  cpKey: string
+  configuredStartBlock?: number
+  getBlockNumber: () => Promise<number>
+}): Promise<number | null> {
+  const stored = await opts.redis.get(opts.cpKey)
+  if (stored !== null && stored !== '') {
+    const parsed = parseInt(stored, 10)
+    if (Number.isFinite(parsed) && parsed >= 0) return parsed
+  }
+  if (opts.configuredStartBlock !== undefined) {
+    return opts.configuredStartBlock
+  }
+  try {
+    return await opts.getBlockNumber()
+  } catch (err: any) {
+    console.warn(`[SponsorRepayIndexer] Startup getBlockNumber failed for ${opts.cpKey}; deferring startBlock until RPC recovers:`, err?.message || err)
+    return null
+  }
 }
 
 // ──────────────────────────────────────────────────────────────────────────────
@@ -128,32 +144,75 @@ async function handleSponsorRepaySet(args: ethers.Result, txHash: string): Promi
   }
 }
 
-async function handleSponsorRepayRegistered(args: ethers.Result, txHash: string): Promise<void> {
+export async function handleSponsorRepayRegistered(
+  args: ethers.Result,
+  txHash: string,
+  db: Pick<typeof prisma, 'sponsorRepay'> = prisma,
+): Promise<void> {
   const tokenId        = Number(args[0])
   const sponsorTokenId = Number(args[1])
   const repayAmount    = String(BigInt(args[2]))
 
   try {
-    await prisma.sponsorRepay.upsert({
-      where:  { tokenId },
-      create: {
-        tokenId,
+    const updateUnregisteredRow = async (existing: {
+      txHashRegistered: string | null
+      lastSweepAt: Date | null
+      forgivenAt: Date | null
+    }): Promise<boolean> => {
+      if (existing.txHashRegistered !== null) {
+        // Already registered on L2 — ignore replay so we never resurrect debt
+        // that has since been swept or forgiven. (Note: registeredAt has
+        // @default(now()) in schema.prisma, so txHashRegistered is the reliable
+        // indicator of prior L2 registration.)
+        console.log(`[SponsorRepayIndexer:L2] Ignoring duplicate SponsorRepayRegistered replay for tokenId=${tokenId} (existing tx=${existing.txHashRegistered})`)
+        return false
+      }
+      // L1 SponsorRepaySet arrived first (txHashRegistered is null). Fill in
+      // L2 registration fields; only initialize currentRepayAmount if no sweep
+      // or forgiveness has already been recorded.
+      const updateData: Record<string, any> = {
         sponsorTokenId,
         originalRepayAmount: repayAmount,
-        currentRepayAmount:  repayAmount,
         registeredAt: new Date(),
         txHashRegistered: txHash,
-      },
-      update: {
-        // Fill in the L2 fields; don't overwrite L1 fields (txHashSet,
-        // sponsoredDepositAmount) if they were already set by the L1 event.
-        sponsorTokenId,
-        originalRepayAmount: repayAmount,
-        currentRepayAmount:  repayAmount,
-        registeredAt: new Date(),
-        txHashRegistered: txHash,
-      },
-    })
+      }
+      if (existing.lastSweepAt === null && existing.forgivenAt === null) {
+        updateData.currentRepayAmount = repayAmount
+      }
+      await db.sponsorRepay.update({
+        where: { tokenId },
+        data: updateData,
+      })
+      return true
+    }
+
+    const existing = await db.sponsorRepay.findUnique({ where: { tokenId } })
+    if (!existing) {
+      try {
+        await db.sponsorRepay.create({
+          data: {
+            tokenId,
+            sponsorTokenId,
+            originalRepayAmount: repayAmount,
+            currentRepayAmount:  repayAmount,
+            registeredAt: new Date(),
+            txHashRegistered: txHash,
+          },
+        })
+      } catch (createErr: any) {
+        // Concurrent L1 SponsorRepaySet may have inserted the row between
+        // findUnique and create (Prisma P2002 unique constraint violation).
+        // Re-read once and fall back to the unregistered-row update path.
+        if (createErr?.code !== 'P2002') throw createErr
+        const raced = await db.sponsorRepay.findUnique({ where: { tokenId } })
+        if (!raced) throw createErr
+        const updated = await updateUnregisteredRow(raced)
+        if (!updated) return
+      }
+    } else {
+      const updated = await updateUnregisteredRow(existing)
+      if (!updated) return
+    }
     console.log(`[SponsorRepayIndexer:L2] SponsorRepayRegistered tokenId=${tokenId} sponsor=${sponsorTokenId} repay=${repayAmount}`)
   } catch (err: any) {
     console.error(`[SponsorRepayIndexer:L2] Failed to upsert Registered for tokenId=${tokenId}:`, err?.message)
@@ -203,26 +262,34 @@ async function handleSponsorRepayForgiven(args: ethers.Result): Promise<void> {
 // Poll loop factory — shared logic for L1 and L2 sides
 // ──────────────────────────────────────────────────────────────────────────────
 
-function makePollLoop(opts: {
+export function makePollLoop(opts: {
   label:       string
-  provider:    ethers.JsonRpcProvider
-  contract:    ethers.Contract
-  redis:       Redis
+  provider:    Pick<ethers.JsonRpcProvider, 'getBlockNumber'>
+  contract:    Pick<ethers.Contract, 'filters' | 'queryFilter'>
+  redis:       Pick<Redis, 'set'>
   cpKey:       string
-  startBlock:  number
+  startBlock:  number | null
   maxBlocks:   number
   pollMs:      number
   heartbeat:   (name?: string) => void
   processEvents: (events: ethers.EventLog[]) => Promise<void>
   alive:       () => boolean
-}): { stop: () => void; start: () => void } {
+}): { stop: () => void; start: () => void; pollOnce: () => Promise<void> } {
   let timer: ReturnType<typeof setTimeout> | null = null
-  let lastBlock = opts.startBlock
+  let lastBlock: number | null = opts.startBlock
 
   const poll = async () => {
     if (!opts.alive()) return
     try {
       const current = await opts.provider.getBlockNumber()
+      if (lastBlock === null) {
+        // Startup RPC failed and no checkpoint existed; anchor at the first
+        // live head block without scanning from genesis (block 0).
+        lastBlock = current
+        await saveCheckpoint(opts.redis, opts.cpKey, current)
+        opts.heartbeat(opts.label)
+        return
+      }
       if (current > lastBlock) {
         const from = lastBlock + 1
         const to   = Math.min(current, from + opts.maxBlocks - 1)
@@ -264,7 +331,9 @@ function makePollLoop(opts: {
       console.error(`[${opts.label}] Poll error:`, err?.message || err)
     } finally {
       if (!opts.alive()) return
-      const behind = lastBlock < (await opts.provider.getBlockNumber().catch(() => lastBlock))
+      const behind =
+        lastBlock !== null &&
+        lastBlock < (await opts.provider.getBlockNumber().catch(() => lastBlock as number))
       timer = setTimeout(poll, behind ? 250 : opts.pollMs)
     }
   }
@@ -272,6 +341,7 @@ function makePollLoop(opts: {
   return {
     start: () => { poll() },
     stop:  () => { if (timer) clearTimeout(timer) },
+    pollOnce: poll,
   }
 }
 
@@ -312,8 +382,12 @@ export const sponsorRepayIndexerService: Service = {
         const minterContract = new ethers.Contract(minterAddress, MINTER_ABI as any, l1Provider)
 
         const l1CpKey = cpKey(String(cfg.l1ChainId), minterAddress)
-        const currentL1 = await l1Provider.getBlockNumber().catch(() => 0)
-        const l1Start = await loadCheckpoint(redis, l1CpKey, cfg.l1StartBlock ?? currentL1)
+        const l1Start = await resolveStartBlock({
+          redis,
+          cpKey: l1CpKey,
+          configuredStartBlock: cfg.l1StartBlock,
+          getBlockNumber: () => l1Provider.getBlockNumber(),
+        })
 
         console.log(`[SponsorRepayIndexer:L1] Starting — minter=${minterAddress} chainId=${cfg.l1ChainId} fromBlock=${l1Start}`)
 
@@ -350,8 +424,12 @@ export const sponsorRepayIndexerService: Service = {
         const ledgerContract = new ethers.Contract(ledgerAddress, LEDGER_ABI as any, l2Provider)
 
         const l2CpKey = cpKey(String(cfg.l2ChainId), ledgerAddress)
-        const currentL2 = await l2Provider.getBlockNumber().catch(() => 0)
-        const l2Start = await loadCheckpoint(redis, l2CpKey, cfg.l2StartBlock ?? currentL2)
+        const l2Start = await resolveStartBlock({
+          redis,
+          cpKey: l2CpKey,
+          configuredStartBlock: cfg.l2StartBlock,
+          getBlockNumber: () => l2Provider.getBlockNumber(),
+        })
 
         console.log(`[SponsorRepayIndexer:L2] Starting — ledger=${ledgerAddress} chainId=${cfg.l2ChainId} fromBlock=${l2Start}`)
 
