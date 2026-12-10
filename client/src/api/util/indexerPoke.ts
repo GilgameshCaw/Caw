@@ -23,15 +23,39 @@ function getPublisher(): Redis {
   return _publisher
 }
 
+// Matches PostgreSQL INT4 max (prisma/schema.prisma: User.tokenId Int).
+export const MAX_POKE_TOKEN_ID = 0x7FFFFFFF
+
+export function isValidPokeTokenId(tokenId: number): boolean {
+  return Number.isSafeInteger(tokenId) && tokenId > 0 && tokenId <= MAX_POKE_TOKEN_ID
+}
+
+/**
+ * Strictly parse an unknown input into a valid positive INT4 tokenId.
+ * Rejects booleans, arrays, objects, floats, scientific notation, and out-of-range values.
+ */
+export function parsePokeTokenId(raw: unknown): number | null {
+  if (typeof raw === 'number') {
+    return isValidPokeTokenId(raw) ? raw : null
+  }
+  if (typeof raw === 'string') {
+    const trimmed = raw.trim()
+    if (!/^\d+$/.test(trimmed)) return null
+    const n = Number(trimmed)
+    return isValidPokeTokenId(n) ? n : null
+  }
+  return null
+}
+
 /**
  * Publish to `caw:index-token` so NftTransferWatcher can index the tokenId
  * immediately rather than waiting for its next poll cycle.
  *
  * Call synchronously (no await) in request handlers — it is intentionally
- * fire-and-forget. Non-positive / NaN tokenIds are ignored.
+ * fire-and-forget. Non-positive / non-integer / out-of-range tokenIds are ignored.
  */
 export function pokeIndexTokenId(tokenId: number): void {
-  if (!tokenId || !Number.isFinite(tokenId) || tokenId <= 0) return
+  if (!isValidPokeTokenId(tokenId)) return
   getPublisher()
     .publish('caw:index-token', String(tokenId))
     .catch((err: Error) => {

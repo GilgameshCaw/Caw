@@ -17,6 +17,88 @@ import { CAW_NAMES_ADDRESS } from '../../abi/addresses'
 import { findOrCreateUser, StaleTokenError } from '../UserService'
 import { pruneTokenIdFromAllSessions } from '../../api/sessionStore'
 import dmWebSocketService from '../DmService/websocket'
+import { parsePokeTokenId } from '../../api/util/indexerPoke'
+
+export interface PokeMessageHandlerDeps {
+  findOrCreateUser?: (tokenId: number, opts: Record<string, unknown>) => Promise<unknown>
+  now?: () => number
+  maxConcurrent?: number
+  staleCooldownMs?: number
+  maxStaleCacheEntries?: number
+  maxPokesPerMinute?: number
+  rateWindowMs?: number
+  logger?: Pick<Console, 'log' | 'debug' | 'warn'>
+}
+
+export function createPokeMessageHandler(deps: PokeMessageHandlerDeps = {}) {
+  const runFindOrCreateUser = deps.findOrCreateUser ?? findOrCreateUser
+  const now = deps.now ?? Date.now
+  const maxConcurrent = deps.maxConcurrent ?? 5
+  const staleCooldownMs = deps.staleCooldownMs ?? 5_000
+  const maxStaleCacheEntries = deps.maxStaleCacheEntries ?? 2_000
+  const maxPokesPerMinute = deps.maxPokesPerMinute ?? 60
+  const rateWindowMs = deps.rateWindowMs ?? 60_000
+  const logger = deps.logger ?? console
+
+  const indexingInFlight = new Set<number>()
+  const staleUntil = new Map<number, number>()
+  const recentPokeTimestamps: number[] = []
+
+  function recordStale(tokenId: number, currentNow: number) {
+    staleUntil.delete(tokenId)
+    if (staleUntil.size >= maxStaleCacheEntries) {
+      for (const [k, exp] of staleUntil) {
+        if (exp <= currentNow) staleUntil.delete(k)
+      }
+      while (staleUntil.size >= maxStaleCacheEntries) {
+        const oldestKey = staleUntil.keys().next().value
+        if (oldestKey === undefined) break
+        staleUntil.delete(oldestKey)
+      }
+    }
+    staleUntil.set(tokenId, currentNow + staleCooldownMs)
+  }
+
+  return function handlePokeMessage(message: string): void {
+    const tokenId = parsePokeTokenId(message)
+    if (tokenId === null) return
+    if (indexingInFlight.has(tokenId)) return
+
+    const currentNow = now()
+    const blockedUntil = staleUntil.get(tokenId)
+    if (blockedUntil !== undefined) {
+      if (blockedUntil > currentNow) return
+      staleUntil.delete(tokenId)
+    }
+
+    if (indexingInFlight.size >= maxConcurrent) return
+
+    const windowStart = currentNow - rateWindowMs
+    while (recentPokeTimestamps.length > 0 && recentPokeTimestamps[0] <= windowStart) {
+      recentPokeTimestamps.shift()
+    }
+    if (recentPokeTimestamps.length >= maxPokesPerMinute) return
+
+    recentPokeTimestamps.push(currentNow)
+    indexingInFlight.add(tokenId)
+    ;(async () => {
+      try {
+        await runFindOrCreateUser(tokenId, {})
+        staleUntil.delete(tokenId)
+        logger.log(`[NftTransferWatcher] poke: indexed tokenId=${tokenId}`)
+      } catch (err: any) {
+        if (err instanceof StaleTokenError) {
+          recordStale(tokenId, now())
+          logger.debug(`[NftTransferWatcher] poke: tokenId=${tokenId} not on chain yet — skipping`)
+        } else {
+          logger.warn(`[NftTransferWatcher] poke: findOrCreateUser failed for tokenId=${tokenId}:`, err?.message)
+        }
+      } finally {
+        indexingInFlight.delete(tokenId)
+      }
+    })()
+  }
+}
 
 const Config = z.object({
   l1RpcUrl:            z.string().optional(),
@@ -224,9 +306,7 @@ export const nftTransferWatcherService: Service = {
     // cannot run normal commands. Subscribe to the poke channel so the API
     // can trigger an immediate targeted index without waiting for the poll cycle.
     const subscriber = new Redis(cfg.redisUrl)
-    // In-flight de-dupe: skip concurrent findOrCreateUser calls for the same
-    // tokenId if a poke burst arrives before the first call completes.
-    const indexingInFlight = new Set<number>()
+    const handlePokeMessage = createPokeMessageHandler()
 
     subscriber.subscribe('caw:index-token', (err) => {
       if (err) {
@@ -237,24 +317,7 @@ export const nftTransferWatcherService: Service = {
     })
 
     subscriber.on('message', (_channel: string, message: string) => {
-      const tokenId = Number(message)
-      if (!Number.isInteger(tokenId) || tokenId <= 0) return
-      if (indexingInFlight.has(tokenId)) return
-      indexingInFlight.add(tokenId)
-      ;(async () => {
-        try {
-          await findOrCreateUser(tokenId, {})
-          console.log(`[NftTransferWatcher] poke: indexed tokenId=${tokenId}`)
-        } catch (err: any) {
-          if (err instanceof StaleTokenError) {
-            console.debug(`[NftTransferWatcher] poke: tokenId=${tokenId} not on chain yet — skipping`)
-          } else {
-            console.warn(`[NftTransferWatcher] poke: findOrCreateUser failed for tokenId=${tokenId}:`, err?.message)
-          }
-        } finally {
-          indexingInFlight.delete(tokenId)
-        }
-      })()
+      handlePokeMessage(message)
     })
 
     let alive = true
