@@ -647,11 +647,10 @@ function parsePrismaSchemaTables(schemaText) {
     for (const rawLine of body.split('\n')) {
       const line = rawLine.replace(/\/\/.*$/, '').trim()
       if (!line || line.startsWith('@@')) continue
-      const fieldMatch = line.match(/^(\w+)\s+(\w+)(\??)(\[\])?\s*(.*)$/)
+      const fieldMatch = line.match(/^(\w+)\s+(\w+)\??(?:\[\])?\s*(.*)$/)
       if (!fieldMatch) continue
-      const [, fieldName, baseType, , isList, rest] = fieldMatch
-      if (isList) continue                       // list of relations
-      if (modelNames.has(baseType)) continue     // 1:1 / 1:N relation
+      const [, fieldName, baseType, rest] = fieldMatch
+      if (modelNames.has(baseType)) continue     // relation, including relation lists
       if (/@relation\b/.test(rest)) continue     // explicit @relation
       if (!PRIMITIVE_TYPES.has(baseType) && !enumNames.has(baseType)) continue
       cols.push(fieldName)
