@@ -61,22 +61,23 @@ export function feedImageSrcset(url: string | null | undefined): string | undefi
 function appendWidthSuffix(url: string, width: number): string {
   // Don't try to derive variants for non-served URLs (data:, blob:, etc.)
   if (!url.startsWith('http') && !url.startsWith('/')) return url
+  const tailStart = url.search(/[?#]/)
+  const base = tailStart === -1 ? url : url.slice(0, tailStart)
   // Default avatars are static FE-bundled PNGs (/images/avatars/1.png …)
   // that have no thumb variants. Skipping here avoids a guaranteed 404 +
   // onError-fallback round-trip on every default-avatar render.
-  if (url.includes('/images/avatars/')) return url
+  if (base.includes('/images/avatars/')) return url
   // Only user-uploaded files in /uploads/images/ have variants. Anything
   // else is either external (S3, IPFS, gravatar) or a static asset.
-  if (!url.includes('/uploads/images/')) return url
-  const dot = url.lastIndexOf('.')
-  if (dot < 0) return url
-  const stem = url.slice(0, dot)
-  const ext = url.slice(dot)
+  if (!base.includes('/uploads/images/')) return url
+  const dot = base.lastIndexOf('.')
+  if (dot <= base.lastIndexOf('/')) return url
+  const stem = base.slice(0, dot)
   // Already a variant? Don't double-suffix.
   if (/_\d+$/.test(stem)) return url
   // Preserve the base extension: the server-side variant route writes
   // `${stem}_${width}${ext}` regardless of the thumb's actual mime, so
   // `<id>.jpg` has its thumb at `<id>_96.jpg`, NOT `_96.webp`. Forcing
   // .webp here 404s on every jpg/png/gif avatar.
-  return `${stem}_${width}${ext}`
+  return `${stem}_${width}${url.slice(dot)}`
 }
