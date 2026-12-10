@@ -608,6 +608,7 @@ program
         networkId: Number(env.NETWORK_ID || 1),
         l1RpcUrl: env.L1_RPC_URL,
         l1RpcUrlHttp: env.L1_RPC_URL_HTTP,
+        l1RpcSecret: env.L1_RPC_SECRET,
       }
       const clientDir = path.join(installDir, 'client')
       setAddressesNetwork(config.network)
