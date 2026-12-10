@@ -22,5 +22,7 @@ export function decompressActionText(textField: unknown): string {
   if (!/^[0-9a-fA-F]*$/.test(hex) || hex.length % 2 !== 0) return ''
   const bytes = new Uint8Array(hex.length / 2)
   for (let i = 0; i < bytes.length; i++) bytes[i] = parseInt(hex.slice(i * 2, i * 2 + 2), 16)
-  try { return smlTxt().decompress(bytes) } catch { return '' }
+  // Strip NUL bytes (\u0000): PostgreSQL TEXT/jsonb rejects NUL (SQLSTATE 22P05/22021),
+  // which would otherwise wedge/crash the RawEventsGatherer indexer on hostile on-chain payloads.
+  try { return smlTxt().decompress(bytes).replace(/\u0000/g, '') } catch { return '' }
 }
