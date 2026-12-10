@@ -32,6 +32,11 @@ export function useCachedFetch<T = unknown>(
       return
     }
 
+    const extract = extractRef.current
+    let cancelled = false
+    setUrl(null)
+    setLoading(true)
+
     const fetchData = async () => {
       try {
         let data: T
@@ -44,18 +49,21 @@ export function useCachedFetch<T = unknown>(
         } else {
           data = await apiFetch<T>(endpoint)
         }
-        const resolved = extractRef.current(data)
+        if (cancelled) return
+        const resolved = extract(data)
         c.set(key, resolved)
         setUrl(resolved)
       } catch (err) {
+        if (cancelled) return
         console.error(`Failed to fetch ${endpoint}:`, err)
         c.set(key, null)
       } finally {
-        setLoading(false)
+        if (!cancelled) setLoading(false)
       }
     }
 
     fetchData()
+    return () => { cancelled = true }
   }, [key, endpoint])
 
   return { url, loading }
