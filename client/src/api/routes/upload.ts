@@ -4,6 +4,9 @@ import multer from 'multer'
 import { requireAuth } from '../middleware/auth'
 import { mediaStorage } from '../util/mediaStorage'
 import { reserveUpload, refundReservation } from '../util/uploadQuota'
+import { PayloadTooLargeError, readBoundedStream } from '../util/boundedStream'
+
+const MAX_ENCRYPTED_UPLOAD_BYTES = 5 * 1024 * 1024
 
 // sharp is a NATIVE module (libvips bindings). Its prebuilt binary requires an
 // x86-64-v2 CPU and a recent libvips; some VPS hosts expose an older v1 virtual
@@ -334,12 +337,24 @@ router.post('/encrypted', requireAuth({ lookup: async (req) => {
 }, verifyOwnership: true }), async (req: any, res: any) => {
   try {
     const tokenId = Number(req.query.tokenId)
-    const chunks: Buffer[] = []
-    for await (const chunk of req) chunks.push(chunk)
-    const data = Buffer.concat(chunks)
+    const contentLength = Number(req.headers?.['content-length'])
+    if (Number.isFinite(contentLength) && contentLength > MAX_ENCRYPTED_UPLOAD_BYTES) {
+      res.set('Connection', 'close')
+      return res.status(413).json({ error: 'File too large (max 5MB)' })
+    }
+
+    let data: Buffer
+    try {
+      data = await readBoundedStream(req, MAX_ENCRYPTED_UPLOAD_BYTES)
+    } catch (err) {
+      if (err instanceof PayloadTooLargeError) {
+        res.set('Connection', 'close')
+        return res.status(413).json({ error: 'File too large (max 5MB)' })
+      }
+      throw err
+    }
 
     if (data.length === 0) return res.status(400).json({ error: 'No data received' })
-    if (data.length > 5 * 1024 * 1024) return res.status(413).json({ error: 'File too large (max 5MB)' })
 
     const rateCheck = checkEncRateLimit(tokenId, data.length)
     if (!rateCheck.allowed) return res.status(429).json({ error: rateCheck.reason })
