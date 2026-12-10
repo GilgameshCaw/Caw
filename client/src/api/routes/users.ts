@@ -1,5 +1,6 @@
 // src/api/routes/users.ts
 import { Router, type Request, type Response, type NextFunction } from 'express'
+import { rateLimit } from 'express-rate-limit'
 import { prisma } from '../../prismaClient'
 import { ActionType } from '@prisma/client'
 import Redis from 'ioredis'
@@ -18,7 +19,19 @@ import { getBlockedUserIds } from '../shared/blockUtils'
 import { requireAuth } from '../middleware/auth'
 import { markOrphan, markOrphanWithVariants } from '../util/orphanedMedia'
 import { isPlaceholderUser } from '../../services/UserService'
-import { pokeIndexTokenId } from '../util/indexerPoke'
+import { pokeIndexTokenId, parsePokeTokenId } from '../util/indexerPoke'
+
+export function createEnsureRateLimit(opts?: { windowMs?: number; max?: number }) {
+  return rateLimit({
+    windowMs: opts?.windowMs ?? 60 * 1000,
+    max: opts?.max ?? 60,
+    standardHeaders: true,
+    legacyHeaders: false,
+    message: { error: 'Too many requests. Please try again shortly.' },
+  })
+}
+
+const ensureUserLimit = createEnsureRateLimit()
 
 // ---------------------------------------------------------------------------
 // isPasskey cache + L1 provider (lazy, reused across requests)
@@ -112,17 +125,16 @@ const router = Router()
  * No auth required (called during onboarding before session is established).
  * IMPORTANT: This route must be defined BEFORE /:username to avoid conflicts.
  */
-router.post('/ensure', async (req, res) => {
+router.post('/ensure', ensureUserLimit, async (req: Request, res: Response): Promise<any> => {
   const startTime = Date.now()
   try {
-    const { tokenId } = req.body
+    const { tokenId } = req.body ?? {}
     console.log(`[/api/users/ensure] START tokenId=${tokenId}`)
 
-    if (!tokenId || isNaN(Number(tokenId))) {
-      return res.status(400).json({ error: 'tokenId is required' })
+    const numericTokenId = parsePokeTokenId(tokenId)
+    if (numericTokenId === null) {
+      return res.status(400).json({ error: 'Valid tokenId is required' })
     }
-
-    const numericTokenId = Number(tokenId)
     const user = await prisma.user.findUnique({
       where: { tokenId: numericTokenId },
       select: { tokenId: true, username: true, address: true }
@@ -408,9 +420,9 @@ router.get('/follow-status', async (req, res) => {
  */
 router.get('/by-token/:tokenId', async (req, res) => {
   try {
-    const tokenId = Number(req.params.tokenId)
+    const tokenId = parsePokeTokenId(req.params.tokenId)
 
-    if (!tokenId || isNaN(tokenId)) {
+    if (tokenId === null) {
       return res.status(400).json({ error: 'Invalid tokenId' })
     }
 
