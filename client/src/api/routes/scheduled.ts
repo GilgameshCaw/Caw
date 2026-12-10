@@ -18,7 +18,7 @@ router.get('/', requireAuth({ lookup: (req) => Promise.resolve(Number(req.header
     }
 
     const status = req.query.status as string || 'pending'
-    const limit = Math.min(parseInt(req.query.limit as string) || 20, 100)
+    const limit = Math.max(1, Math.min(parseInt(req.query.limit as string) || 20, 100))
     const offset = parseInt(req.query.offset as string) || 0
 
     const scheduled = await prisma.scheduledCaw.findMany({
@@ -26,17 +26,18 @@ router.get('/', requireAuth({ lookup: (req) => Promise.resolve(Number(req.header
         userId,
         status
       },
-      orderBy: { scheduledAt: 'asc' },
-      take: limit,
+      orderBy: [{ scheduledAt: 'asc' }, { id: 'asc' }],
+      take: limit + 1,
       skip: offset,
       include: {
         user: true
       }
     })
 
+    const hasMore = scheduled.length > limit
     return res.json({
-      items: scheduled,
-      nextCursor: scheduled.length === limit ? offset + limit : undefined
+      items: hasMore ? scheduled.slice(0, limit) : scheduled,
+      nextCursor: hasMore ? offset + limit : undefined
     })
   } catch (error) {
     console.error('GET /api/scheduled error:', error)
