@@ -676,6 +676,15 @@ export function getEthPriceCache(): CachedEthPrice | null {
   return ethPriceCache
 }
 
+/** Test-only helper to seed/reset in-memory price caches without hitting RPCs. */
+export function __setPriceCachesForTest(
+  caw: CachedCawPrice | null,
+  eth: CachedEthPrice | null,
+): void {
+  cawPriceCache = caw
+  ethPriceCache = eth
+}
+
 /** Mainnet L1 gas price cache (wei + updatedAt), or null when no mainnet RPC is
  *  configured / no successful fetch yet. Consumers should apply their own
  *  staleness policy and fall back to a conservative constant when null. */
