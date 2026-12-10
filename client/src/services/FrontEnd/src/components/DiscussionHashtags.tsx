@@ -1,5 +1,6 @@
 import React from 'react'
 import { useQuery } from '@tanstack/react-query'
+import { apiFetch } from '~/api/client'
 import { useNavigate } from '~/utils/localizedRouter'
 import { useTheme } from '~/hooks/useTheme'
 import { formatLargeNumber } from '~/utils/numberFormat'
@@ -15,10 +16,11 @@ const DiscussionHashtags: React.FC = () => {
 
   const { data: hashtags = [], isLoading } = useQuery<Hashtag[]>({
     queryKey: ['discussionHashtags'],
-    queryFn: async () => {
-      const res = await fetch('/api/hashtags/trending?limit=6')
-      if (!res.ok) throw new Error('Failed to fetch hashtags')
-      const data = await res.json()
+    queryFn: async ({ signal }) => {
+      const data = await apiFetch<{ hashtags?: Hashtag[] }>(
+        '/api/hashtags/trending?limit=6',
+        { signal, skipAuthModal: true },
+      )
       return data.hashtags || []
     },
     staleTime: 5 * 60 * 1000, // Cache for 5 minutes

@@ -5,6 +5,7 @@ import { useNavigate } from '~/utils/localizedRouter'
 import Feed from '~/components/Feed'
 import { useTheme } from '~/hooks/useTheme'
 import { useQuery } from '@tanstack/react-query'
+import { apiFetch } from '~/api/client'
 import { HiArrowLeft, HiTrendingUp, HiHashtag } from 'react-icons/hi'
 import { useT } from '~/i18n/I18nProvider'
 
@@ -23,10 +24,11 @@ export const HashtagPage: React.FC = () => {
   // Trending hashtags — cached globally, not per-hashtag
   const { data: trendingHashtags = [] } = useQuery<TrendingHashtag[]>({
     queryKey: ['trending-hashtags'],
-    queryFn: async () => {
-      const res = await fetch('/api/hashtags/trending?limit=10')
-      if (!res.ok) return []
-      const data = await res.json()
+    queryFn: async ({ signal }) => {
+      const data = await apiFetch<{ hashtags?: TrendingHashtag[] }>(
+        '/api/hashtags/trending?limit=10',
+        { signal, skipAuthModal: true },
+      )
       return data.hashtags || []
     },
     staleTime: 5 * 60 * 1000,
