@@ -5,6 +5,9 @@ import ThemedListbox from '~/components/forms/ThemedListbox'
 const pad2 = (n: number) => String(n).padStart(2, '0')
 const isValidDate = (d: Date) => !Number.isNaN(d.getTime())
 
+const startOfLocalDay = (date = new Date()) =>
+  new Date(date.getFullYear(), date.getMonth(), date.getDate()).getTime()
+
 const panelClass = (isDark: boolean) =>
   `absolute mt-2 rounded-xl border shadow-lg z-[70] overflow-visible ${
     isDark ? 'bg-neutral-900 border-white/10' : 'bg-white border-gray-200'
@@ -42,10 +45,31 @@ export function DesktopDatePicker({
   }, [value])
 
   const [cursor, setCursor] = useState<Date>(() => selected ?? new Date())
+  const [today, setToday] = useState(() => startOfLocalDay())
 
   useEffect(() => {
     if (selected) setCursor(new Date(selected.getFullYear(), selected.getMonth(), 1))
   }, [selected])
+
+  useEffect(() => {
+    if (!open) return
+    let timer: ReturnType<typeof setTimeout>
+
+    const refreshToday = () => {
+      clearTimeout(timer)
+      const now = new Date()
+      setToday(startOfLocalDay(now))
+      const nextMidnight = new Date(now.getFullYear(), now.getMonth(), now.getDate() + 1)
+      timer = setTimeout(refreshToday, nextMidnight.getTime() - now.getTime())
+    }
+
+    refreshToday()
+    document.addEventListener('visibilitychange', refreshToday)
+    return () => {
+      clearTimeout(timer)
+      document.removeEventListener('visibilitychange', refreshToday)
+    }
+  }, [open])
 
   useEffect(() => {
     if (!open) return
@@ -93,12 +117,6 @@ export function DesktopDatePicker({
 
   const isSameDay = (a: Date, b: Date) =>
     a.getFullYear() === b.getFullYear() && a.getMonth() === b.getMonth() && a.getDate() === b.getDate()
-
-  const today = useMemo(() => {
-    const t = new Date()
-    t.setHours(0, 0, 0, 0)
-    return t
-  }, [])
 
   return (
     <div ref={rootRef} className="relative">
@@ -150,7 +168,7 @@ export function DesktopDatePicker({
           <div className="grid grid-cols-7 gap-1">
             {cells.map(({ dt, inMonth }, idx) => {
               const selectedDay = selected ? isSameDay(dt, selected) : false
-              const disabled = dt.getTime() < today.getTime()
+              const disabled = dt.getTime() < today
               const cls = selectedDay
                 ? (isDark ? 'bg-yellow-500/20 text-yellow-200' : 'bg-yellow-100 text-yellow-800')
                 : inMonth
@@ -163,7 +181,7 @@ export function DesktopDatePicker({
                   disabled={disabled}
                   className={`h-9 rounded-md text-sm transition-colors ${cls} ${disabled ? 'opacity-30 cursor-not-allowed hover:bg-transparent' : ''}`}
                   onClick={() => {
-                    if (disabled) return
+                    if (dt.getTime() < startOfLocalDay()) return
                     const next = `${dt.getFullYear()}-${pad2(dt.getMonth() + 1)}-${pad2(dt.getDate())}`
                     onChange(next)
                     onOpenChange(false)
