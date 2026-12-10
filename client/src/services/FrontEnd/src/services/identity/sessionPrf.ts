@@ -17,8 +17,9 @@
  * the wire. Reuses the reviewed prf.ts + backupBlob.ts primitives.
  */
 
+import { privateKeyToAccount } from 'viem/accounts'
 import { encryptBackupBlobWithKey, decryptBackupBlobWithKey, type PrfBackupBlob } from './backupBlob'
-import { prfSecretToAesKey } from './prf'
+import { prfSecretToAesKey, DM_RECOVERY_HKDF_INFO, SESSION_KEY_HKDF_INFO } from './prf'
 
 // The session metadata we need to reconstruct a SessionKeyEntry on the new
 // device. The private key itself is carried as the wrapped 32-byte secret; the
@@ -47,8 +48,16 @@ export async function wrapSessionKeyWithPrf(
   prfSecret: Uint8Array,
   sessionAddress: `0x${string}`,
 ): Promise<PrfBackupBlob> {
-  const aesKey = await prfSecretToAesKey(prfSecret)
-  return encryptBackupBlobWithKey(sessionPrivateKeyBytes, aesKey, sessionAddress)
+  const aesKey = await prfSecretToAesKey(prfSecret, SESSION_KEY_HKDF_INFO)
+  return encryptBackupBlobWithKey(sessionPrivateKeyBytes, aesKey, sessionAddress, {
+    purpose: 'session-key',
+  })
+}
+
+function bytesToHexLocal(bytes: Uint8Array): `0x${string}` {
+  let hex = '0x'
+  for (let i = 0; i < bytes.length; i++) hex += bytes[i].toString(16).padStart(2, '0')
+  return hex as `0x${string}`
 }
 
 /**
@@ -60,8 +69,36 @@ export async function unwrapSessionKeyWithPrf(
   blob: PrfBackupBlob,
   prfSecret: Uint8Array,
 ): Promise<Uint8Array> {
-  const aesKey = await prfSecretToAesKey(prfSecret)
-  return decryptBackupBlobWithKey(blob, aesKey)
+  if (blob.purpose !== undefined && blob.purpose !== 'session-key') {
+    throw new Error(`unwrapSessionKeyWithPrf: unexpected blob purpose ${blob.purpose}`)
+  }
+
+  const sessionAesKey = await prfSecretToAesKey(prfSecret, SESSION_KEY_HKDF_INFO)
+  if (blob.purpose === 'session-key') {
+    const key = await decryptBackupBlobWithKey(blob, sessionAesKey, 'session-key')
+    const derived = privateKeyToAccount(bytesToHexLocal(key)).address.toLowerCase()
+    if (derived !== blob.pubkeyAddress.toLowerCase()) {
+      key.fill(0)
+      throw new Error('PRF session key address mismatch')
+    }
+    return key
+  }
+
+  // Legacy v2 blob (no purpose field): try domain-separated session key first,
+  // then fall back to legacy DM HKDF info (no AAD) for backward compatibility.
+  let key: Uint8Array
+  try {
+    key = await decryptBackupBlobWithKey(blob, sessionAesKey)
+  } catch {
+    const legacyAesKey = await prfSecretToAesKey(prfSecret, DM_RECOVERY_HKDF_INFO)
+    key = await decryptBackupBlobWithKey(blob, legacyAesKey)
+  }
+  const derived = privateKeyToAccount(bytesToHexLocal(key)).address.toLowerCase()
+  if (derived !== blob.pubkeyAddress.toLowerCase()) {
+    key.fill(0)
+    throw new Error('PRF legacy session key address mismatch')
+  }
+  return key
 }
 
 // localStorage key for the non-secret roam metadata (sessionAddress + limits +
