@@ -29,14 +29,19 @@ function normalizeOriginOrHost(raw: string): string | null {
 /**
  * Resolve the set of allowed WebAuthn origins for this server.
  *
- * 1. Collects normalized origins from `env.PUBLIC_URL`, `env.HOST_DOMAIN`,
- *    `env.SHORTURL_DOMAIN` (bare hostnames default to `https://`), and
- *    `env.ALLOWED_ORIGINS` (comma-separated; `*` is strictly ignored).
+ * 1. Collects normalized origins from `env.PUBLIC_URL`, `env.HOST_DOMAIN`
+ *    (falling back to `env.SHORTURL_DOMAIN` for backward compatibility only
+ *    when `env.HOST_DOMAIN` is unset/empty; bare hostnames default to
+ *    `https://`), and `env.ALLOWED_ORIGINS` (shared with the CORS originGate;
+ *    comma-separated, `*` is strictly ignored).
  * 2. If ANY of those 4 env vars is set (non-empty), returns ONLY that
  *    configured set — never falling back to `Host` (fail-closed even if e.g.
  *    only `ALLOWED_ORIGINS=*` is set).
- * 3. Only when all 4 env vars are unset/empty, falls back to the request's
- *    same-host (`req.hostname` / `req.headers.host`).
+ * 3. When all 4 env vars are unset/empty, falls back to the request's
+ *    same-host (`req.hostname` / `req.headers.host`) ONLY when
+ *    `env.NODE_ENV === 'development' || env.NODE_ENV === 'test'`.
+ *    In `production` or when `NODE_ENV` is unset, returns an empty Set
+ *    (fail-closed).
  */
 export function resolveAllowedWebAuthnOrigins(
   req: Pick<Request, 'hostname' | 'headers'>,
@@ -176,7 +181,14 @@ export function validateWebAuthnAssertionBlob(
     return { ok: false, reason: 'Cross-origin WebAuthn assertions are not allowed' }
   }
 
-  if (typeof clientData.origin !== 'string' || allowedOrigins.size === 0) {
+  if (allowedOrigins.size === 0) {
+    console.warn(
+      '[WebAuthn] Rejecting assertion: no trusted origins configured (set HOST_DOMAIN or PUBLIC_URL).'
+    )
+    return { ok: false, reason: 'WebAuthn trusted origins not configured' }
+  }
+
+  if (typeof clientData.origin !== 'string') {
     return { ok: false, reason: 'WebAuthn origin not allowed' }
   }
 
