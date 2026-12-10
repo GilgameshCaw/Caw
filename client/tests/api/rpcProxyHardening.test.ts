@@ -202,4 +202,27 @@ describe('rpc-proxy strict target allowlist and bounded LRU cache', () => {
     expect(second.result).to.equal(nextResultOverride)
     expect(upstreamCalls).to.equal(2)
   })
+
+  it('7) skips caching entries whose key + value exceeds RPC_CACHE_MAX_ENTRY_BYTES even with tiny upstream response', async () => {
+    nextResultOverride = '0x'
+    const hugeCalldata = '0x' + 'cd'.repeat(320) // 642 chars > 512 bytes
+
+    const first = await postRpc(proxyBaseUrl, {
+      jsonrpc: '2.0',
+      id: 30,
+      method: 'eth_call',
+      params: [{ to: MULTICALL3, data: hugeCalldata }, '0xaa'],
+    })
+    expect(first.result).to.equal('0x')
+    expect(upstreamCalls).to.equal(1)
+
+    const second = await postRpc(proxyBaseUrl, {
+      jsonrpc: '2.0',
+      id: 31,
+      method: 'eth_call',
+      params: [{ to: MULTICALL3, data: hugeCalldata }, '0xaa'],
+    })
+    expect(second.result).to.equal('0x')
+    expect(upstreamCalls).to.equal(2)
+  })
 })

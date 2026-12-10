@@ -513,7 +513,9 @@ async function handleOne(chain: Chain, call: any): Promise<any> {
       try {
         const upstreamBody = await forwardUpstream(chain, call)
         if (!upstreamBody?.error) {
-          const entryBytes = Buffer.byteLength(JSON.stringify(upstreamBody), 'utf8')
+          const entryBytes =
+            Buffer.byteLength(key, 'utf8') +
+            Buffer.byteLength(JSON.stringify(upstreamBody), 'utf8')
           if (entryBytes <= RPC_CACHE_MAX_ENTRY_BYTES) {
             cache.delete(key)
             while (cache.size >= RPC_CACHE_MAX_ENTRIES) {
