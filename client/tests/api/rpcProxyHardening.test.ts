@@ -263,4 +263,166 @@ describe('rpc-proxy strict target allowlist and bounded LRU cache', () => {
     expect(miss.result).to.equal(nextResultOverride)
     expect(upstreamCalls).to.equal(4)
   })
+
+  async function withIsolatedProxy(
+    envOverrides: Record<string, string | undefined>,
+    cacheBustTag: string,
+    fn: (baseUrl: string) => Promise<void>,
+  ): Promise<void> {
+    const prev: Record<string, string | undefined> = {}
+    for (const [k, v] of Object.entries(envOverrides)) {
+      prev[k] = process.env[k]
+      if (v === undefined) delete process.env[k]
+      else process.env[k] = v
+    }
+    let srv: http.Server | undefined
+    try {
+      const modPath = require.resolve('../../src/api/routes/rpc-proxy')
+      delete require.cache[modPath]
+      const mod = await import(`../../src/api/routes/rpc-proxy?${cacheBustTag}`)
+      const app = express()
+      app.use(express.json())
+      app.use('/api/rpc', mod.default)
+      let url = ''
+      await new Promise<void>((resolve) => {
+        srv = app.listen(0, '127.0.0.1', () => {
+          const addr = srv!.address() as { port: number }
+          url = `http://127.0.0.1:${addr.port}`
+          resolve()
+        })
+      })
+      await fn(url)
+    } finally {
+      for (const [k, v] of Object.entries(prev)) {
+        if (v === undefined) delete process.env[k]
+        else process.env[k] = v
+      }
+      if (srv) {
+        await new Promise<void>((resolve, reject) => {
+          srv!.close((err) => (err ? reject(err) : resolve()))
+        })
+      }
+    }
+  }
+
+  it('9) falls back safely to defaults on invalid cache env vars (0, negative, NaN)', async () => {
+    await withIsolatedProxy(
+      {
+        RPC_CACHE_MAX_ENTRIES: '0',
+        RPC_CACHE_MAX_ENTRY_BYTES: '-100',
+        RPC_CACHE_MAX_TOTAL_BYTES: 'NaN',
+      },
+      'case9-invalid-env',
+      async (url) => {
+        const first = await postRpc(url, {
+          jsonrpc: '2.0',
+          id: 50,
+          method: 'eth_call',
+          params: [{ to: MULTICALL3, data: '0x11223344' }, '0xc1'],
+        })
+        expect(first.result).to.equal('0x01')
+        expect(upstreamCalls).to.equal(1)
+
+        const second = await postRpc(url, {
+          jsonrpc: '2.0',
+          id: 51,
+          method: 'eth_call',
+          params: [{ to: MULTICALL3, data: '0x11223344' }, '0xc1'],
+        })
+        expect(second.result).to.equal('0x01')
+        expect(upstreamCalls).to.equal(1)
+      },
+    )
+  })
+
+  it('10) keeps cacheTotalBytes consistent across repeated TTL expirations and same-key overwrites', async () => {
+    await withIsolatedProxy(
+      {
+        RPC_CACHE_MAX_ENTRIES: '10',
+        RPC_CACHE_MAX_ENTRY_BYTES: '400',
+        RPC_CACHE_MAX_TOTAL_BYTES: '450',
+      },
+      'case10-ttl-accounting',
+      async (url) => {
+        const origNow = Date.now
+        let fakeNow = origNow()
+        Date.now = () => fakeNow
+        try {
+          nextResultOverride = '0x' + 'aa'.repeat(80) // ~300B total per entry (> 450/2 so any leak breaks caching)
+          for (let i = 0; i < 5; i++) {
+            const res = await postRpc(url, {
+              jsonrpc: '2.0',
+              id: 60 + i,
+              method: 'eth_call',
+              params: [{ to: MULTICALL3, data: '0x55667788' }, 'latest'],
+            })
+            expect(res.result).to.equal(nextResultOverride)
+            // Advance past 3s latest-block TTL to trigger expiry deletion + re-insertion
+            fakeNow += 4_000
+          }
+          expect(upstreamCalls).to.equal(5)
+
+          // One more call within TTL must hit cache (proving cacheTotalBytes did not leak)
+          const fresh = await postRpc(url, {
+            jsonrpc: '2.0',
+            id: 70,
+            method: 'eth_call',
+            params: [{ to: MULTICALL3, data: '0x55667788' }, 'latest'],
+          })
+          expect(fresh.result).to.equal(nextResultOverride)
+          expect(upstreamCalls).to.equal(6)
+
+          const cachedHit = await postRpc(url, {
+            jsonrpc: '2.0',
+            id: 71,
+            method: 'eth_call',
+            params: [{ to: MULTICALL3, data: '0x55667788' }, 'latest'],
+          })
+          expect(cachedHit.result).to.equal(nextResultOverride)
+          expect(upstreamCalls).to.equal(6)
+        } finally {
+          Date.now = origNow
+        }
+      },
+    )
+  })
+
+  it('11) preserves non-strict mode compatibility (forwards unknown/omitted targets when RPC_PROXY_STRICT=0)', async () => {
+    await withIsolatedProxy(
+      {
+        RPC_PROXY_STRICT: '0',
+      },
+      'case11-non-strict',
+      async (url) => {
+        const mixed = await postRpc(url, {
+          jsonrpc: '2.0',
+          id: 80,
+          method: 'eth_getLogs',
+          params: [{ address: [MULTICALL3, UNKNOWN_CONTRACT], fromBlock: '0x1', toBlock: '0x2' }],
+        })
+        expect(mixed.error).to.equal(undefined)
+        expect(mixed.result).to.deep.equal([])
+
+        const omitted = await postRpc(url, {
+          jsonrpc: '2.0',
+          id: 81,
+          method: 'eth_getLogs',
+          params: [{ fromBlock: '0x1', toBlock: '0x2' }],
+        })
+        expect(omitted.error).to.equal(undefined)
+        expect(omitted.result).to.deep.equal([])
+
+        const missingTo = await postRpc(url, {
+          jsonrpc: '2.0',
+          id: 82,
+          method: 'eth_call',
+          params: [{}],
+        })
+        expect(missingTo.error).to.equal(undefined)
+        expect(missingTo.result).to.equal('0x01')
+
+        expect(upstreamCalls).to.equal(3)
+      },
+    )
+  })
 })
