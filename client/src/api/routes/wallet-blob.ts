@@ -18,6 +18,10 @@ import {
   verifyPasskeyAssertionOnChain,
 } from '../util/passkeyVerify'
 import {
+  resolveAllowedWebAuthnOrigins,
+  validateWebAuthnAssertionBlob,
+} from '../util/webauthnAssertion'
+import {
   sendRecoveryBackupEmail,
   isMailerConfigured,
   isUsingSendmailFallback,
@@ -260,6 +264,14 @@ router.post('/blob/prf', blobWriteLimit, async (req, res) => {
       res.status(400).json({ error: 'Invalid signature' })
       return
     }
+    const prfAssertionCheck = validateWebAuthnAssertionBlob(
+      signature,
+      resolveAllowedWebAuthnOrigins(req),
+    )
+    if (!prfAssertionCheck.ok) {
+      res.status(400).json({ error: prfAssertionCheck.reason })
+      return
+    }
     // Consume the challenge atomically (one-shot) before the on-chain verify.
     const fresh = await consumePasskeyChallenge(user.tokenId, challenge)
     if (!fresh) {
@@ -378,6 +390,14 @@ router.post('/blob/retrieve', blobReadLimit, async (req, res) => {
       }
       if (!/^0x[0-9a-fA-F]+$/.test(signature)) {
         res.status(400).json({ error: 'Invalid signature' })
+        return
+      }
+      const retrieveAssertionCheck = validateWebAuthnAssertionBlob(
+        signature,
+        resolveAllowedWebAuthnOrigins(req),
+      )
+      if (!retrieveAssertionCheck.ok) {
+        res.status(400).json({ error: retrieveAssertionCheck.reason })
         return
       }
       // Consume the challenge atomically (one-shot) before the on-chain call.
