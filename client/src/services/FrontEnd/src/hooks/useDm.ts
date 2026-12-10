@@ -23,7 +23,7 @@ import { useDmUnreadStore } from '~/store/dmUnreadStore'
 import { decryptBackupBlob, validateBackupBlobShape, unwrapDmRecoveryKeyWithPrf, encryptBackupBlobWithKey, validatePrfBackupBlobShape } from '~/services/identity/backupBlob'
 import { signWithPasskey } from '~/services/identity/passkey'
 import { getPasskeyCredential } from '~/constants/passkeyStorage'
-import { buildPrfSalt, prfSecretToAesKey, prfCapableForCredential, markPrfCapable } from '~/services/identity/prf'
+import { buildPrfSalt, prfSecretToAesKey, prfCapableForCredential, markPrfCapable, DM_RECOVERY_HKDF_INFO } from '~/services/identity/prf'
 import { privateKeyToAccount } from 'viem/accounts'
 import { bytesToHex } from 'viem'
 import { useRecoveryContext } from '~/components/identity/RecoveryProvider'
@@ -482,7 +482,7 @@ export function useDmClient(tokenId?: number, username?: string) {
       const result = await signWithPasskey({ credentialId, digest: challenge, rpId, prfSalt: salt })
       markPrfCapable(credentialId, !!result.prfSecret)
       if (!result.prfSecret) return
-      const aesKey = await prfSecretToAesKey(result.prfSecret)
+      const aesKey = await prfSecretToAesKey(result.prfSecret, DM_RECOVERY_HKDF_INFO)
       const addr = ownerAddress as `0x${string}`
       const prfBlob = await encryptBackupBlobWithKey(recoveryKey, aesKey, addr, { purpose: 'dm-recovery' })
       await apiFetch('/api/wallet/blob/prf', {

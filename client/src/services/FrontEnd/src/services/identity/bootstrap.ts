@@ -39,7 +39,7 @@ import { generateSecp256k1Keypair } from './secp256k1Key'
 import { encryptBackupBlob, encryptBackupBlobWithKey, type BackupBlob } from './backupBlob'
 import { signAuthorizationTuple, type SignedAuthorizationTuple } from './eip7702'
 import { buildMintDepositPermitDigest } from './eip712Permits'
-import { buildPrfSalt, prfSecretToAesKey, markPrfCapable } from './prf'
+import { buildPrfSalt, prfSecretToAesKey, markPrfCapable, DM_RECOVERY_HKDF_INFO } from './prf'
 import { signWithPasskey, hexToBytes as passkeyHexToBytes } from './passkey'
 import { wrapSessionKeyWithPrf, saveSessionRoamMeta } from './sessionPrf'
 import { apiFetch } from '~/api/client'
@@ -546,7 +546,7 @@ export async function bootstrapNewUser(opts: {
       if (capturedPrfSecret) {
         try {
           markPrfCapable(credentialId, true)
-          const aesKey = await prfSecretToAesKey(capturedPrfSecret)
+          const aesKey = await prfSecretToAesKey(capturedPrfSecret, DM_RECOVERY_HKDF_INFO)
           const prfBlob = await encryptBackupBlobWithKey(keypair.privateKey, aesKey, owner, { purpose: 'dm-recovery' })
           // No challenge/signature: the server accepts a FIRST prfBlob write when
           // the caller's session (JWT) is authorized for this address's token AND
@@ -575,7 +575,7 @@ export async function bootstrapNewUser(opts: {
         const sig = await signWithPasskey({ credentialId, digest: challenge, rpId, prfSalt: salt })
         markPrfCapable(credentialId, !!sig.prfSecret)
         if (!sig.prfSecret) return false
-        const aesKey = await prfSecretToAesKey(sig.prfSecret)
+        const aesKey = await prfSecretToAesKey(sig.prfSecret, DM_RECOVERY_HKDF_INFO)
         const prfBlob = await encryptBackupBlobWithKey(keypair.privateKey, aesKey, owner, { purpose: 'dm-recovery' })
         await apiFetch('/api/wallet/blob/prf', {
           method: 'POST',

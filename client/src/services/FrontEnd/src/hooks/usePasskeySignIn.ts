@@ -24,7 +24,7 @@ import { readContract } from '@wagmi/core'
 import { baseSepolia } from 'wagmi/chains'
 import { apiFetch, retryOnIndexing } from '~/api/client'
 import { signWithPasskeyDiscoverable } from '~/services/identity/passkey'
-import { buildPrfSalt, prfSecretToAesKey } from '~/services/identity/prf'
+import { buildPrfSalt } from '~/services/identity/prf'
 import { unwrapDmRecoveryKeyWithPrf, validatePrfBackupBlobShape } from '~/services/identity/backupBlob'
 import { privateKeyToAccount } from 'viem/accounts'
 import { useIdentitySigning } from '~/components/identity/IdentitySigningProvider'
@@ -266,8 +266,8 @@ export function usePasskeySignIn(): UsePasskeySignIn {
           const dmSign = (m: string): Promise<string> => acct.signMessage({ message: m }).then(s => s as string)
           await deriveKeyPair(dmSign, profile.tokenId, uname)
           console.log('[passkey-signin:dm] DMs restored via PRF (no password) for tokenId', profile.tokenId)
-        } catch {
-          /* /messages vault-password path covers it */
+        } catch (e) {
+          console.warn('[passkey-signin:dm] PRF DM restore failed; falling back to vault password:', e)
         } finally {
           recoveryKey?.fill(0)
         }

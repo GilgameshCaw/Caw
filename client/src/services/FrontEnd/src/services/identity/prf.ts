@@ -66,7 +66,7 @@ export const SESSION_KEY_HKDF_INFO = 'caw-session-key-aes-gcm-256/v1'
  */
 export async function prfSecretToAesKey(
   prfSecret: Uint8Array,
-  info: string = DM_RECOVERY_HKDF_INFO,
+  info: string,
 ): Promise<CryptoKey> {
   requireSecureCrypto('PRF key derivation')
   if (prfSecret.length !== 32) {
