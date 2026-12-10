@@ -1,5 +1,6 @@
 import React, { useEffect, useMemo, useState } from 'react'
 import { useQuery } from '@tanstack/react-query'
+import { apiFetch } from '~/api/client'
 import { useNavigate } from '~/utils/localizedRouter'
 import { HiOutlineTranslate } from 'react-icons/hi'
 import { useTheme } from '~/hooks/useTheme'
@@ -89,10 +90,11 @@ const TrendingHashtags: React.FC<TrendingHashtagsProps> = ({ title }) => {
 
   const { data: trendingHashtags = [], isLoading: loading } = useQuery<TrendingHashtag[]>({
     queryKey: ['trendingHashtags'],
-    queryFn: async () => {
-      const response = await fetch('/api/hashtags/trending?limit=7')
-      if (!response.ok) return []
-      const data = await response.json()
+    queryFn: async ({ signal }) => {
+      const data = await apiFetch<{ hashtags?: TrendingHashtag[] }>(
+        '/api/hashtags/trending?limit=7',
+        { signal, skipAuthModal: true },
+      )
       return data.hashtags || []
     },
     staleTime: 5 * 60 * 1000,
