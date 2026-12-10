@@ -5,7 +5,7 @@ import { useAccount } from "wagmi"
 import { useConnectModalBridge as useConnectModal } from '~/hooks/useConnectModalBridge'
 import { HiOutlineClock, HiOutlineTrash, HiOutlineCheck, HiOutlineXCircle, HiChevronDown, HiChevronRight, HiOutlineInformationCircle, HiOutlineEye, HiOutlinePhotograph, HiOutlineX } from "react-icons/hi"
 import { useActiveToken } from '~/store/tokenDataStore'
-import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query'
+import { useInfiniteQuery, useMutation, useQueryClient } from '@tanstack/react-query'
 import { apiFetch } from '~/api/client'
 import { useAuthStore } from '~/store/authStore'
 import { useVerifyWallet } from '~/hooks/useVerifyWallet'
@@ -171,21 +171,28 @@ const ScheduledPage: React.FC = () => {
   const passkeySignIn = usePasskeySignIn()
   const isAuthorized = activeToken?.tokenId !== undefined && authorizedTokenIds.includes(activeToken.tokenId)
 
-  const { data: scheduledData, isLoading } = useQuery({
+  const {
+    data: scheduledData,
+    isLoading,
+    hasNextPage,
+    fetchNextPage,
+    isFetching,
+    isFetchingNextPage,
+    isFetchNextPageError,
+  } = useInfiniteQuery({
     queryKey: ['scheduled', activeToken?.tokenId, activeTab],
-    queryFn: async () => {
-      if (!activeToken?.tokenId) return { items: [] }
-      const response = await apiFetch(`/api/scheduled?status=${activeTab}`, {
-        headers: { 'x-user-id': activeToken.tokenId.toString() }
-      })
-      return response as { items: ScheduledCaw[], nextCursor?: number }
-    },
-    enabled: !!activeToken?.tokenId,
+    initialPageParam: 0,
+    queryFn: ({ pageParam, signal }) => apiFetch<{ items: ScheduledCaw[], nextCursor?: number }>(
+      `/api/scheduled?status=${activeTab}&offset=${pageParam}`,
+      { headers: { 'x-user-id': String(activeToken?.tokenId) }, signal },
+    ),
+    getNextPageParam: page => page.nextCursor,
+    enabled: isAuthorized,
     refetchInterval: 30000, // Refresh every 30 seconds
   })
 
   const rows: Row[] = useMemo(
-    () => groupIntoRows(scheduledData?.items ?? []),
+    () => groupIntoRows(scheduledData?.pages.flatMap(page => page.items) ?? []),
     [scheduledData]
   )
 
@@ -346,7 +353,7 @@ const ScheduledPage: React.FC = () => {
           <div className={`text-center py-8 ${isDark ? 'text-gray-400' : 'text-gray-600'}`}>
             {t('common.loading')}
           </div>
-        ) : !scheduledData?.items?.length ? (
+        ) : rows.length === 0 ? (
           <div className="text-center py-12">
             <HiOutlineClock className={`w-12 h-12 mx-auto mb-4 opacity-30 ${
               isDark ? 'text-white' : 'text-black'
@@ -545,6 +552,21 @@ const ScheduledPage: React.FC = () => {
                 </div>
               )
             })}
+          </div>
+        )}
+
+        {hasNextPage && (
+          <div className="flex justify-center py-4">
+            <button
+              type="button"
+              onClick={() => void fetchNextPage()}
+              disabled={isFetching}
+              className={`rounded-lg px-6 py-2 text-sm font-medium disabled:opacity-50 ${
+                isDark ? 'bg-white/10 hover:bg-white/20 text-white' : 'bg-gray-100 hover:bg-gray-200 text-gray-900'
+              }`}
+            >
+              {isFetchingNextPage ? t('common.loading') : isFetchNextPageError ? t('common.retry') : t('common.load_more')}
+            </button>
           </div>
         )}
 
