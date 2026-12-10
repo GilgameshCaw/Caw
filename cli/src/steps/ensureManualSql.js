@@ -119,12 +119,21 @@ function runPsql(dbUrl, sql) {
   )
 }
 
-function indexExists(dbUrl, indexName, table) {
-  const out = runPsql(
+function inspectManualSqlIndex(dbUrl, { name, table }) {
+  const status = runPsql(
     dbUrl,
-    `SELECT 1 FROM pg_indexes WHERE tablename = '${table}' AND indexname = '${indexName}';`,
-  )
-  return out.trim().length > 0
+    `SELECT CASE bool_and(i.indisvalid)
+       WHEN true THEN 'already-present'
+       WHEN false THEN 'invalid'
+       ELSE 'missing'
+     END
+     FROM pg_index i
+     JOIN pg_class tbl ON tbl.oid = i.indrelid
+     JOIN pg_class idx ON idx.oid = i.indexrelid
+     WHERE tbl.relname = '${table}' AND idx.relname = '${name}';`,
+  ).trim()
+  if (status === 'invalid') return { name, status, error: 'index is invalid and requires manual repair' }
+  return { name, status }
 }
 
 /**
@@ -138,23 +147,21 @@ function indexExists(dbUrl, indexName, table) {
  * duplicate rows rather than silently skipped or force-created.
  */
 /**
- * Read-only variant of ensureManualSqlIndexes -- reports which indexes
- * are missing without creating anything. Used by `caw doctor` without
+ * Read-only variant of ensureManualSqlIndexes -- reports missing and invalid
+ * indexes without creating anything. Used by `caw doctor` without
  * --fix, which promises never to write.
  */
 export function checkManualSqlIndexes(dbUrl) {
-  return MANUAL_SQL_INDEXES.map(entry => ({
-    name: entry.name,
-    status: indexExists(dbUrl, entry.name, entry.table) ? 'already-present' : 'missing',
-  }))
+  return MANUAL_SQL_INDEXES.map(entry => inspectManualSqlIndex(dbUrl, entry))
 }
 
 export function ensureManualSqlIndexes(dbUrl) {
   const results = []
   for (const entry of MANUAL_SQL_INDEXES) {
     try {
-      if (indexExists(dbUrl, entry.name, entry.table)) {
-        results.push({ name: entry.name, status: 'already-present' })
+      const existing = inspectManualSqlIndex(dbUrl, entry)
+      if (existing.status !== 'missing') {
+        results.push(existing)
         continue
       }
       const duplicates = runPsql(dbUrl, entry.duplicateCheckSql).trim()
@@ -163,7 +170,11 @@ export function ensureManualSqlIndexes(dbUrl) {
         continue
       }
       runPsql(dbUrl, entry.createSql)
-      results.push({ name: entry.name, status: 'created' })
+      // IF NOT EXISTS can skip a same-named index created since the first check.
+      const after = inspectManualSqlIndex(dbUrl, entry)
+      if (after.status === 'already-present') results.push({ name: entry.name, status: 'created' })
+      else if (after.status === 'invalid') results.push(after)
+      else results.push({ name: entry.name, status: 'error', error: 'index is missing after creation' })
     } catch (e) {
       results.push({ name: entry.name, status: 'error', error: e.message })
     }

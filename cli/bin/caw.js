@@ -732,11 +732,17 @@ program
           for (const r of results) {
             if (r.status === 'created') console.log(`  [fixed] ${r.name}`)
             else if (r.status === 'already-present') console.log(`  [ok] ${r.name}`)
+            else if (r.status === 'invalid') { console.log(`  [invalid] ${r.name}: ${r.error}`); process.exitCode = 1 }
             else if (r.status === 'blocked') { console.log(`  [blocked] ${r.name}: duplicate rows would violate this index — resolve manually`); process.exitCode = 1 }
             else { console.log(`  [error] ${r.name}: ${r.error}`); process.exitCode = 1 }
           }
         } else {
-          const missing = checkManualSqlIndexes(dbUrl).filter(r => r.status !== 'already-present')
+          const results = checkManualSqlIndexes(dbUrl)
+          for (const r of results.filter(r => r.status === 'invalid')) {
+            console.log(`  [invalid] ${r.name}: ${r.error}`)
+            process.exitCode = 1
+          }
+          const missing = results.filter(r => r.status === 'missing')
           if (missing.length > 0) {
             console.log(`  ${missing.length} manually-managed index(es) missing — run \`caw doctor --fix\` to create them:`)
             for (const r of missing) console.log(`    - ${r.name}`)
