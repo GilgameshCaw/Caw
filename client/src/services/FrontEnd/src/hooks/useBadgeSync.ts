@@ -25,18 +25,17 @@ export function useBadgeSync() {
   const tokenId = activeToken?.tokenId
   const isAuthorized = useAuthStore(s => tokenId ? s.isTokenAuthorized(tokenId) : false)
   const intervalRef = useRef<ReturnType<typeof setInterval> | null>(null)
-  const cancelledRef = useRef(false)
 
   useEffect(() => {
     if (!tokenId || !isAuthorized) return
 
-    cancelledRef.current = false
+    let cancelled = false
 
     const fetchBadges = async () => {
-      if (cancelledRef.current) return
+      if (cancelled) return
       try {
         const data = await apiFetch<BadgesResponse>(`/api/users/badges?userId=${tokenId}`)
-        if (cancelledRef.current) return
+        if (cancelled) return
         useNotificationUnreadStore.getState().setUnreadCount(data.notifications)
         useOffersUnreadStore.getState().setUnreadCount(data.offers)
         useSalesUnreadStore.getState().setUnreadCount(data.sales ?? 0)
@@ -82,7 +81,7 @@ export function useBadgeSync() {
     document.addEventListener('visibilitychange', onVisibilityChange)
 
     return () => {
-      cancelledRef.current = true
+      cancelled = true
       stopPolling()
       document.removeEventListener('visibilitychange', onVisibilityChange)
     }
