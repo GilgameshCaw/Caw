@@ -1,4 +1,5 @@
 import { Router, Request, Response } from 'express'
+import { isActiveConversationParticipant, guardAndCreateShadowBlockedMessage } from '../util/dmMessageGuards'
 import { prisma } from '../../prismaClient'
 import dmService from '../../services/DmService'
 import dmWebSocketService from '../../services/DmService/websocket'
@@ -438,22 +439,29 @@ router.post('/messages',
         }
       }
 
+      // Single query for conversation type + active participants.
+      // Return a uniform 403 for both missing conversations and non-participants
+      // (including departed group members) to prevent 1:1 DM existence oracles
+      // and stop non-participants from reaching shadow-block or group paths.
+      const senderNum = Number(senderId)
+      const conv = await prisma.conversation.findUnique({
+        where: { id: conversationId },
+        select: { type: true, participants: { select: { userId: true, leftAt: true } } },
+      })
+      if (!isActiveConversationParticipant(conv, senderNum)) {
+        return res.status(403).json({ error: 'Not a participant in this conversation' })
+      }
+
       // Group branch — sealed-per-recipient ciphertext, single-node only,
       // no relay, no DM-style privacy / rate / shadow-block paths.
-      const convType = await prisma.conversation.findUnique({
-        where: { id: conversationId },
-        select: { type: true },
-      })
-      if (!convType) return res.status(404).json({ error: 'Conversation not found' })
-
-      if (convType.type === 'GROUP') {
+      if (conv!.type === 'GROUP') {
         if (!recipientPayloads || typeof recipientPayloads !== 'object' || Array.isArray(recipientPayloads)) {
           return res.status(400).json({ error: 'recipientPayloads object required for group messages' })
         }
         try {
           const message = await groupService.sendGroupMessage({
             conversationId,
-            senderId: Number(senderId),
+            senderId: senderNum,
             recipientPayloads,
             contentType,
             replyToMessageId,
@@ -472,33 +480,37 @@ router.post('/messages',
         return res.status(400).json({ error: 'encryptedPayload required for DM messages' })
       }
 
-      // DM branch from here down.
-      const conv = await prisma.conversation.findUnique({
-        where: { id: conversationId },
-        include: { participants: true }
-      })
-      if (!conv) return res.status(404).json({ error: 'Conversation not found' })
-      const peer = conv.participants.find((p: any) => p.userId !== Number(senderId))
+      // DM branch from here down (reuses `conv` fetched above).
+      const peer = conv!.participants.find((p: any) => p.userId !== senderNum)
       console.log(`[DM] POST /messages: senderId=${senderId}, peer=${peer?.userId || 'none'}`)
 
-      const isShadowBlocked = peer ? await isBlockedEitherDirection(Number(senderId), peer.userId) : false
+      const isShadowBlocked = peer ? await isBlockedEitherDirection(senderNum, peer.userId) : false
       console.log(`[DM] Shadow block check: ${isShadowBlocked}`)
 
-      if (isShadowBlocked) {
-        console.log(`[DM] Shadow blocking message from ${senderId} to ${peer?.userId}`)
-        const message = await prisma.message.create({
-          data: {
+      if (isShadowBlocked && peer) {
+        console.log(`[DM] Shadow blocking message from ${senderId} to ${peer.userId}`)
+        const outcome = await guardAndCreateShadowBlockedMessage(
+          {
             conversationId,
-            senderId: Number(senderId),
+            senderId: senderNum,
+            peerUserId: peer.userId,
             encryptedPayload,
-            contentType: contentType || 'text',
-            shadowBlocked: true,
-            replyToMessageId: replyToMessageId || null,
-            senderSig: senderSig || null,
+            contentType,
+            replyToMessageId,
+            senderSig,
             verifiedSender,
-          }
-        })
-        return res.json(message)
+          },
+          {
+            findReplyTarget: (id) =>
+              prisma.message.findUnique({ where: { id }, select: { conversationId: true } }),
+            checkDmRate,
+            createMessage: (data) => prisma.message.create({ data }),
+          },
+        )
+        if (outcome.status === 429) {
+          res.set('Retry-After', outcome.retryAfter)
+        }
+        return res.status(outcome.status).json(outcome.body)
       }
 
       // Check DM privacy settings of the recipient
@@ -557,13 +569,13 @@ router.post('/messages',
         console.log(`[DM] No peer found in conversation — skipping privacy check`)
       }
 
-      // Per-(sender, recipient) anti-spam bucket. Applies on the
-      // allowed-to-send path only — shadow-blocked sends short-circuit
-      // above and don't consume budget. Cold senders (no consent
-      // baseline) get 10/h; warm (replied-to / mutual-follow) get 100/h.
-      // Failure mode is fail-open if Redis is unreachable; the
-      // per-source-IP cap on /api/dm/relay still applies on the
-      // receiver side.
+      // Per-(sender, recipient) anti-spam bucket. Also enforced on the
+      // shadow-blocked path above so blocked senders cannot spam DB rows
+      // without limit (returning the same 429 avoids leaking block status).
+      // Cold senders (no consent baseline) get 10/h; warm (replied-to /
+      // mutual-follow) get 100/h. Failure mode is fail-open if Redis is
+      // unreachable; the per-source-IP cap on /api/dm/relay still applies
+      // on the receiver side.
       if (peer) {
         const rate = await checkDmRate(Number(senderId), peer.userId)
         if (!rate.allowed) {
