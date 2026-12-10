@@ -17,7 +17,7 @@
  * @returns             The current balance in wei (bigint) and a loading flag.
  */
 
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useState } from 'react'
 import { createPublicClient, http } from 'viem'
 import { sepolia } from 'wagmi/chains'
 
@@ -46,21 +46,6 @@ export function useEthBalancePoll(
 ): UseEthBalancePollResult {
   const [balance, setBalance] = useState<bigint>(0n)
   const [isLoading, setIsLoading] = useState(false)
-  // Stable ref so the interval callback always reads the latest address
-  // without needing to be recreated every time `address` changes.
-  const addressRef = useRef(address)
-  const mountedRef = useRef(true)
-
-  useEffect(() => {
-    addressRef.current = address
-  }, [address])
-
-  useEffect(() => {
-    mountedRef.current = true
-    return () => {
-      mountedRef.current = false
-    }
-  }, [])
 
   useEffect(() => {
     if (!address) {
@@ -69,14 +54,13 @@ export function useEthBalancePoll(
       return
     }
 
+    let cancelled = false
     setIsLoading(true)
 
     const poll = async () => {
-      const target = addressRef.current
-      if (!target) return
       try {
-        const bal = await l1Client.getBalance({ address: target })
-        if (mountedRef.current) {
+        const bal = await l1Client.getBalance({ address })
+        if (!cancelled) {
           setBalance(bal)
           setIsLoading(false)
         }
@@ -91,6 +75,7 @@ export function useEthBalancePoll(
     const id = window.setInterval(() => { void poll() }, intervalMs)
 
     return () => {
+      cancelled = true
       window.clearInterval(id)
     }
   }, [address, intervalMs])
