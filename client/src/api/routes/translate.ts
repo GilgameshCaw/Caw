@@ -25,7 +25,7 @@
  *   - Per-IP rate limiting (30 req/min) prevents abusive scraping and API quota exhaustion.
  */
 
-import { Router } from 'express'
+import { Router, type Request } from 'express'
 import rateLimit from 'express-rate-limit'
 
 const router = Router()
@@ -40,13 +40,27 @@ const translateRateLimit = rateLimit({
   message: { error: 'Translation rate limit exceeded. Please try again in a minute.' },
 })
 
-// Optional API keys for reliable datacenter/node translation
-// Primary recommended: GEMINI_API_KEY (free tier from Google AI Studio, fast and context-aware translation)
-const GEMINI_API_KEY = process.env.GEMINI_API_KEY
-// Default to gemini-3.5-flash-lite (generous 500 RPD free tier, ultra-low latency)
-const GEMINI_MODEL = process.env.GEMINI_MODEL || 'gemini-3.5-flash-lite'
-const DEEPL_API_KEY = process.env.DEEPL_API_KEY
-const GOOGLE_TRANSLATE_API_KEY = process.env.GOOGLE_TRANSLATE_API_KEY
+// Test hooks for dependency injection without wrapping the module-level router.
+export const __translateTestHooks: {
+  env?: NodeJS.ProcessEnv
+  fetchImpl?: typeof fetch
+  extractSession?: (req: Request) => Promise<void>
+  clearCache: () => void
+} = {
+  clearCache: () => {
+    translationCache.clear()
+  },
+}
+
+const getEnv = () => __translateTestHooks.env ?? process.env
+const getFetch = () => __translateTestHooks.fetchImpl ?? fetch
+const runExtractSession = async (req: Request): Promise<void> => {
+  if (__translateTestHooks.extractSession) {
+    return __translateTestHooks.extractSession(req)
+  }
+  const { extractSession } = await import('../middleware/auth')
+  return extractSession(req)
+}
 
 interface CacheEntry {
   text: string
@@ -89,9 +103,12 @@ async function translateWithGemini(
   targetLang: string,
   sourceLang?: string,
 ): Promise<{ text: string; sourceLanguage: string } | null> {
-  if (!GEMINI_API_KEY) return null
+  const env = getEnv()
+  const apiKey = env.GEMINI_API_KEY
+  if (!apiKey) return null
+  const model = env.GEMINI_MODEL || 'gemini-3.5-flash-lite'
   try {
-    const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${GEMINI_MODEL}:generateContent?key=${GEMINI_API_KEY}`
+    const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`
 
     const systemPrompt =
       `You are a neutral, accurate, and faithful translator for social media posts.\n` +
@@ -106,20 +123,33 @@ async function translateWithGemini(
       `- "sourceLanguage" must be the 2-letter ISO language code of the original text (e.g. "en", "ja").\n` +
       `- Do NOT wrap the JSON in Markdown code fences (no \`\`\`json). Do NOT add extra conversational commentary.`
 
-    const response = await fetch(endpoint, {
+    const response = await getFetch()(endpoint, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: {
+        'Content-Type': 'application/json',
+        'x-goog-api-key': apiKey,
+      },
       body: JSON.stringify({
+        systemInstruction: {
+          parts: [{ text: systemPrompt }],
+        },
         contents: [
           {
-            parts: [
-              { text: `${systemPrompt}\n\nText to translate:\n${text}` },
-            ],
+            parts: [{ text }],
           },
         ],
         generationConfig: {
           temperature: 0.1,
           maxOutputTokens: 1000,
+          responseMimeType: 'application/json',
+          responseSchema: {
+            type: 'OBJECT',
+            properties: {
+              text: { type: 'STRING' },
+              sourceLanguage: { type: 'STRING' },
+            },
+            required: ['text', 'sourceLanguage'],
+          },
         },
       }),
       signal: AbortSignal.timeout(8000),
@@ -134,23 +164,22 @@ async function translateWithGemini(
     const rawOutput = data?.candidates?.[0]?.content?.parts?.[0]?.text?.trim()
     if (!rawOutput) return null
 
-    // Parse JSON output
+    // Parse JSON output strictly; fail closed so raw LLM output never leaks on injection/malformed JSON.
     try {
-      // Strip markdown fences if Gemini still added them
       const cleanJson = rawOutput.replace(/^```json\s*/i, '').replace(/^```\s*/i, '').replace(/\s*```$/, '').trim()
       const parsed = JSON.parse(cleanJson)
-      if (parsed?.text) {
+      if (typeof parsed?.text === 'string' && parsed.text.trim().length > 0) {
+        const detected =
+          typeof parsed.sourceLanguage === 'string' && parsed.sourceLanguage.trim().length > 0
+            ? parsed.sourceLanguage.trim().toLowerCase()
+            : (sourceLang || 'auto').toLowerCase()
         return {
-          text: String(parsed.text).trim(),
-          sourceLanguage: (parsed.sourceLanguage || sourceLang || 'auto').toLowerCase(),
+          text: parsed.text.trim(),
+          sourceLanguage: detected,
         }
       }
     } catch {
-      // Fallback: If not valid JSON, use entire output as translated text
-      return {
-        text: rawOutput,
-        sourceLanguage: sourceLang || 'auto',
-      }
+      return null
     }
 
     return null
@@ -168,9 +197,10 @@ async function translateWithDeepL(
   targetLang: string,
   sourceLang?: string,
 ): Promise<{ text: string; sourceLanguage: string } | null> {
-  if (!DEEPL_API_KEY) return null
+  const apiKey = getEnv().DEEPL_API_KEY
+  if (!apiKey) return null
   try {
-    const isFreePlan = DEEPL_API_KEY.endsWith(':fx') || !DEEPL_API_KEY.includes('-')
+    const isFreePlan = apiKey.endsWith(':fx') || !apiKey.includes('-')
     const endpoint = isFreePlan
       ? 'https://api-free.deepl.com/v2/translate'
       : 'https://api.deepl.com/v2/translate'
@@ -186,10 +216,10 @@ async function translateWithDeepL(
       params.set('source_lang', sourceLang.toUpperCase())
     }
 
-    const response = await fetch(endpoint, {
+    const response = await getFetch()(endpoint, {
       method: 'POST',
       headers: {
-        Authorization: `DeepL-Auth-Key ${DEEPL_API_KEY}`,
+        Authorization: `DeepL-Auth-Key ${apiKey}`,
         'Content-Type': 'application/x-www-form-urlencoded',
       },
       body: params.toString(),
@@ -222,19 +252,26 @@ async function translateWithGoogleCloud(
   targetLang: string,
   sourceLang?: string,
 ): Promise<{ text: string; sourceLanguage: string } | null> {
-  if (!GOOGLE_TRANSLATE_API_KEY) return null
+  const apiKey = getEnv().GOOGLE_TRANSLATE_API_KEY
+  if (!apiKey) return null
   try {
-    const url = new URL('https://translation.googleapis.com/language/translate/v2')
-    url.searchParams.set('key', GOOGLE_TRANSLATE_API_KEY)
-    url.searchParams.set('q', text)
-    url.searchParams.set('target', targetLang)
-    url.searchParams.set('format', 'text')
+    const endpoint = 'https://translation.googleapis.com/language/translate/v2'
+    const bodyPayload: Record<string, string> = {
+      q: text,
+      target: targetLang,
+      format: 'text',
+    }
     if (sourceLang && sourceLang !== 'auto') {
-      url.searchParams.set('source', sourceLang)
+      bodyPayload.source = sourceLang
     }
 
-    const response = await fetch(url.toString(), {
+    const response = await getFetch()(endpoint, {
       method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Goog-Api-Key': apiKey,
+      },
+      body: JSON.stringify(bodyPayload),
       signal: AbortSignal.timeout(6000),
     })
 
@@ -269,7 +306,7 @@ async function translateWithMyMemory(
     const langpair = `${sl}|${targetLang}`
     const url = `https://api.mymemory.translated.net/get?q=${encodeURIComponent(text)}&langpair=${langpair}`
 
-    const response = await fetch(url, {
+    const response = await getFetch()(url, {
       signal: AbortSignal.timeout(6000),
     })
 
@@ -297,7 +334,16 @@ async function translateWithMyMemory(
  */
 router.post('/', translateRateLimit, (async (req: any, res: any): Promise<void> => {
   try {
-    const { text, targetLang, sourceLang, isPrivate } = req.body
+    const { text, targetLang, sourceLang } = req.body ?? {}
+    const isPrivate = Boolean(req.body?.isPrivate)
+
+    if (isPrivate) {
+      await runExtractSession(req)
+      if (!req.sessionData) {
+        res.status(401).json({ error: 'Authentication required for private translation' })
+        return
+      }
+    }
 
     if (!text || typeof text !== 'string' || !text.trim()) {
       res.status(400).json({ error: 'Field "text" is required and must be non-empty' })
@@ -373,7 +419,7 @@ router.post('/', translateRateLimit, (async (req: any, res: any): Promise<void> 
     if (!result) {
       result = await translateWithGoogleCloud(trimmedText, cleanTarget, cleanSource)
     }
-    if (!result) {
+    if (!result && !isPrivate) {
       result = await translateWithMyMemory(trimmedText, cleanTarget, cleanSource)
     }
 
