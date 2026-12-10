@@ -6,7 +6,7 @@
 // declaring a TxQueue dead). Keyed by chainId because a single process
 // can host multiple gatherers when an operator runs additional chains.
 //
-// Cheap by design: a small ring buffer of recent (timestamp, blocksScanned)
+// Cheap by design: a small ring buffer of recent (elapsed time, blocks scanned)
 // samples and a couple of scalars per chain. No DB hit, no RPC call.
 
 const MAX_SAMPLES = 10
@@ -15,7 +15,7 @@ type ChainStats = {
   lastScannedBlock: number
   lastUpdatedAt: number
   // Ring of poll samples used to compute a rolling blocks/sec rate.
-  samples: Array<{ atMs: number; blocks: number }>
+  samples: Array<{ elapsedMs: number; blocks: number }>
 }
 
 const byChainId = new Map<number, ChainStats>()
@@ -42,7 +42,7 @@ export function recordIndexerProgress(chainId: number, lastScannedBlock: number)
     // Only count samples where time actually advanced; otherwise dt=0
     // would blow up the rate calculation below.
     if (now > s.lastUpdatedAt) {
-      s.samples.push({ atMs: now, blocks })
+      s.samples.push({ elapsedMs: now - s.lastUpdatedAt, blocks })
       if (s.samples.length > MAX_SAMPLES) s.samples.shift()
     }
   }
@@ -55,7 +55,7 @@ export type IndexerStats = {
   lastUpdatedAt: number
   /** Blocks per second averaged over the rolling sample window. */
   throughputBlocksPerSec: number
-  /** True once we have at least one usable sample. */
+  /** True once enough samples are available to compute a rate. */
   hasSamples: boolean
 }
 
@@ -70,7 +70,7 @@ export function getIndexerStats(chainId: number): IndexerStats {
   if (!s) {
     return { lastScannedBlock: 0, lastUpdatedAt: 0, throughputBlocksPerSec: 0, hasSamples: false }
   }
-  if (s.samples.length === 0) {
+  if (s.samples.length < 2) {
     return {
       lastScannedBlock: s.lastScannedBlock,
       lastUpdatedAt: s.lastUpdatedAt,
@@ -78,30 +78,17 @@ export function getIndexerStats(chainId: number): IndexerStats {
       hasSamples: false,
     }
   }
-  // Average over the window: sum(blocks) / (newest.atMs - oldest.atMs).
-  // Single-sample case falls back to blocks / (now - lastUpdated) is wrong
-  // because we already know the dt for that one sample — use it directly.
+  // Each block delta contributes the elapsed time of the same poll interval.
   let totalBlocks = 0
-  for (const sample of s.samples) totalBlocks += sample.blocks
-  const oldest = s.samples[0].atMs
-  const newest = s.samples[s.samples.length - 1].atMs
-  let dtMs = newest - oldest
-  if (s.samples.length === 1 || dtMs <= 0) {
-    // Single-sample fallback: assume the lone sample spans the time
-    // since the gatherer last booted is unknown — best we can do is
-    // declare throughput unknown rather than divide-by-zero. Caller
-    // uses fallback.
-    return {
-      lastScannedBlock: s.lastScannedBlock,
-      lastUpdatedAt: s.lastUpdatedAt,
-      throughputBlocksPerSec: 0,
-      hasSamples: false,
-    }
+  let totalElapsedMs = 0
+  for (const sample of s.samples) {
+    totalBlocks += sample.blocks
+    totalElapsedMs += sample.elapsedMs
   }
   return {
     lastScannedBlock: s.lastScannedBlock,
     lastUpdatedAt: s.lastUpdatedAt,
-    throughputBlocksPerSec: (totalBlocks * 1000) / dtMs,
+    throughputBlocksPerSec: (totalBlocks * 1000) / totalElapsedMs,
     hasSamples: true,
   }
 }
