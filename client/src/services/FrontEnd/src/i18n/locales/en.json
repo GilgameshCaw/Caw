@@ -204,6 +204,7 @@
   "post_form.button.wrong_wallet": "Wrong Wallet",
   "post_form.button.create_account": "Create Account",
   "post_form.error.no_video_schedule": "Scheduled posts do not support video yet.",
+  "post_form.error.invalid_schedule_time": "This time does not exist on the selected date in your time zone. Choose another time.",
   "post_form.error.upload_failed": "Failed to upload images for scheduled post.",
   "post_form.error.schedule_failed": "Something went wrong scheduling this post.",
   "post_form.error.wrong_wallet_tooltip": "Please switch to the correct wallet",
