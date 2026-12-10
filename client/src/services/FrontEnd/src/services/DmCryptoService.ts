@@ -23,6 +23,24 @@ import { requireSecureCrypto } from '~/utils/secureContext'
  */
 export const KDF_VERSION_V1 = 0x01
 export const KDF_VERSION_V2 = 0x02
+export const KDF_VERSION_V3 = 0x03
+
+export type DmKdfVersion =
+  | typeof KDF_VERSION_V1
+  | typeof KDF_VERSION_V2
+  | typeof KDF_VERSION_V3
+
+export interface DmAadContext {
+  conversationId: string
+  senderId: number
+  recipientId: number
+}
+
+export function buildDmAad(ctx: DmAadContext): Uint8Array {
+  return new TextEncoder().encode(
+    `caw-dm-v3\n${ctx.conversationId}\n${ctx.senderId}\n${ctx.recipientId}`
+  )
+}
 
 // Shared-secret cache. Keyed by `${peerUserId}:${kdfVersion}` so V1 and V2
 // keys are cached independently and the version-aware decrypt path can
@@ -303,9 +321,11 @@ export async function computeSharedSecretForPeer(
   myPrivateKey: Uint8Array,
   peerUserId: number,
   theirPublicKeyHex: string,
-  kdfVersion: typeof KDF_VERSION_V1 | typeof KDF_VERSION_V2 = KDF_VERSION_V2,
+  kdfVersion: DmKdfVersion = KDF_VERSION_V2,
 ): Promise<CryptoKey> {
-  const cacheKey = `${peerUserId}:${kdfVersion}`
+  // V3 uses the exact same x-coordinate SHA-256 KDF as V2, so cache keys can be shared safely.
+  const cacheVersion = kdfVersion === KDF_VERSION_V1 ? KDF_VERSION_V1 : KDF_VERSION_V2
+  const cacheKey = `${peerUserId}:${cacheVersion}`
   const cached = sharedSecretByPeer.get(cacheKey)
   if (cached) return cached
 
@@ -313,7 +333,7 @@ export async function computeSharedSecretForPeer(
   // getSharedSecret returns full 65-byte uncompressed point (0x04 || x || y)
   const sharedPoint = secp256k1.getSharedSecret(myPrivateKey, theirPublicKeyBytes)
 
-  const aesKey = kdfVersion === KDF_VERSION_V1
+  const aesKey = cacheVersion === KDF_VERSION_V1
     ? await _deriveAesKeyV1(sharedPoint)
     : await _deriveAesKeyV2(sharedPoint)
 
@@ -358,27 +378,40 @@ export async function encryptForRecipients(
   plaintext: string,
   myPrivateKey: Uint8Array,
   members: { userId: number; publicKey: string }[],
+  aadBase?: { conversationId: string; senderId: number },
 ): Promise<Record<number, string>> {
   const out: Record<number, string> = {}
   for (const m of members) {
-    // Always derive with V2 KDF for new outgoing messages
-    const key = await computeSharedSecretForPeer(myPrivateKey, m.userId, m.publicKey, KDF_VERSION_V2)
-    out[m.userId] = await encrypt(plaintext, key, KDF_VERSION_V2)
+    if (aadBase) {
+      const key = await computeSharedSecretForPeer(myPrivateKey, m.userId, m.publicKey, KDF_VERSION_V3)
+      const aad = buildDmAad({
+        conversationId: aadBase.conversationId,
+        senderId: aadBase.senderId,
+        recipientId: m.userId,
+      })
+      out[m.userId] = await encrypt(plaintext, key, KDF_VERSION_V3, aad)
+    } else {
+      // Backward-compatible V2 path when caller does not supply AAD context
+      const key = await computeSharedSecretForPeer(myPrivateKey, m.userId, m.publicKey, KDF_VERSION_V2)
+      out[m.userId] = await encrypt(plaintext, key, KDF_VERSION_V2)
+    }
   }
   return out
 }
 
 /**
  * Read the kdfVersion byte from a serialised DM ciphertext blob without
- * decrypting it. Returns KDF_VERSION_V1 or KDF_VERSION_V2 if the leading
- * byte is a recognised version, or null for legacy blobs produced before
- * the version byte was added (treated as V1).
+ * decrypting it. Returns KDF_VERSION_V1, KDF_VERSION_V2, or KDF_VERSION_V3
+ * if the leading byte is a recognised version, or null for legacy blobs
+ * produced before the version byte was added (treated as V1).
  */
-export function readKdfVersion(ciphertextBase64: string): typeof KDF_VERSION_V1 | typeof KDF_VERSION_V2 | null {
+export function readKdfVersion(ciphertextBase64: string): DmKdfVersion | null {
   try {
     const data = base64ToUint8Array(ciphertextBase64)
     const firstByte = data[0]
-    if (firstByte === KDF_VERSION_V1 || firstByte === KDF_VERSION_V2) return firstByte
+    if (firstByte === KDF_VERSION_V1 || firstByte === KDF_VERSION_V2 || firstByte === KDF_VERSION_V3) {
+      return firstByte
+    }
     return null // legacy: no version byte prefix
   } catch {
     return null
@@ -389,27 +422,37 @@ export function readKdfVersion(ciphertextBase64: string): typeof KDF_VERSION_V1 
  * Encrypt plaintext using AES-256-GCM.
  * Returns base64(kdfVersion[1] || iv[12] || ciphertext+tag).
  *
- * The kdfVersion byte records which KDF was used to derive sharedSecret,
- * so the receiver can select the matching KDF when decrypting.
- * New messages always use KDF_VERSION_V2.
+ * When `aad` is provided, automatically upgrades to KDF_VERSION_V3 and binds
+ * `aad` as AES-GCM additionalData. Explicitly specifying KDF_VERSION_V3
+ * without `aad` throws (fail-closed).
  */
 export async function encrypt(
   plaintext: string,
   sharedSecret: CryptoKey,
-  kdfVersion: typeof KDF_VERSION_V1 | typeof KDF_VERSION_V2 = KDF_VERSION_V2,
+  kdfVersion: DmKdfVersion = KDF_VERSION_V2,
+  aad?: Uint8Array,
 ): Promise<string> {
+  const effectiveVersion: DmKdfVersion = aad !== undefined ? KDF_VERSION_V3 : kdfVersion
+  if (effectiveVersion === KDF_VERSION_V3 && !aad) {
+    throw new Error('AAD is required for KDF_VERSION_V3 encryption')
+  }
+
   const iv = crypto.getRandomValues(new Uint8Array(12))
   const encoded = new TextEncoder().encode(plaintext)
 
+  const algorithm: AesGcmParams = effectiveVersion === KDF_VERSION_V3
+    ? { name: 'AES-GCM', iv, additionalData: aad as BufferSource }
+    : { name: 'AES-GCM', iv }
+
   const ciphertext = await crypto.subtle.encrypt(
-    { name: 'AES-GCM', iv },
+    algorithm,
     sharedSecret,
     encoded
   )
 
   // Concatenate kdfVersion + iv + ciphertext (tag is appended by AES-GCM)
   const result = new Uint8Array(1 + iv.length + ciphertext.byteLength)
-  result[0] = kdfVersion
+  result[0] = effectiveVersion
   result.set(iv, 1)
   result.set(new Uint8Array(ciphertext), 1 + iv.length)
 
@@ -419,24 +462,55 @@ export async function encrypt(
 /**
  * Decrypt a DM ciphertext payload using a pre-derived AES-GCM key.
  *
- * Handles two wire formats:
- *   - New (v2): base64(kdfVersion[1] || iv[12] || ciphertext+tag)
- *   - Legacy (pre-version-byte): base64(iv[12] || ciphertext+tag)
- *
- * The caller is responsible for supplying the correct key for the detected
- * version. Use `readKdfVersion` + `computeSharedSecretForPeer` with the
- * matching KDF_VERSION_V* constant to obtain the right key before calling
- * this function. Or use `decryptAutoVersion` for the all-in-one path.
+ * Handles three wire formats:
+ *   - V3 (0x03): base64(0x03 || iv[12] || ciphertext+tag) with mandatory AAD
+ *   - V1/V2 (0x01/0x02): base64(kdfVersion[1] || iv[12] || ciphertext+tag) without AAD
+ *   - Legacy (pre-version-byte): base64(iv[12] || ciphertext+tag) without AAD
  */
-export async function decrypt(ciphertextBase64: string, sharedSecret: CryptoKey): Promise<string> {
+export async function decrypt(
+  ciphertextBase64: string,
+  sharedSecret: CryptoKey,
+  aad?: Uint8Array,
+): Promise<string> {
   const data = base64ToUint8Array(ciphertextBase64)
 
   // Detect wire format by inspecting the first byte
   let iv: Uint8Array
   let ciphertext: Uint8Array
   const firstByte = data[0]
+  if (firstByte === KDF_VERSION_V3) {
+    if (!aad) {
+      throw new Error('AAD is required to decrypt KDF_VERSION_V3 ciphertext')
+    }
+    iv = data.slice(1, 13)
+    ciphertext = data.slice(13)
+    try {
+      const decrypted = await crypto.subtle.decrypt(
+        { name: 'AES-GCM', iv, additionalData: aad as BufferSource },
+        sharedSecret,
+        ciphertext
+      )
+      return new TextDecoder().decode(decrypted)
+    } catch (v3Err) {
+      // Safe fallback for the 1/256 chance a pre-version-byte legacy ciphertext
+      // has a random IV whose first byte happens to be 0x03. A genuine V3
+      // ciphertext has its IV and ciphertext shifted by 1 byte, so a failed V3
+      // AAD check cannot be bypassed via this legacy fallback.
+      try {
+        const legacyDecrypted = await crypto.subtle.decrypt(
+          { name: 'AES-GCM', iv: data.slice(0, 12) },
+          sharedSecret,
+          data.slice(12)
+        )
+        return new TextDecoder().decode(legacyDecrypted)
+      } catch {
+        throw v3Err
+      }
+    }
+  }
+
   if (firstByte === KDF_VERSION_V1 || firstByte === KDF_VERSION_V2) {
-    // New format: skip the version byte
+    // V1/V2 format: skip the version byte
     iv = data.slice(1, 13)
     ciphertext = data.slice(13)
   } else {
@@ -459,17 +533,18 @@ export async function decrypt(ciphertextBase64: string, sharedSecret: CryptoKey)
  * derives the correct shared secret, and decrypts in one call.
  *
  * Use this in DM receive paths instead of calling decrypt() directly.
- * Handles both legacy V1 (full-point hash) and current V2 (x-coord hash).
+ * Handles legacy V1 (full-point hash), V2 (x-coord hash), and V3 (x-coord hash + AAD).
  */
 export async function decryptAutoVersion(
   ciphertextBase64: string,
   myPrivateKey: Uint8Array,
   peerUserId: number,
   theirPublicKeyHex: string,
+  aad?: Uint8Array,
 ): Promise<string> {
   const detectedVersion = readKdfVersion(ciphertextBase64) ?? KDF_VERSION_V1
   const sharedSecret = await computeSharedSecretForPeer(myPrivateKey, peerUserId, theirPublicKeyHex, detectedVersion)
-  return decrypt(ciphertextBase64, sharedSecret)
+  return decrypt(ciphertextBase64, sharedSecret, aad)
 }
 
 /**
