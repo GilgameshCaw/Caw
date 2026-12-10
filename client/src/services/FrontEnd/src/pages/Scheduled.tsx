@@ -42,22 +42,41 @@ type Row =
   | { kind: 'single'; item: ScheduledCaw }
   | { kind: 'thread'; threadId: string; items: ScheduledCaw[] }
 
-// Minimal media URL detection (mirrors ContentWithHashtags patterns) so the
-// Scheduled list can stay compact even when content includes media URLs.
-const SHORT_URL_WITH_MEDIA_EXT = /(?:https?:\/\/[^\s]+)?\/s\/[a-zA-Z0-9]+\.(?:gif|jpg|jpeg|png|webp|mp4|webm|mov)\b/gi
-const SHORT_URL_WITH_MEDIA_EXT_TEST = /(?:https?:\/\/[^\s]+)?\/s\/[a-zA-Z0-9]+\.(?:gif|jpg|jpeg|png|webp|mp4|webm|mov)\b/i
-const DIRECT_IMAGE_URL = /https?:\/\/[^\s<>"{}|\\^`\[\]]+\.(?:gif|jpg|jpeg|png|webp)(?:\?[^\s<>"{}|\\^`\[\]]*)?/gi
-const DIRECT_IMAGE_URL_TEST = /https?:\/\/[^\s<>"{}|\\^`\[\]]+\.(?:gif|jpg|jpeg|png|webp)(?:\?[^\s<>"{}|\\^`\[\]]*)?/i
+// Match the whole URL before checking its path so queries and fragments do not
+// affect media detection or leave stray text in the scheduled list.
+const CONTENT_URL = /(?:https?:\/\/|(?<![^\s(<\["'])\/s\/)[^\s<>"'{}|\\^`\[\]、。！？（）]+/gi
+const SHORT_MEDIA_PATH = /^\/s\/[a-z0-9]+\.(?:gif|jpg|jpeg|png|webp|mp4|webm|mov)$/i
+const IMAGE_PATH = /\.(?:gif|jpg|jpeg|png|webp)$/i
+
+function trimUrlPunctuation(match: string): string {
+  const url = match.replace(/[.,!?;:]+$/, '')
+  let end = url.length
+  if (url.endsWith(')')) {
+    // Keep balanced parentheses inside the URL, and leave surrounding prose intact.
+    const opens = url.match(/\(/g)?.length ?? 0
+    const closes = url.match(/\)/g)?.length ?? 0
+    for (let extra = closes - opens; extra > 0 && url[end - 1] === ')'; extra--) end--
+  }
+  return url.slice(0, end)
+}
+
+function urlPath(url: string): string {
+  return url.split(/[?#]/, 1)[0].replace(/^https?:\/\/[^/]+/i, '')
+}
 
 function hasMediaInContent(content: string): boolean {
-  return SHORT_URL_WITH_MEDIA_EXT_TEST.test(content) || DIRECT_IMAGE_URL_TEST.test(content)
+  for (const [match] of content.matchAll(CONTENT_URL)) {
+    const path = urlPath(trimUrlPunctuation(match))
+    if (SHORT_MEDIA_PATH.test(path) || IMAGE_PATH.test(path)) return true
+  }
+  return false
 }
 
 function stripMediaFromContent(content: string): string {
-  // Remove media URLs (keep other links as-is).
-  const withoutMedia = content
-    .replace(SHORT_URL_WITH_MEDIA_EXT, '')
-    .replace(DIRECT_IMAGE_URL, (m) => (m.includes('/s/') ? m : ''))
+  const withoutMedia = content.replace(CONTENT_URL, match => {
+    const url = trimUrlPunctuation(match)
+    return SHORT_MEDIA_PATH.test(urlPath(url)) ? match.slice(url.length) : match
+  })
   return withoutMedia
     .replace(/[ \t]+/g, ' ')
     .replace(/^ +/gm, '')
