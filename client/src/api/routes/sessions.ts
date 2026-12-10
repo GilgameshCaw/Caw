@@ -12,8 +12,10 @@ import { sendSerialized } from '../../utils/walletQueue'
 // reads ownership from the DB only; on a miss we return 202 and let the
 // frontend retry while NftTransferWatcher catches up.
 import Redis from 'ioredis'
+import { createSessionPostRateLimiter, isValidErc1271SigBlob } from '../util/sessionGuards'
 
 const router = Router()
+const sessionCreateLimit = createSessionPostRateLimiter()
 // Honor REDIS_URL — see sessionStore.ts for the same pattern + reasoning.
 const redis = process.env.REDIS_URL
   ? new Redis(process.env.REDIS_URL)
@@ -328,11 +330,11 @@ async function processSessionRequest(
  * Accepts a personal_sign signed session message, validates the signature,
  * and kicks off background processing. Returns a requestId for polling.
  */
-router.post('/', async (req: any, res: any) => {
+router.post('/', sessionCreateLimit, async (req: any, res: any) => {
   try {
     const { message, signature } = req.body
 
-    if (!message || !signature) {
+    if (typeof message !== 'string' || typeof signature !== 'string' || !message || !signature) {
       return res.status(400).json({ error: 'Missing required fields: message and signature' })
     }
 
@@ -397,6 +399,9 @@ router.post('/', async (req: any, res: any) => {
       }
     } else {
       // WebAuthn / ERC-1271 path
+      if (!isValidErc1271SigBlob(signature)) {
+        return res.status(400).json({ error: 'Invalid signature' })
+      }
       if (!rawSigner || typeof rawSigner !== 'string' || !/^0x[0-9a-fA-F]{40}$/.test(rawSigner)) {
         return res.status(400).json({ error: 'signer address required for passkey signatures' })
       }
