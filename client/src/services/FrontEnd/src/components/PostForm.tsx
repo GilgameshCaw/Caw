@@ -137,51 +137,59 @@ function findSplitPoint(s: string, maxBytes: number): number {
  * Split text into chunks that fit within the character limit.
  * Breaks at word boundaries. Optionally prepends (1/N) page indicators.
  */
-function splitTextIntoChunks(text: string, includePageIndicators: boolean): string[] {
-  if (byteLen(text) <= POST_CHAR_LIMIT) return [text]
-
-  const chunks: string[] = []
-  let remaining = text
-
-  // First pass: split by words respecting the byte limit (without indicators, to count chunks)
-  while (remaining.length > 0) {
-    if (byteLen(remaining) <= POST_CHAR_LIMIT) {
-      chunks.push(remaining)
-      break
-    }
-    const splitAt = findSplitPoint(remaining, POST_CHAR_LIMIT)
-    chunks.push(remaining.slice(0, splitAt))
-    remaining = remaining.slice(splitAt).trimStart()
+function splitTextIntoChunks(
+  text: string,
+  includePageIndicators: boolean,
+  firstSuffix = '',
+  lastSuffixes: string[] = [],
+): string[] {
+  const joinBlock = (body: string, block: string) => {
+    if (!body) return block
+    return body + (body.endsWith('\n') ? '' : '\n') + block
   }
+  const single = [firstSuffix, ...lastSuffixes].filter(Boolean).reduce(joinBlock, text)
+  if (byteLen(single) <= POST_CHAR_LIMIT) return [single]
 
-  if (!includePageIndicators) return chunks
-
-  // Second pass: re-split accounting for indicator prefix length (in bytes — indicators are ASCII)
-  const totalChunks = chunks.length
-  const result: string[] = []
-  remaining = text
-  // Re-estimate total — iterate to converge
-  let estimatedTotal = totalChunks
-  for (let attempt = 0; attempt < 3; attempt++) {
-    result.length = 0
-    remaining = text
-    let chunkIndex = 0
-    while (remaining.length > 0) {
-      const indicator = `(${chunkIndex + 1}/${estimatedTotal}) `
-      const available = POST_CHAR_LIMIT - indicator.length // indicator is ASCII so byteLen = .length
-      if (byteLen(remaining) <= available) {
-        result.push(indicator + remaining)
-        break
-      }
+  const split = (pageCount?: number) => {
+    const chunks: string[] = []
+    let remaining = text
+    const prefix = () => pageCount ? `(${chunks.length + 1}/${pageCount}) ` : ''
+    do {
+      const indicator = prefix()
+      const suffix = chunks.length === 0 ? firstSuffix : ''
+      const maxBytes = POST_CHAR_LIMIT - indicator.length
+      const available = suffix ? maxBytes - byteLen(suffix) - 1 : maxBytes
+      if (available < 0) throw new Error('Post attachment exceeds the byte limit')
       const splitAt = findSplitPoint(remaining, available)
-      result.push(indicator + remaining.slice(0, splitAt))
+      const body = remaining.slice(0, splitAt)
+      chunks.push(indicator + (suffix ? joinBlock(body, suffix) : body))
       remaining = remaining.slice(splitAt).trimStart()
-      chunkIndex++
+    } while (remaining.length > 0)
+
+    for (const suffix of lastSuffixes) {
+      const last = chunks.length - 1
+      const combined = joinBlock(chunks[last], suffix)
+      if (byteLen(combined) <= POST_CHAR_LIMIT) {
+        chunks[last] = combined
+      } else {
+        const chunk = prefix() + suffix
+        if (byteLen(chunk) > POST_CHAR_LIMIT) throw new Error('Post attachment exceeds the byte limit')
+        chunks.push(chunk)
+      }
     }
-    if (result.length === estimatedTotal) break
-    estimatedTotal = result.length
+    return chunks
   }
-  return result
+
+  // Determine the page count before adding indicators. Re-evaluate if the
+  // prefixes themselves caused an additional chunk.
+  let chunks = split()
+  if (!includePageIndicators) return chunks
+  for (let attempt = 0; attempt < 3; attempt++) {
+    const pageCount = chunks.length
+    chunks = split(pageCount)
+    if (chunks.length === pageCount) break
+  }
+  return chunks
 }
 
 /**
@@ -1139,6 +1147,8 @@ const PostForm: React.FC<PostFormProps> = ({ replyTo, quote, onSuccess, placehol
       return
     }
 
+    if (pollEnabled && !pollMarker) return
+
     // Check if this is a scheduled post
     if (showScheduler && scheduledDate && scheduledTime) {
       // Guard against double-clicks: a thread takes seconds to sign, and a
@@ -1199,10 +1209,23 @@ const PostForm: React.FC<PostFormProps> = ({ replyTo, quote, onSuccess, placehol
         if (shortenUrls) finalText = await shortenUrlsInText(getOnChainText(finalText))
 
         // Split into thread chunks if needed — mirrors the immediate-post path.
-        const chunks = splitTextIntoChunks(finalText, includePageIndicators)
+        const mediaAtEnd = isThreadMode && mediaPosition === 'end' && mediaBlock
+        // Keep the complete poll marker on the selected chunk. Reserve its
+        // bytes before adding page indicators and signing the resulting text.
+        const chunks = pollMarker
+          ? splitTextIntoChunks(
+              finalText,
+              includePageIndicators,
+              pollPosition === 'start' ? pollMarker : '',
+              [
+                ...(mediaAtEnd ? [mediaBlock.slice(1)] : []),
+                ...(pollPosition === 'end' ? [pollMarker] : []),
+              ],
+            )
+          : splitTextIntoChunks(finalText, includePageIndicators)
 
-        // If media goes at end of thread, check if it fits in the last chunk or needs its own.
-        if (isThreadMode && mediaPosition === 'end' && mediaBlock) {
+        // Preserve the existing media placement for scheduled posts without a poll.
+        if (!pollMarker && mediaAtEnd) {
           const lastChunk = chunks[chunks.length - 1]
           if (byteLen(lastChunk) + byteLen(mediaBlock) <= POST_CHAR_LIMIT) {
             chunks[chunks.length - 1] = lastChunk + mediaBlock
@@ -1465,20 +1488,7 @@ const PostForm: React.FC<PostFormProps> = ({ replyTo, quote, onSuccess, placehol
 
     // Append the poll marker only when not threading. For threads it gets
     // attached after the split (atomic — never broken apart).
-    // Build the marker with the per-option image-hash sidecar when any
-    // option carries an uploaded image. Hashes derive from the upload
-    // URL's filename stem; host + (non-default) port + scheme come from
-    // the URL itself — same source of truth, works whether the SPA is
-    // same-origin or hits an external VITE_API_HOST. First non-empty
-    // URL wins — all images in one poll were uploaded through the same
-    // endpoint so they share a host.
-    const submitPollHashes = pollOptionImages.map(u => imageUrlToPollHash(u || ''))
-    const submitPollMeta = imageUrlToMeta(pollOptionImages.find(u => u) || '')
-    const submitPollMarker = pollEnabled && submitPollMeta
-      ? buildPollMarker(pollOptions, submitPollHashes, submitPollMeta, pollDuration, pollMultiSelect)
-      : pollEnabled
-        ? buildPollMarker(pollOptions, undefined, undefined, pollDuration, pollMultiSelect) // text-only poll
-        : null
+    const submitPollMarker = pollMarker
     if (submitPollMarker && !isThreadMode) {
       finalText = (finalText ? finalText + '\n' : '') + submitPollMarker
     }
