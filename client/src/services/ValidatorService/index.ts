@@ -13,6 +13,7 @@ import { packActions, packSignatures, packGroupedSignatures, bytesToHex, getPack
 import { buildCheckpointMerkleTree } from '../../utils/checkpointMerkle'
 import { tryClaimChallengeLock, releaseChallengeLock } from '../../utils/challengeLock'
 import { withWalletLock } from '../../utils/walletQueue'
+import { claimPendingEntries } from './claimPendingEntries'
 import { foldCheckpointHashes } from '../../utils/foldCheckpointHashes'
 import { scanLogsForward, scanLogsBackward } from '../../utils/chunkedLogs'
 import { decompressActionText } from '../../utils/decompressActionText'
@@ -2953,7 +2954,7 @@ console.log("succeededKeys", succeededKeys)
       // the WHERE clause guards that.
       const markedAsProcessing: number[] = []
       try {
-        const { entries, erc1271Candidates } = await fetchPendingQueue()
+        let { entries, erc1271Candidates } = await fetchPendingQueue()
         if (!entries.length && !erc1271Candidates.length) return
 
         // Priority lane: if any queued action has a tip >= priorityTip, skip the batch wait
@@ -3000,14 +3001,17 @@ console.log("succeededKeys", succeededKeys)
         console.log(`[Validator] Processing ${entries.length} pending transactions`)
         console.log(`[Validator] Queue IDs: ${entries.map(e => e.id).join(', ')}`)
 
-        // Immediately mark entries as 'processing' to prevent duplicate pickup by next poll
-        const idsToMark = entries.map(e => e.id)
-        await prisma.txQueue.updateMany({
-          where: { id: { in: idsToMark } },
-          data: { status: 'processing' }
-        })
-        markedAsProcessing.push(...idsToMark)
-        console.log(`[Validator] Marked ${entries.length} entries as 'processing'`)
+        // Atomically claim pending entries ('pending' -> 'processing') so rows cancelled
+        // concurrently via POST /api/txqueue/:id/cancel are never overwritten or submitted.
+        if (entries.length > 0) {
+          const { claimed, skippedIds } = await claimPendingEntries(prisma.txQueue, entries)
+          if (skippedIds.length > 0) {
+            console.log(`[Validator] Skipped ${skippedIds.length} entry/entries no longer pending (e.g. cancelled): ${skippedIds.join(', ')}`)
+          }
+          entries = claimed
+          markedAsProcessing.push(...claimed.map(e => e.id))
+          console.log(`[Validator] Claimed ${entries.length} entries as 'processing'`)
+        }
 
         // Log transaction details for debugging
         entries.forEach(entry => {
@@ -3933,15 +3937,20 @@ console.log("succeededKeys", succeededKeys)
       // acquire the next nonce here.
       if (erc1271Candidates.length > 0 && CAW_ACTIONS_ERC1271_ADDRESS) {
         console.log(`[Validator] Processing ${erc1271Candidates.length} ERC-1271 candidate(s)`)
-        // Mark ERC-1271 rows as 'processing' so concurrent poll cycles don't
-        // double-submit them. The outer catch block rolls them back to 'pending'
-        // on any unhandled error (same as the ECDSA path).
-        const erc1271Ids = erc1271Candidates.map(e => e.id)
-        await prisma.txQueue.updateMany({
-          where: { id: { in: erc1271Ids } },
-          data: { status: 'processing' },
-        })
-        markedAsProcessing.push(...erc1271Ids)
+        // Atomically claim pending ERC-1271 rows ('pending' -> 'processing') so
+        // concurrently cancelled rows are never overwritten or double-submitted.
+        // The outer catch block rolls claimed rows back to 'pending' on unhandled errors.
+        const { claimed: claimedERC1271, skippedIds: skippedERC1271Ids } =
+          await claimPendingEntries(prisma.txQueue, erc1271Candidates)
+        if (skippedERC1271Ids.length > 0) {
+          console.log(`[Validator] Skipped ${skippedERC1271Ids.length} ERC-1271 entry/entries no longer pending: ${skippedERC1271Ids.join(', ')}`)
+        }
+        erc1271Candidates = claimedERC1271
+        markedAsProcessing.push(...claimedERC1271.map(e => e.id))
+        if (erc1271Candidates.length === 0) {
+          console.log(`[Validator] No claimable ERC-1271 entries remaining — skipping ERC-1271 submit`)
+          return
+        }
 
         // H-2: Apply the same validateOtherActionCost + validateActionTip gates
         // the ECDSA path runs. ERC-1271 rows bypass these checks otherwise,
