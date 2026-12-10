@@ -92,6 +92,20 @@ import HighlightedTextarea, { IS_GECKO } from './HighlightedTextarea'
 import { useT } from '~/i18n/I18nProvider'
 import { acquireScrollLock, releaseScrollLock } from '~/utils/scrollLock'
 
+function parseScheduledLocalTime(date: string, time: string): Date | null {
+  if (!date || !time) return null
+
+  // Date advances nonexistent local times across a daylight saving time gap.
+  const instant = new Date(`${date}T${time}`)
+  const [year, month, day] = date.split('-').map(Number)
+  const [hour, minute] = time.split(':').map(Number)
+  if (instant.getFullYear() !== year || instant.getMonth() + 1 !== month ||
+      instant.getDate() !== day || instant.getHours() !== hour || instant.getMinutes() !== minute) {
+    return null
+  }
+  return instant
+}
+
 const POST_CHAR_LIMIT = 420 // bytes — matches the on-chain check `bytes(text).length <= 420`
 
 // Count UTF-8 byte length, matching the on-chain check.
@@ -544,6 +558,10 @@ const PostForm: React.FC<PostFormProps> = ({ replyTo, quote, onSuccess, placehol
   const [schedulePicker, setSchedulePicker] = useState<null | 'date' | 'time'>(null)
   const [isScheduling, setIsScheduling] = useState(false)
   const [scheduleError, setScheduleError] = useState<string | null>(null)
+  const schedulePreview = parseScheduledLocalTime(scheduledDate, scheduledTime)
+  const scheduleFeedback = scheduledDate && scheduledTime && !schedulePreview
+    ? t('post_form.error.invalid_schedule_time')
+    : scheduleError
   const [showMediaUpload, setShowMediaUpload] = useState(false)
   const [showMediaOverlay, setShowMediaOverlay] = useState(false)
   const [showScheduledSuccessModal, setShowScheduledSuccessModal] = useState(false)
@@ -1144,11 +1162,14 @@ const PostForm: React.FC<PostFormProps> = ({ replyTo, quote, onSuccess, placehol
       // Guard against double-clicks: a thread takes seconds to sign, and a
       // second click would re-enter and schedule the same post twice.
       if (isScheduling) return
+      const scheduledAt = parseScheduledLocalTime(scheduledDate, scheduledTime)
+      if (!scheduledAt) {
+        setScheduleError(t('post_form.error.invalid_schedule_time'))
+        return
+      }
       setIsScheduling(true)
       setScheduleError(null)
       try {
-        const scheduledAt = new Date(`${scheduledDate}T${scheduledTime}`)
-
         // Build the post content
         let finalText = text
 
@@ -3647,15 +3668,15 @@ const PostForm: React.FC<PostFormProps> = ({ replyTo, quote, onSuccess, placehol
                 />
               </div>
             </div>
-            {scheduledDate && scheduledTime && (
+            {schedulePreview && (
               <p className={`mt-2 text-sm ${isDark ? 'text-gray-400' : 'text-gray-600'}`}>
                 <HiClock className="inline-block w-4 h-4 mr-1" />
-                Scheduled for {new Date(`${scheduledDate}T${scheduledTime}`).toLocaleString()}
+                Scheduled for {schedulePreview.toLocaleString()}
               </p>
             )}
-            {scheduleError && (
-              <p className="mt-2 text-sm text-red-400">
-                {scheduleError}
+            {scheduleFeedback && (
+              <p className="mt-2 text-sm text-red-400" role="alert">
+                {scheduleFeedback}
               </p>
             )}
           </div>

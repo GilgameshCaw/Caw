@@ -176,6 +176,7 @@
   "post_form.button.wrong_wallet": "ウォレットが違います",
   "post_form.button.create_account": "アカウント作成",
   "post_form.error.no_video_schedule": "予約投稿はまだ動画に対応していません。",
+  "post_form.error.invalid_schedule_time": "選択した日付には、お使いのタイムゾーンでこの時刻がありません。別の時刻を選んでください。",
   "post_form.error.upload_failed": "予約投稿用の画像のアップロードに失敗しました。",
   "post_form.error.schedule_failed": "この投稿の予約に問題が発生しました。",
   "post_form.error.wrong_wallet_tooltip": "正しいウォレットに切り替えてください",
