@@ -1,7 +1,10 @@
 import assert from 'node:assert/strict'
 import { createHash } from 'node:crypto'
 import fs from 'node:fs'
+import http from 'node:http'
+import Module from 'node:module'
 import path from 'node:path'
+import express from 'express'
 import { ethers } from 'ethers'
 import {
   resolveAllowedWebAuthnOrigins,
@@ -211,8 +214,35 @@ describe('webauthnAssertion server-side checks', () => {
         origin: 'https://app.caw.social',
       },
     })
-    assert.equal(validateWebAuthnAssertionBlob(sig, originsProd).ok, false)
-    assert.equal(validateWebAuthnAssertionBlob(sig, originsUnset).ok, false)
+
+    const warnings: string[] = []
+    const origWarn = console.warn
+    console.warn = (...args: unknown[]) => {
+      warnings.push(args.map(String).join(' '))
+    }
+    try {
+      const resProd = validateWebAuthnAssertionBlob(sig, originsProd)
+      assert.equal(resProd.ok, false)
+      if (!resProd.ok) {
+        assert.equal(resProd.reason, 'WebAuthn trusted origins not configured')
+      }
+
+      const resUnset = validateWebAuthnAssertionBlob(sig, originsUnset)
+      assert.equal(resUnset.ok, false)
+      if (!resUnset.ok) {
+        assert.equal(resUnset.reason, 'WebAuthn trusted origins not configured')
+      }
+    } finally {
+      console.warn = origWarn
+    }
+
+    assert.equal(warnings.length, 2)
+    for (const w of warnings) {
+      assert.ok(w.includes('[WebAuthn]'), 'expected [WebAuthn] operational warning')
+      assert.ok(!w.includes(sig), 'warning must not leak sigHex')
+      assert.ok(!w.includes('clientDataJSON'), 'warning must not leak clientDataJSON')
+      assert.ok(!w.includes('authenticatorData'), 'warning must not leak authenticatorData')
+    }
   })
 
   it('rejects oversized sigHex (> 8 KiB) before ABI decoding', () => {
@@ -305,4 +335,373 @@ describe('webauthnAssertion server-side checks', () => {
     assert.ok(validateMatches[0] < consumeMatches[0], 'POST /prf must validate before consume')
     assert.ok(validateMatches[1] < consumeMatches[1], 'POST /retrieve must validate before consume')
   })
+})
+
+describe('webauthnAssertion Express route runtime regression', () => {
+  const TEST_OWNER_ADDR = '0x1111111111111111111111111111111111111111'
+  const TEST_TOKEN_ID = 42
+  const TEST_CHALLENGE = '0x' + 'ab'.repeat(32)
+  const TEST_PRF_BLOB = JSON.stringify({
+    version: 2,
+    kdf: 'prf',
+    ciphertext: 'deadbeef',
+  })
+
+  const counters = {
+    consumePasskeyChallenge: 0,
+    verifyPasskeyAssertionOnChain: 0,
+    createSession: 0,
+    addAuthorization: 0,
+    walletBlobUpdate: 0,
+    walletBlobFindUnique: 0,
+  }
+
+  function resetCounters() {
+    counters.consumePasskeyChallenge = 0
+    counters.verifyPasskeyAssertionOnChain = 0
+    counters.createSession = 0
+    counters.addAuthorization = 0
+    counters.walletBlobUpdate = 0
+    counters.walletBlobFindUnique = 0
+  }
+
+  let server: http.Server | null = null
+  let baseUrl = ''
+  let origLoad: any = null
+  let reqSeq = 0
+  const savedEnv: Record<string, string | undefined> = {}
+  const ENV_KEYS = ['PUBLIC_URL', 'HOST_DOMAIN', 'SHORTURL_DOMAIN', 'ALLOWED_ORIGINS', 'NODE_ENV'] as const
+
+  function saveEnv() {
+    for (const k of ENV_KEYS) savedEnv[k] = process.env[k]
+  }
+
+  function restoreEnv() {
+    for (const k of ENV_KEYS) {
+      if (savedEnv[k] === undefined) delete process.env[k]
+      else process.env[k] = savedEnv[k]
+    }
+  }
+
+  function setEnv(overrides: Partial<Record<(typeof ENV_KEYS)[number], string | undefined>>) {
+    for (const k of ENV_KEYS) {
+      delete process.env[k]
+    }
+    for (const [k, v] of Object.entries(overrides)) {
+      if (v !== undefined) process.env[k] = v
+    }
+  }
+
+  async function postJson(
+    routePath: string,
+    body: Record<string, unknown>,
+    hostHeader = 'app.caw.social'
+  ): Promise<{ status: number; body: any }> {
+    reqSeq += 1
+    const res = await fetch(`${baseUrl}${routePath}`, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        host: hostHeader,
+        'x-forwarded-for': `10.0.${Math.floor(reqSeq / 250)}.${(reqSeq % 250) + 1}`,
+      },
+      body: JSON.stringify(body),
+    })
+    const json = await res.json().catch(() => ({}))
+    return { status: res.status, body: json }
+  }
+
+  const loadedRoutePaths: string[] = []
+
+  before(async () => {
+    saveEnv()
+
+    const mockPrisma = {
+      prisma: {
+        user: {
+          findUnique: async () => ({ address: TEST_OWNER_ADDR, tokenId: TEST_TOKEN_ID }),
+          findFirst: async () => ({ address: TEST_OWNER_ADDR, tokenId: TEST_TOKEN_ID }),
+          findMany: async () => [{ tokenId: TEST_TOKEN_ID }],
+        },
+        walletBlob: {
+          update: async () => {
+            counters.walletBlobUpdate += 1
+            return { address: TEST_OWNER_ADDR.toLowerCase() }
+          },
+          findUnique: async () => {
+            counters.walletBlobFindUnique += 1
+            return {
+              address: TEST_OWNER_ADDR.toLowerCase(),
+              blob: '{"ciphertext":"abc"}',
+              prfBlob: null,
+              sessionPrfBlob: null,
+            }
+          },
+        },
+      },
+    }
+
+    const mockPasskeyVerify = {
+      issuePasskeyChallenge: async () => TEST_CHALLENGE,
+      consumePasskeyChallenge: async () => {
+        counters.consumePasskeyChallenge += 1
+        return true
+      },
+      verifyPasskeyAssertionOnChain: async () => {
+        counters.verifyPasskeyAssertionOnChain += 1
+        return true
+      },
+    }
+
+    const mockSessionStore = {
+      createSession: async () => {
+        counters.createSession += 1
+        return {
+          token: 'test-session-token',
+          session: {
+            authorizedTokenIds: [],
+            authorizedAddresses: [],
+            expiresAt: Date.now() + 60_000,
+          },
+        }
+      },
+      getSession: async () => null,
+      addAuthorization: async () => {
+        counters.addAuthorization += 1
+        return {
+          authorizedTokenIds: [TEST_TOKEN_ID],
+          authorizedAddresses: [TEST_OWNER_ADDR.toLowerCase()],
+          expiresAt: Date.now() + 60_000,
+        }
+      },
+      deleteSession: async () => {},
+      consumeAuthSignatureOnce: async () => true,
+    }
+
+    const mockDmService = {
+      default: {
+        registerIdentity: async () => {},
+      },
+    }
+
+    const mockResendMailer = {
+      sendRecoveryBackupEmail: async () => ({ sent: false, usedFallback: false }),
+      isMailerConfigured: () => false,
+      isUsingSendmailFallback: () => false,
+    }
+
+    class MockRedis {
+      on() { return this }
+      disconnect() {}
+      quit() { return Promise.resolve('OK') }
+    }
+
+    const mod = Module as any
+    origLoad = mod._load
+    mod._load = function patchedLoad(request: string, parent: any, isMain: boolean) {
+      if (request === 'ioredis') return MockRedis
+      if (request.endsWith('/prismaClient') || request === '../../prismaClient') return mockPrisma
+      if (request.endsWith('/passkeyVerify') || request === '../util/passkeyVerify') return mockPasskeyVerify
+      if (request.endsWith('/sessionStore') || request === '../sessionStore') return mockSessionStore
+      if (request.endsWith('/DmService') || request === '../../services/DmService') return mockDmService
+      if (request.endsWith('/resendMailer') || request === '../util/resendMailer') return mockResendMailer
+      return origLoad.call(this, request, parent, isMain)
+    }
+
+    const authRoutePath = require.resolve('../../src/api/routes/auth')
+    const walletBlobRoutePath = require.resolve('../../src/api/routes/wallet-blob')
+    loadedRoutePaths.push(authRoutePath, walletBlobRoutePath)
+    delete require.cache[authRoutePath]
+    delete require.cache[walletBlobRoutePath]
+
+    const authRouter = require(authRoutePath).default
+    const walletBlobRouter = require(walletBlobRoutePath).default
+
+    const app = express()
+    app.set('trust proxy', 1)
+    app.use(express.json())
+    app.use('/api/auth', authRouter)
+    app.use('/api/wallet', walletBlobRouter)
+
+    server = http.createServer(app)
+    await new Promise<void>((resolve) => {
+      server!.listen(0, '127.0.0.1', () => resolve())
+    })
+    const addr = server.address()
+    if (!addr || typeof addr === 'string') {
+      throw new Error('Failed to bind test HTTP server')
+    }
+    baseUrl = `http://127.0.0.1:${addr.port}`
+  })
+
+  after(async () => {
+    if (origLoad) {
+      ;(Module as any)._load = origLoad
+      origLoad = null
+    }
+    for (const p of loadedRoutePaths) {
+      delete require.cache[p]
+    }
+    restoreEnv()
+    if (server) {
+      await new Promise<void>((resolve, reject) => {
+        server!.close((err) => (err ? reject(err) : resolve()))
+      })
+      server = null
+    }
+  })
+
+  beforeEach(() => {
+    resetCounters()
+    setEnv({ PUBLIC_URL: 'https://app.caw.social', NODE_ENV: 'production' })
+  })
+
+  const routes: Array<{
+    name: string
+    path: string
+    makeBody: (signature: string) => Record<string, unknown>
+  }> = [
+    {
+      name: 'POST /api/auth/verify-passkey',
+      path: '/api/auth/verify-passkey',
+      makeBody: (signature) => ({
+        tokenId: TEST_TOKEN_ID,
+        challenge: TEST_CHALLENGE,
+        signature,
+      }),
+    },
+    {
+      name: 'POST /api/wallet/blob/prf',
+      path: '/api/wallet/blob/prf',
+      makeBody: (signature) => ({
+        address: TEST_OWNER_ADDR,
+        prfBlob: TEST_PRF_BLOB,
+        challenge: TEST_CHALLENGE,
+        signature,
+      }),
+    },
+    {
+      name: 'POST /api/wallet/blob/retrieve',
+      path: '/api/wallet/blob/retrieve',
+      makeBody: (signature) => ({
+        address: TEST_OWNER_ADDR,
+        challenge: TEST_CHALLENGE,
+        signature,
+      }),
+    },
+  ]
+
+  const validSig = buildAssertionBlob({
+    rpId: 'app.caw.social',
+    flags: 0x05,
+    clientDataObj: {
+      type: 'webauthn.get',
+      challenge: 'abc',
+      origin: 'https://app.caw.social',
+    },
+  })
+
+  const invalidCases: Array<{
+    label: string
+    sig: string
+    envOverride?: Partial<Record<(typeof ENV_KEYS)[number], string | undefined>>
+  }> = [
+    {
+      label: 'origin mismatch',
+      sig: buildAssertionBlob({
+        rpId: 'evil.example',
+        clientDataObj: {
+          type: 'webauthn.get',
+          challenge: 'abc',
+          origin: 'https://evil.example',
+        },
+      }),
+    },
+    {
+      label: 'missing UV flag',
+      sig: buildAssertionBlob({
+        rpId: 'app.caw.social',
+        flags: 0x01,
+        clientDataObj: {
+          type: 'webauthn.get',
+          challenge: 'abc',
+          origin: 'https://app.caw.social',
+        },
+      }),
+    },
+    {
+      label: 'webauthn.create type',
+      sig: buildAssertionBlob({
+        rpId: 'app.caw.social',
+        clientDataObj: {
+          type: 'webauthn.create',
+          challenge: 'abc',
+          origin: 'https://app.caw.social',
+        },
+      }),
+    },
+    {
+      label: 'crossOrigin: true',
+      sig: buildAssertionBlob({
+        rpId: 'app.caw.social',
+        clientDataObj: {
+          type: 'webauthn.get',
+          challenge: 'abc',
+          origin: 'https://app.caw.social',
+          crossOrigin: true,
+        },
+      }),
+    },
+    {
+      label: 'rpIdHash mismatch',
+      sig: buildAssertionBlob({
+        rpId: 'other.example',
+        clientDataObj: {
+          type: 'webauthn.get',
+          challenge: 'abc',
+          origin: 'https://app.caw.social',
+        },
+      }),
+    },
+    {
+      label: 'NODE_ENV=production zero-config fail-closed',
+      sig: validSig,
+      envOverride: { NODE_ENV: 'production' },
+    },
+  ]
+
+  for (const route of routes) {
+    it(`${route.name} rejects invalid assertions with 400 and 0 downstream calls`, async () => {
+      const origWarn = console.warn
+      console.warn = () => {}
+      try {
+        for (const tc of invalidCases) {
+          resetCounters()
+          if (tc.envOverride) {
+            setEnv(tc.envOverride)
+          } else {
+            setEnv({ PUBLIC_URL: 'https://app.caw.social', NODE_ENV: 'production' })
+          }
+
+          const res = await postJson(route.path, route.makeBody(tc.sig))
+          assert.equal(res.status, 400, `${route.name} [${tc.label}] should return 400, got ${res.status}`)
+          assert.equal(counters.consumePasskeyChallenge, 0, `${route.name} [${tc.label}] consumePasskeyChallenge`)
+          assert.equal(counters.verifyPasskeyAssertionOnChain, 0, `${route.name} [${tc.label}] verifyPasskeyAssertionOnChain`)
+          assert.equal(counters.createSession, 0, `${route.name} [${tc.label}] createSession`)
+          assert.equal(counters.addAuthorization, 0, `${route.name} [${tc.label}] addAuthorization`)
+          assert.equal(counters.walletBlobUpdate, 0, `${route.name} [${tc.label}] walletBlob.update`)
+          assert.equal(counters.walletBlobFindUnique, 0, `${route.name} [${tc.label}] walletBlob.findUnique`)
+        }
+      } finally {
+        console.warn = origWarn
+      }
+    })
+
+    it(`${route.name} passes valid assertion and invokes consumePasskeyChallenge and verifyPasskeyAssertionOnChain once`, async () => {
+      const res = await postJson(route.path, route.makeBody(validSig))
+      assert.equal(res.status, 200, `${route.name} valid assertion should return 200, got ${res.status}: ${JSON.stringify(res.body)}`)
+      assert.equal(counters.consumePasskeyChallenge, 1, `${route.name} consumePasskeyChallenge should be called once`)
+      assert.equal(counters.verifyPasskeyAssertionOnChain, 1, `${route.name} verifyPasskeyAssertionOnChain should be called once`)
+    })
+  }
 })
