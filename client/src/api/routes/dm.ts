@@ -457,6 +457,8 @@ router.post('/messages',
             recipientPayloads,
             contentType,
             replyToMessageId,
+            senderSig: senderSig || null,
+            verifiedSender,
           })
           dmWebSocketService.broadcastMessage(message)
           return res.json(message)
