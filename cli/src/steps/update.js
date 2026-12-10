@@ -298,7 +298,7 @@ export async function previewUpdate(installDir) {
 
 /**
  * Phase 2: list pending Prisma migrations and check each for destructive
- * SQL. Returns { pending: [migrationName...], destructive: [{name, patterns: [...]}] }.
+ * SQL. Also reports failed migrations that still need recovery.
  *
  * We don't trust prisma's own "needs apply" detection — it requires a DB
  * connection and reflects state, not intent. Reading the filesystem tells
@@ -307,25 +307,30 @@ export async function previewUpdate(installDir) {
  */
 export async function planMigrations(installDir) {
   const migrationsDir = path.join(installDir, 'client', 'prisma', 'migrations')
-  if (!fs.existsSync(migrationsDir)) return { pending: [], destructive: [] }
-
-  const allMigrations = fs.readdirSync(migrationsDir)
-    .filter(name => fs.statSync(path.join(migrationsDir, name)).isDirectory())
-    .sort()
+  const allMigrations = fs.existsSync(migrationsDir)
+    ? fs.readdirSync(migrationsDir)
+      .filter(name => fs.statSync(path.join(migrationsDir, name)).isDirectory())
+      .sort()
+    : []
 
   // Read what the DB already has applied. We use psql directly to avoid
   // requiring a working prisma client at this point in the upgrade. If
   // psql isn't available, fall back to "trust prisma migrate deploy" and
   // just return the full list as pending — operator gets to decide.
-  let applied = new Set()
+  const applied = new Set()
+  const unresolved = new Set()
   try {
     const dbUrl = readDatabaseUrl(installDir)
     if (dbUrl) {
       const out = runCapture(
-        `psql "${dbUrl}" -t -A -c 'select migration_name from "_prisma_migrations" where rolled_back_at is null'`,
+        `psql -X "${dbUrl}" -t -A -c 'select json_build_array(migration_name, finished_at is not null) from "_prisma_migrations" where rolled_back_at is null order by migration_name'`,
         { stdio: 'pipe' },
       )
-      applied = new Set(out.split('\n').map(s => s.trim()).filter(Boolean))
+      for (const line of out.split('\n').filter(Boolean)) {
+        const [name, finished] = JSON.parse(line)
+        if (finished) applied.add(name)
+        else unresolved.add(name)
+      }
     }
   } catch {
     // Couldn't reach DB or table doesn't exist (fresh install) — fall
@@ -354,7 +359,16 @@ export async function planMigrations(installDir) {
     if (riskMatches.length > 0) risky.push({ name, issues: riskMatches })
   }
 
-  return { pending, destructive, risky }
+  return { pending, destructive, risky, unresolved: [...unresolved] }
+}
+
+function stopForUnresolvedMigrations({ unresolved }) {
+  if (unresolved.length === 0) return
+
+  console.log(err('  Unresolved database migrations:'))
+  for (const name of unresolved) console.log(dim(`    ${name}`))
+  console.log(warn('  Inspect the Prisma migration logs and recover the failed migrations before retrying.'))
+  throw new Error('Database migration recovery required')
 }
 
 export function readDatabaseUrl(installDir) {
@@ -981,6 +995,7 @@ export async function runUpdate(installDir, opts = {}) {
 
   const prevHead = runCapture(`git -C ${installDir} rev-parse HEAD`, { stdio: 'pipe' })
   const { incoming, dirty, upstream } = await previewUpdate(installDir)
+  stopForUnresolvedMigrations(await planMigrations(installDir))
 
   // --rebuild: re-run the full post-pull pipeline (yarn install, prisma
   // generate, FE build, pm2 restart) even when there are no new commits.
@@ -1019,12 +1034,6 @@ export async function runUpdate(installDir, opts = {}) {
     }
   }
 
-  // Plan migrations BEFORE pulling so we can warn about destructive
-  // SQL before the operator commits to the update. Note: this only sees
-  // migrations *currently* on disk — new migrations from the pull won't
-  // be visible yet. We re-check post-pull with a destructive guard.
-  const preMigPlan = await planMigrations(installDir)
-
   // Confirmation gate. --yes skips for headless runs.
   if (!opts.yes) {
     const message = incoming.length > 0
@@ -1044,12 +1053,9 @@ export async function runUpdate(installDir, opts = {}) {
   // ---- Apply phase ----
   const codeResult = await applyCodeUpdate(installDir, prevHead, { rebuild: !!opts.rebuild })
 
-  // Re-plan migrations: the pull may have added new ones we haven't seen.
-  // We don't currently surface "new since the pull" separately — the
-  // destructive-pattern guard runs against everything pending — but the
-  // pre-pull plan stays useful for the destructive prompt's wording.
-  void preMigPlan
+  // Re-plan after the pull, which may have added new migrations.
   const postMigPlan = await planMigrations(installDir)
+  stopForUnresolvedMigrations(postMigPlan)
 
   if (postMigPlan.pending.length > 0) {
     console.log()
