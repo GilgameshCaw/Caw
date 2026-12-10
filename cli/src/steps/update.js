@@ -319,11 +319,17 @@ export async function planMigrations(installDir) {
   // just return the full list as pending — operator gets to decide.
   let applied = new Set()
   try {
-    const dbUrl = readDatabaseUrl(installDir)
-    if (dbUrl) {
-      const out = runCapture(
-        `psql "${dbUrl}" -t -A -c 'select migration_name from "_prisma_migrations" where rolled_back_at is null'`,
-        { stdio: 'pipe' },
+    const connection = readDatabaseConnection(installDir)
+    if (connection) {
+      const history = connection.schema === null ? '"_prisma_migrations"' : ':"caw_schema"."_prisma_migrations"'
+      const out = execFileSync(
+        'psql',
+        ['-X', '-t', '-A', '-v', 'ON_ERROR_STOP=1', '-v', `caw_schema=${connection.schema ?? ''}`, '--dbname', connection.url],
+        {
+          stdio: 'pipe',
+          encoding: 'utf8',
+          input: `select migration_name from ${history} where rolled_back_at is null;\n`,
+        },
       )
       applied = new Set(out.split('\n').map(s => s.trim()).filter(Boolean))
     }
@@ -358,6 +364,10 @@ export async function planMigrations(installDir) {
 }
 
 export function readDatabaseUrl(installDir) {
+  return readDatabaseConnection(installDir)?.url ?? null
+}
+
+function readDatabaseConnection(installDir) {
   const envPath = path.join(installDir, 'client', '.env')
   if (!fs.existsSync(envPath)) return null
   const txt = fs.readFileSync(envPath, 'utf8')
@@ -369,9 +379,8 @@ export function readDatabaseUrl(installDir) {
   let url = m[1].replace(/^["']|["']$/g, '')
   // Strip Prisma-only query params before handing to psql. Prisma
   // understands connection_limit / pool_timeout / schema etc, but
-  // psql rejects them with "invalid URI query parameter". We use psql
-  // for migration-status reads (the JS layer never touches these
-  // params), so it's safe to drop them.
+  // psql rejects them with "invalid URI query parameter". Keep the Prisma
+  // schema separately for queries that need to target it.
   //
   // Preserve params libpq DOES understand: sslmode, sslcert, sslkey,
   // sslrootcert, sslcompression, application_name, fallback_application_name,
@@ -389,15 +398,18 @@ export function readDatabaseUrl(installDir) {
     'client_encoding', 'hostaddr', 'requirepeer', 'channel_binding',
   ])
   const qIdx = url.indexOf('?')
+  let schema = null
   if (qIdx !== -1) {
     const base = url.slice(0, qIdx)
-    const params = url.slice(qIdx + 1)
+    const query = url.slice(qIdx + 1)
+    schema = new URLSearchParams(query).get('schema')
+    const params = query
       .split('&')
       .map(p => p.trim())
       .filter(p => p && LIBPQ_KEYS.has(p.split('=')[0]))
     url = params.length > 0 ? `${base}?${params.join('&')}` : base
   }
-  return url
+  return { url, schema }
 }
 
 /**
