@@ -2,6 +2,7 @@ import { Router } from 'express'
 import { requireAdmin } from '../middleware/auth'
 import { prisma } from '../../prismaClient'
 import { Prisma } from '@prisma/client'
+import { buildListSelect, buildValidatedFilterWhere, buildWritableFieldSet, stripHiddenFields } from '../util/adminDbGuards'
 
 const router = Router()
 
@@ -27,6 +28,8 @@ interface ModelMeta {
    *  defaults to `listFields`. Always-blocked: id, createdAt, updatedAt,
    *  any field beginning with `_`. Audit fix 2026-05-13. */
   writableFields?: string[]
+  /** Secret/sensitive fields never returned by list/detail/PATCH responses or accepted in filters. */
+  hiddenFields?: string[]
 }
 
 /** Fields the admin PATCH path will never write, regardless of MODEL_META.
@@ -268,6 +271,7 @@ const MODEL_META: Record<string, ModelMeta> = {
     // codeCiphertext (the encrypted plaintext code) is deliberately OMITTED from
     // listFields — it's the buyer's secret, retrievable only via /my-codes.
     listFields: ['id', 'purchasedByTokenId', 'senderId', 'cawonce', 'codeHash', 'giftCawWei', 'paidCawWei', 'createdAt'],
+    hiddenFields: ['codeCiphertext'],
     writable: false,
     label: 'Purchased Invite Codes',
   },
@@ -397,24 +401,21 @@ router.get('/:model', async (req, res) => {
     }))
   }
 
-  // Exact field filters
+  // Exact field filters (strictly allowlisted primitive values only)
   if (filterRaw) {
-    try {
-      const filters = JSON.parse(filterRaw)
-      for (const [key, value] of Object.entries(filters)) {
-        if (value !== '' && value !== null && value !== undefined) {
-          // Try to parse as number for numeric fields
-          const numVal = Number(value)
-          where[key] = !isNaN(numVal) && String(value).trim() !== '' ? numVal : value
-        }
-      }
-    } catch { /* ignore bad JSON */ }
+    const filterRes = buildValidatedFilterWhere(filterRaw, meta)
+    if (!filterRes.ok) {
+      return res.status(400).json({ error: filterRes.error })
+    }
+    Object.assign(where, filterRes.where)
   }
 
   try {
+    const select = buildListSelect(meta)
     const [records, total] = await Promise.all([
       delegate.findMany({
         where,
+        ...(select ? { select } : {}),
         orderBy: { [sortField]: sortOrder },
         take: limit,
         skip: offset,
@@ -455,12 +456,13 @@ router.get('/:model', async (req, res) => {
       }
     }
 
+    const safeRecords = records.map((r: any) => stripHiddenFields(r, meta.hiddenFields))
     res.json({
       // Pre-stringify BigInt (JSON can't) and Decimal (its toJSON goes
       // exponential above 1e21; read the original off the holder since
       // toJSON runs before this replacer). Same rule as server.ts's global
       // json replacer, which this inner stringify would otherwise bypass.
-      records: JSON.parse(JSON.stringify(records, function (this: any, key, value) {
+      records: JSON.parse(JSON.stringify(safeRecords, function (this: any, key, value) {
         const raw = this != null ? this[key] : undefined
         if (raw instanceof Prisma.Decimal) return raw.toFixed(0)
         return typeof value === 'bigint' ? value.toString() : value
@@ -495,16 +497,19 @@ router.get('/:model/:id', async (req, res) => {
 
   try {
     const { idField, idValue } = resolveIdForLookup(model, id)
+    const select = buildListSelect(meta)
     const record = await delegate.findUnique({
       where: { [idField]: idValue },
+      ...(select ? { select } : {}),
     })
 
     if (!record) {
       return res.status(404).json({ error: 'Record not found' })
     }
 
+    const safeRecord = stripHiddenFields(record, meta.hiddenFields)
     res.json({
-      record: JSON.parse(JSON.stringify(record, (_key, value) =>
+      record: JSON.parse(JSON.stringify(safeRecord, (_key, value) =>
         typeof value === 'bigint' ? value.toString() : value
       )),
       model,
@@ -557,16 +562,14 @@ router.patch('/:model/:id', async (req, res) => {
   // Either way, fields in ADMIN_WRITE_BLOCKLIST are always stripped, and
   // unknown fields are dropped rather than rejected (so admin-tool UI
   // pre-populating extra fields stays forgiving).
-  const allowed = new Set(
-    (meta.writableFields ?? meta.listFields).filter(f => !ADMIN_WRITE_BLOCKLIST.has(f))
-  )
+  const allowed = buildWritableFieldSet(meta, ADMIN_WRITE_BLOCKLIST)
   const data: Record<string, unknown> = {}
   for (const k of Object.keys(req.body ?? {})) {
     if (allowed.has(k) && !ADMIN_WRITE_BLOCKLIST.has(k)) data[k] = req.body[k]
   }
 
-  // Best-effort attribution (mirrors DELETE pattern).
-  const actorTokenId = (req as any).sessionData?.authorizedTokenIds?.[0] ?? null
+  // Use the authenticated admin's resolved tokenId from requireAdmin (avoids misattribution on multi-token wallets).
+  const actorTokenId = (req as any).moderatorActorTokenId ?? null
 
   try {
     const { idField, idValue } = resolveIdForLookup(model, id)
@@ -592,8 +595,9 @@ router.patch('/:model/:id', async (req, res) => {
       console.error('[AdminDB] Failed to write PATCH audit row:', auditErr.message)
     }
 
+    const safeRecord = stripHiddenFields(record, meta.hiddenFields)
     res.json({
-      record: JSON.parse(JSON.stringify(record, (_key, value) =>
+      record: JSON.parse(JSON.stringify(safeRecord, (_key, value) =>
         typeof value === 'bigint' ? value.toString() : value
       )),
     })
@@ -624,11 +628,8 @@ router.delete('/:model/:id', async (req, res) => {
   if (!reason) {
     return res.status(400).json({ error: 'reason field is required for admin DB delete' })
   }
-  // Best-effort attribution: the admin auth path may or may not have a
-  // wallet identity attached (password-cookie admin has none, wallet-auth
-  // admin has authorizedTokenIds[0]).
-  const actorTokenId =
-    (req as any).sessionData?.authorizedTokenIds?.[0] ?? null
+  // Use the authenticated admin's resolved tokenId from requireAdmin (avoids misattribution on multi-token wallets).
+  const actorTokenId = (req as any).moderatorActorTokenId ?? null
 
   const delegate = getDelegate(model)
 
