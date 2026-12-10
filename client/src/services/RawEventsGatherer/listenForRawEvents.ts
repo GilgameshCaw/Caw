@@ -5,7 +5,7 @@ import { CAW_ACTIONS_ADDRESS, CAW_ACTIONS_ERC1271_ADDRESS } from '../../abi/addr
 import { makeFallbackJsonRpcProvider, makeVerifiedFallbackJsonRpcProvider, makeWebSocketProvider, getL2HttpRpcUrls, getL2WsSecret, waitForRateLimit, redactRpcUrl } from '../../utils/rpcProvider'
 import { scanLogsForward } from '../../utils/chunkedLogs'
 import delay from '../../tools/delay'
-import SmlTxt from 'smltxt'
+import { decompressActionText } from '../../utils/decompressActionText'
 import { unpackActions } from '../../utils/packActions'
 import { span } from '../../utils/trace'
 import { recordIndexerProgress } from '../../utils/indexerHealth'
@@ -186,20 +186,6 @@ async function fetchPackedActionsFromTx(
     // safe to skip.
     return { kind: 'fetch_failed' }
   }
-}
-
-// smltxt singleton — events arrive with `bytes text` (compressed) but the
-// rest of the pipeline (ActionProcessor, hashtag/mention indexing, Caw.content
-// storage) expects plaintext. Decompress here so downstream code is unchanged.
-let _smlTxt: SmlTxt | undefined
-function decompressEventText(hex: unknown): string {
-  if (typeof hex !== 'string' || !hex || hex === '0x') return ''
-  const h = hex.startsWith('0x') ? hex.slice(2) : hex
-  if (!/^[0-9a-fA-F]*$/.test(h) || h.length % 2 !== 0) return ''
-  const bytes = new Uint8Array(h.length / 2)
-  for (let i = 0; i < bytes.length; i++) bytes[i] = parseInt(h.slice(i * 2, i * 2 + 2), 16)
-  if (!_smlTxt) _smlTxt = SmlTxt.fromPkg()
-  try { return _smlTxt.decompress(bytes) } catch { return '' }
 }
 
 export type RawEventInput = {
@@ -457,7 +443,7 @@ export default async function listenForRawEvents(
           cawonce:         a.cawonce,
           recipients:      a.recipients,
           amounts:         a.amounts,
-          text:            decompressEventText(a.text)
+          text:            decompressActionText(a.text)
         }
         // Offset logIndex by action position within the batch so each action
         // gets a unique (blockNumber, logIndex, transactionHash) key. Derived
@@ -693,7 +679,7 @@ export default async function listenForRawEvents(
               cawonce:         a.cawonce,
               recipients:      a.recipients,
               amounts:         a.amounts,
-              text:            decompressEventText(a.text)
+              text:            decompressActionText(a.text)
             }
             const logIndex = (ev.log.index ?? 0) + i
             // ALWAYS advance the hash chain, rejected included — see
@@ -782,7 +768,7 @@ export default async function listenForRawEvents(
                 cawonce:         a.cawonce,
                 recipients:      a.recipients,
                 amounts:         a.amounts,
-                text:            decompressEventText(a.text)
+                text:            decompressActionText(a.text)
               }
               const logIndex = (ev.log.index ?? 0) + i
               // ALWAYS advance the hash chain, rejected included — see

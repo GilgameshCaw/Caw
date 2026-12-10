@@ -2,23 +2,7 @@ import { prisma } from '../../prismaClient'
 import { scheduledPostLogger as logger } from '../../utils/scheduledPostLogger'
 import { processHashtagsForCaw } from '../../tools/hashtags'
 import { countManager } from '../CountManager'
-import SmlTxt from 'smltxt'
-
-// data.text arrives as smltxt-compressed hex (signed bytes); decompress for
-// storage/display. Matches the helper in api/routes/actions.ts.
-let _smlTxt: SmlTxt | undefined
-function smlTxt(): SmlTxt {
-  if (!_smlTxt) _smlTxt = SmlTxt.fromPkg()
-  return _smlTxt
-}
-function decompressActionText(textField: unknown): string {
-  if (typeof textField !== 'string' || !textField || textField === '0x') return ''
-  const hex = textField.startsWith('0x') ? textField.slice(2) : textField
-  if (!/^[0-9a-fA-F]*$/.test(hex) || hex.length % 2 !== 0) return ''
-  const bytes = new Uint8Array(hex.length / 2)
-  for (let i = 0; i < bytes.length; i++) bytes[i] = parseInt(hex.slice(i * 2, i * 2 + 2), 16)
-  try { return smlTxt().decompress(bytes) } catch { return '' }
-}
+import { decompressActionText } from '../../utils/decompressActionText'
 
 /**
  * Process a single scheduled post
