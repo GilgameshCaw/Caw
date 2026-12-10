@@ -1,6 +1,6 @@
-import React, { useState, useEffect } from 'react'
+import React, { useState } from 'react'
 import { Link } from '~/utils/localizedRouter'
-import { useQueryClient } from '@tanstack/react-query'
+import { useMutation, useQueryClient } from '@tanstack/react-query'
 import { useTheme } from '~/hooks/useTheme'
 import { HiArrowLeft, HiTranslate } from 'react-icons/hi'
 import { LANGUAGES } from '~/constants/languages'
@@ -11,18 +11,47 @@ import { useT } from '~/i18n/I18nProvider'
 import ThemedListbox from '~/components/forms/ThemedListbox'
 import { getDmTranslateRoute, setDmTranslateRoute, type DmTranslateRoute } from '~/utils/translate'
 
+interface LanguagePreferences {
+  preferredLanguage: string | null
+  autoTranslate: boolean
+}
+
+interface SaveLanguagePreferences {
+  tokenId: number
+  patch: Partial<LanguagePreferences>
+}
+
 const LanguageSettings: React.FC = () => {
+  const tokenId = useActiveToken()?.tokenId
+  return <LanguageSettingsForm key={tokenId} tokenId={tokenId} />
+}
+
+const LanguageSettingsForm: React.FC<{ tokenId?: number }> = ({ tokenId }) => {
   const { isDark } = useTheme()
   const t = useT()
-  const activeToken = useActiveToken()
-  const tokenId = activeToken?.tokenId
-  const { data: user, refetch } = useUserByToken(tokenId)
+  const { data: user } = useUserByToken(tokenId)
   const queryClient = useQueryClient()
 
-  // Local mirror so the controls feel snappy. We write through to the API
-  // on every change but render from this state until the refetch lands.
-  const [preferredLanguage, setPreferredLanguage] = useState<string>('')
-  const [autoTranslate, setAutoTranslate] = useState<boolean>(true)
+  const saveOptions = {
+    // Keep writes in selection order. Each control observes its latest save.
+    scope: { id: `language-settings-${tokenId}` },
+    mutationFn: ({ tokenId, patch }: SaveLanguagePreferences) => apiFetch<LanguagePreferences>(
+      `/api/users/${tokenId}/language`,
+      { method: 'PATCH', body: JSON.stringify(patch) },
+    ),
+    onSuccess: async (saved: LanguagePreferences, { tokenId }: SaveLanguagePreferences) => {
+      const queryKey = ['userByToken', tokenId]
+      await queryClient.cancelQueries({ queryKey, exact: true })
+      const updated = queryClient.setQueryData<typeof user>(queryKey, current => current && { ...current, ...saved })
+      if (!updated) await queryClient.invalidateQueries({ queryKey, exact: true })
+    },
+  }
+  const languageSave = useMutation(saveOptions)
+  const autoTranslateSave = useMutation(saveOptions)
+  const preferredLanguage = (languageSave.isPending ? languageSave.variables?.patch.preferredLanguage : user?.preferredLanguage) ?? ''
+  const autoTranslate = (autoTranslateSave.isPending ? autoTranslateSave.variables?.patch.autoTranslate : user?.autoTranslate) ?? true
+  const saveFailed = languageSave.isError || autoTranslateSave.isError
+
   // Per-device (localStorage), not on the User row: it says where THIS
   // device is willing to send decrypted DM text. See utils/translate.ts.
   const [dmTranslateRoute, setDmTranslateRouteState] = useState<DmTranslateRoute>(() => getDmTranslateRoute())
@@ -31,41 +60,18 @@ const LanguageSettings: React.FC = () => {
     setDmTranslateRoute(route)
   }
 
-  useEffect(() => {
-    if (!user) return
-    setPreferredLanguage(user.preferredLanguage ?? '')
-    setAutoTranslate(user.autoTranslate ?? true)
-  }, [user?.preferredLanguage, user?.autoTranslate])
-
-  const persist = async (patch: { preferredLanguage?: string | null; autoTranslate?: boolean }) => {
-    if (!tokenId) return
-    try {
-      await apiFetch(`/api/users/${tokenId}/language`, {
-        method: 'PATCH',
-        body: JSON.stringify(patch),
-      })
-      // Bust the userByToken cache so any FeedItems mounted right now
-      // see the new prefs without a full reload.
-      queryClient.invalidateQueries({ queryKey: ['userByToken', tokenId] })
-      refetch()
-    } catch (e) {
-      console.error('Failed to update language preferences:', e)
-    }
-  }
-
   const onLanguageChange = (code: string) => {
-    setPreferredLanguage(code)
-    void persist({ preferredLanguage: code === '' ? null : code })
+    if (tokenId) languageSave.mutate({ tokenId, patch: { preferredLanguage: code || null } })
   }
 
   const onAutoTranslateChange = (checked: boolean) => {
-    setAutoTranslate(checked)
-    void persist({ autoTranslate: checked })
+    if (tokenId) autoTranslateSave.mutate({ tokenId, patch: { autoTranslate: checked } })
   }
 
   const Toggle: React.FC<{ checked: boolean; onChange: (checked: boolean) => void; label?: string }> = ({ checked, onChange, label }) => (
     <button
       onClick={() => onChange(!checked)}
+      disabled={!tokenId}
       aria-label={label}
       role="switch"
       aria-checked={checked}
@@ -103,6 +109,12 @@ const LanguageSettings: React.FC = () => {
           </div>
         </div>
 
+        {saveFailed && (
+          <p role="alert" className={`mb-4 text-sm ${isDark ? 'text-red-400' : 'text-red-700'}`}>
+            {t('language_settings.save_failed')}
+          </p>
+        )}
+
         <section className="mb-8">
           <h2 className={`text-sm font-semibold mb-2 uppercase tracking-wide ${
             isDark ? 'text-white/60' : 'text-gray-400'
@@ -124,6 +136,7 @@ const LanguageSettings: React.FC = () => {
                 </p>
                 <ThemedListbox
                   isDark={isDark}
+                  disabled={!tokenId}
                   value={preferredLanguage}
                   onChange={onLanguageChange}
                   className="max-w-xs"
