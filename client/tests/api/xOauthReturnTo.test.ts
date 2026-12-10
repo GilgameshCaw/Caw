@@ -135,4 +135,18 @@ describe('X OAuth returnTo server-trusted allowlist', () => {
     expect(xSignupSrc).to.include('resolveAllowedReturnToOrigins(req)')
     expect(xSignupSrc).to.not.include('req.headers.origin')
   })
+
+  it('8) normalizes uppercase/path/trailing-slash origins and ignores malformed entries without throwing', () => {
+    process.env.PUBLIC_URL = 'https://CAW.IS/app/'
+    process.env.ALLOWED_ORIGINS = 'not-a-url, https://Mirror.Caw.Social/path'
+    const req = { headers: { host: 'caw.is' }, hostname: 'caw.is' }
+    const allowed = resolveAllowedReturnToOrigins(req)
+
+    expect(validateReturnTo('https://caw.is/welcome', allowed)).to.equal('https://caw.is/welcome')
+    expect(validateReturnTo('https://mirror.caw.social/settings', allowed)).to.equal('https://mirror.caw.social/settings')
+    expect(validateReturnTo('https://evil.example/phish', allowed)).to.equal(null)
+
+    // Single-string allowedOrigin normalization
+    expect(validateReturnTo('https://caw.is/welcome', 'https://CAW.IS/')).to.equal('https://caw.is/welcome')
+  })
 })
