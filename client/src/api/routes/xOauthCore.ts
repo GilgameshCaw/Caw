@@ -261,9 +261,12 @@ export function resolveAllowedReturnToOrigins(
 ): Set<string> {
   const origins = new Set<string>()
 
-  const publicUrlRaw = process.env.PUBLIC_URL?.trim()
-  if (publicUrlRaw) {
-    const o = normalizeOrigin(publicUrlRaw)
+  let hasConfiguredPublicUrl = false
+  for (const raw of [process.env.PUBLIC_URL, process.env.HOST_DOMAIN, process.env.SHORTURL_DOMAIN]) {
+    const trimmed = raw?.trim()
+    if (!trimmed) continue
+    hasConfiguredPublicUrl = true
+    const o = normalizeOrigin(trimmed)
     if (o) origins.add(o)
   }
 
@@ -275,7 +278,7 @@ export function resolveAllowedReturnToOrigins(
     }
   }
 
-  if (!publicUrlRaw) {
+  if (!hasConfiguredPublicUrl) {
     const rawHostHeader = typeof req.headers?.host === 'string'
       ? req.headers.host.split(',')[0].trim()
       : ''

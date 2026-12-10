@@ -13,8 +13,12 @@ describe('X OAuth returnTo server-trusted allowlist', () => {
 
   beforeEach(() => {
     savedEnv.PUBLIC_URL = process.env.PUBLIC_URL
+    savedEnv.HOST_DOMAIN = process.env.HOST_DOMAIN
+    savedEnv.SHORTURL_DOMAIN = process.env.SHORTURL_DOMAIN
     savedEnv.ALLOWED_ORIGINS = process.env.ALLOWED_ORIGINS
     delete process.env.PUBLIC_URL
+    delete process.env.HOST_DOMAIN
+    delete process.env.SHORTURL_DOMAIN
     delete process.env.ALLOWED_ORIGINS
   })
 
@@ -148,5 +152,34 @@ describe('X OAuth returnTo server-trusted allowlist', () => {
 
     // Single-string allowedOrigin normalization
     expect(validateReturnTo('https://caw.is/welcome', 'https://CAW.IS/')).to.equal('https://caw.is/welcome')
+  })
+
+  it('9) accepts HOST_DOMAIN and SHORTURL_DOMAIN while rejecting spoofed Host/Origin', () => {
+    process.env.HOST_DOMAIN = 'https://node.caw.social'
+    process.env.SHORTURL_DOMAIN = 'https://s.caw.social'
+    const req = {
+      headers: { origin: 'https://evil.example', host: 'evil.example' },
+      hostname: 'evil.example',
+    }
+    const allowed = resolveAllowedReturnToOrigins(req)
+
+    expect(validateReturnTo('https://node.caw.social/welcome', allowed)).to.equal('https://node.caw.social/welcome')
+    expect(validateReturnTo('https://s.caw.social/r', allowed)).to.equal('https://s.caw.social/r')
+    expect(validateReturnTo('https://evil.example/phish', allowed)).to.equal(null)
+  })
+
+  it('10) fails closed without falling back to Host header when PUBLIC_URL or HOST_DOMAIN is misconfigured', () => {
+    process.env.PUBLIC_URL = 'not-a-valid-url'
+    const req = {
+      headers: { host: 'evil.example' },
+      hostname: 'evil.example',
+    }
+    const allowed1 = resolveAllowedReturnToOrigins(req)
+    expect(validateReturnTo('https://evil.example/phish', allowed1)).to.equal(null)
+
+    delete process.env.PUBLIC_URL
+    process.env.HOST_DOMAIN = 'not-a-valid-url'
+    const allowed2 = resolveAllowedReturnToOrigins(req)
+    expect(validateReturnTo('https://evil.example/phish', allowed2)).to.equal(null)
   })
 })
