@@ -3,6 +3,7 @@ import { prisma } from '../../prismaClient'
 import { elasticsearchService } from '../../services/ElasticsearchService'
 import { getBlockedUserIds } from '../shared/blockUtils'
 import { requireAdmin } from '../middleware/auth'
+import { resolveVerifiedViewerTokenId } from '../util/verifiedViewer'
 
 const router = Router()
 
@@ -219,7 +220,7 @@ router.get('/', async (req, res) => {
 
       if (type === 'caws') {
         let filteredItems = cawResults.items
-        const cawCurrentUserId = Number(req.header('x-user-id')) || undefined
+        const cawCurrentUserId = await resolveVerifiedViewerTokenId(req)
         if (cawCurrentUserId) {
           const blockedIds = await getBlockedUserIds(cawCurrentUserId)
           if (blockedIds.length > 0) {
@@ -317,7 +318,7 @@ router.get('/', async (req, res) => {
     }
 
     // Filter out blocked users from results
-    const currentUserId = Number(req.header('x-user-id')) || undefined
+    const currentUserId = await resolveVerifiedViewerTokenId(req)
     if (currentUserId) {
       const blockedIds = await getBlockedUserIds(currentUserId)
       if (blockedIds.length > 0) {
