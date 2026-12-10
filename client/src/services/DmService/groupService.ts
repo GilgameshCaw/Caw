@@ -659,8 +659,18 @@ export class GroupService {
     recipientPayloads: Record<number, string>
     contentType?: string
     replyToMessageId?: string
+    senderSig?: string | null
+    verifiedSender?: boolean | null
   }) {
-    const { conversationId, senderId, recipientPayloads, contentType = 'text', replyToMessageId } = params
+    const {
+      conversationId,
+      senderId,
+      recipientPayloads,
+      contentType = 'text',
+      replyToMessageId,
+      senderSig,
+      verifiedSender,
+    } = params
 
     return prisma.$transaction(async tx => {
       const me = await requireParticipant(tx, conversationId, senderId)
@@ -701,6 +711,8 @@ export class GroupService {
           encryptedPayload: null,
           contentType,
           replyToMessageId: replyToMessageId || null,
+          senderSig: senderSig ?? null,
+          verifiedSender: verifiedSender ?? null,
         },
         include: {
           sender: {

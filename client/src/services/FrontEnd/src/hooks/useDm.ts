@@ -12,6 +12,8 @@ import {
   encrypt,
   encryptForRecipients,
   decrypt,
+  buildDmAad,
+  KDF_VERSION_V3,
   hasCachedKeyPair,
   getCachedPrivateKey,
   getCachedPublicKeyHex,
@@ -262,7 +264,15 @@ export function useDmClient(tokenId?: number, username?: string) {
                 sharedSecret = await getOrComputeSharedSecret(conv.id, tokenId, peerId)
               }
               if (sharedSecret) {
-                const decrypted = await decrypt(conv.lastMessage.encryptedPayload, sharedSecret)
+                const previewRecipientId = isGroup
+                  ? tokenId
+                  : (conv.lastMessage.senderId === tokenId ? (otherParticipants[0]?.userId ?? tokenId) : tokenId)
+                const previewAad = buildDmAad({
+                  conversationId: conv.id,
+                  senderId: conv.lastMessage.senderId,
+                  recipientId: previewRecipientId,
+                })
+                const decrypted = await decrypt(conv.lastMessage.encryptedPayload, sharedSecret, previewAad)
 
                 // Detect special content types for preview
                 const giphyPattern = /^https?:\/\/(media\d?\.giphy\.com|i\.giphy\.com)\//i
@@ -1215,13 +1225,22 @@ export function useDmMessages(
             }
           }
 
+          const msgRecipientId = groupContext?.isGroup
+            ? tokenId
+            : (msg.senderId === tokenId ? (peerUserId ?? tokenId) : tokenId)
+          const msgAad = buildDmAad({
+            conversationId,
+            senderId: msg.senderId,
+            recipientId: msgRecipientId,
+          })
+
           let content: string
           let decryptOk = false
           if (!key) {
             content = '[Unable to decrypt]'
           } else {
             try {
-              content = await decrypt(msg.encryptedPayload, key)
+              content = await decrypt(msg.encryptedPayload, key, msgAad)
               decryptOk = true
             } catch {
               content = '[Unable to decrypt]'
@@ -1237,7 +1256,7 @@ export function useDmMessages(
               for (const entry of historyEntries) {
                 const parsed = JSON.parse(entry)
                 try {
-                  const decryptedContent = await decrypt(parsed.encryptedPayload, key)
+                  const decryptedContent = await decrypt(parsed.encryptedPayload, key, msgAad)
                   editHistory.push({ content: decryptedContent, editedAt: parsed.editedAt })
                 } catch {
                   editHistory.push({ content: '[Unable to decrypt]', editedAt: parsed.editedAt })
@@ -1310,6 +1329,7 @@ export function useDmMessages(
           content,
           privateKeyRef,
           groupContext.members,
+          { conversationId, senderId: tokenId },
         )
         // For groups, sign over the ciphertext encrypted to the
         // sender's OWN identity key (which they always include). Every
@@ -1341,7 +1361,12 @@ export function useDmMessages(
         const sharedSecret = await getOrComputeSharedSecret(conversationId, tokenId, peerUserId)
         if (!sharedSecret) throw new Error('Cannot encrypt: encryption key not available. Try re-enabling DMs.')
         if (!privateKeyRef) throw new Error('Cannot sign: DM identity key not available.')
-        const encryptedPayload = await encrypt(content, sharedSecret)
+        const sendAad = peerUserId !== undefined
+          ? buildDmAad({ conversationId, senderId: tokenId, recipientId: peerUserId })
+          : undefined
+        const encryptedPayload = sendAad
+          ? await encrypt(content, sharedSecret, KDF_VERSION_V3, sendAad)
+          : await encrypt(content, sharedSecret)
         const envelopeForSig: SenderEnvelope = {
           encryptedPayload,
           senderId: tokenId,
@@ -1482,7 +1507,16 @@ export function useDmMessages(
       let content = '[Encrypted]'
       if (key && cipher) {
         try {
-          content = await decrypt(cipher, key)
+          const wsAad = tokenId
+            ? buildDmAad({
+                conversationId,
+                senderId: encryptedMsg.senderId,
+                recipientId: groupContext?.isGroup
+                  ? tokenId
+                  : (encryptedMsg.senderId === tokenId ? (peerUserId ?? tokenId) : tokenId),
+              })
+            : undefined
+          content = await decrypt(cipher, key, wsAad)
         } catch {
           content = '[Unable to decrypt]'
         }
@@ -1558,9 +1592,18 @@ export function useDmMessages(
           key = sender ? await computeSharedSecretForPeer(privateKeyRef, sender.userId, sender.publicKey) : null
         }
 
+        const olderRecipientId = groupContext?.isGroup
+          ? tokenId
+          : (msg.senderId === tokenId ? (peerUserId ?? tokenId) : tokenId)
+        const olderAad = buildDmAad({
+          conversationId,
+          senderId: msg.senderId,
+          recipientId: olderRecipientId,
+        })
+
         let content: string
         if (!key) content = '[Unable to decrypt]'
-        else { try { content = await decrypt(msg.encryptedPayload, key) } catch { content = '[Unable to decrypt]' } }
+        else { try { content = await decrypt(msg.encryptedPayload, key, olderAad) } catch { content = '[Unable to decrypt]' } }
 
         let editHistory: Array<{ content: string; editedAt: string }> | undefined
         if (msg.editHistory && key) {
@@ -1569,7 +1612,7 @@ export function useDmMessages(
             editHistory = []
             for (const entry of entries) {
               const parsed = JSON.parse(entry)
-              try { editHistory.push({ content: await decrypt(parsed.encryptedPayload, key), editedAt: parsed.editedAt }) }
+              try { editHistory.push({ content: await decrypt(parsed.encryptedPayload, key, olderAad), editedAt: parsed.editedAt }) }
               catch { editHistory.push({ content: '[Unable to decrypt]', editedAt: parsed.editedAt }) }
             }
           } catch {}
@@ -1607,7 +1650,12 @@ export function useDmMessages(
       // members and PATCH'es the message; the route layer accepts a
       // recipientPayloads map alongside encryptedPayload (DM-only field).
       if (!privateKeyRef) throw new Error('Cannot encrypt: keys not derived')
-      const recipientPayloads = await encryptForRecipients(newContent, privateKeyRef, groupContext.members)
+      const recipientPayloads = await encryptForRecipients(
+        newContent,
+        privateKeyRef,
+        groupContext.members,
+        { conversationId, senderId: tokenId },
+      )
       await apiFetch(`/api/dm/messages/${messageId}`, {
         method: 'PATCH',
         body: JSON.stringify({ recipientPayloads }),
@@ -1623,9 +1671,18 @@ export function useDmMessages(
 
     // Find original message to pass its encrypted payload as history
     const original = messages.find(m => m.id === messageId)
-    const previousEncryptedPayload = original ? await encrypt(original.content, sharedSecret) : undefined
+    const editAad = peerUserId !== undefined
+      ? buildDmAad({ conversationId, senderId: tokenId, recipientId: peerUserId })
+      : undefined
+    const previousEncryptedPayload = original
+      ? (editAad
+          ? await encrypt(original.content, sharedSecret, KDF_VERSION_V3, editAad)
+          : await encrypt(original.content, sharedSecret))
+      : undefined
 
-    const encryptedPayload = await encrypt(newContent, sharedSecret)
+    const encryptedPayload = editAad
+      ? await encrypt(newContent, sharedSecret, KDF_VERSION_V3, editAad)
+      : await encrypt(newContent, sharedSecret)
 
     await apiFetch(`/api/dm/messages/${messageId}`, {
       method: 'PATCH',
