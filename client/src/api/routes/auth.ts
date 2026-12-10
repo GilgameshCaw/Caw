@@ -16,6 +16,10 @@ import {
   consumePasskeyChallenge,
   verifyPasskeyAssertionOnChain,
 } from '../util/passkeyVerify'
+import {
+  resolveAllowedWebAuthnOrigins,
+  validateWebAuthnAssertionBlob,
+} from '../util/webauthnAssertion'
 
 const router = Router()
 
@@ -554,6 +558,15 @@ router.post('/verify-passkey', passkeyVerifyLimit, async (req, res) => {
       return
     }
     const ownerAddress = user.address
+
+    const assertionCheck = validateWebAuthnAssertionBlob(
+      signature,
+      resolveAllowedWebAuthnOrigins(req),
+    )
+    if (!assertionCheck.ok) {
+      res.status(400).json({ error: assertionCheck.reason })
+      return
+    }
 
     // Consume the challenge BEFORE the on-chain call so a single challenge
     // can't drive multiple verification attempts (atomic GETDEL — one shot).
