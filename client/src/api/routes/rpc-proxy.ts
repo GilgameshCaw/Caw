@@ -65,22 +65,41 @@ const KNOWN_CONTRACTS: Set<string> = (() => {
 
 const RPC_PROXY_STRICT = process.env.RPC_PROXY_STRICT === '1'
 
-// Pull the target address out of an address-targeting read's params.
-function targetAddressOf(method: string, params: unknown): string | null {
-  if (!Array.isArray(params) || params.length === 0) return null
-  const p0 = params[0] as any
-  if (method === 'eth_call' || method === 'eth_estimateGas') {
-    return typeof p0?.to === 'string' ? p0.to.toLowerCase() : null
+// Pull all target addresses out of an address-targeting read's params.
+// Missing, empty, or malformed targets return { ok: false, reason } so strict
+// mode cannot be bypassed by omitting `to`/`address` or passing an array whose
+// first element is allowlisted and later elements are arbitrary contracts.
+function extractTargetAddresses(
+  method: string,
+  params: unknown,
+): { ok: true; addresses: string[] } | { ok: false; reason: string } {
+  if (!Array.isArray(params) || params.length === 0) {
+    return { ok: false, reason: 'missing target address' }
   }
-  if (method === 'eth_getStorageAt' || method === 'eth_getCode' || method === 'eth_getBalance') {
-    return typeof p0 === 'string' ? p0.toLowerCase() : null
+  const p0 = params[0] as any
+  if (method === 'eth_call') {
+    if (typeof p0?.to === 'string' && p0.to.length > 0) {
+      return { ok: true, addresses: [p0.to.toLowerCase()] }
+    }
+    return { ok: false, reason: 'missing target address' }
+  }
+  if (method === 'eth_getStorageAt' || method === 'eth_getCode') {
+    if (typeof p0 === 'string' && p0.length > 0) {
+      return { ok: true, addresses: [p0.toLowerCase()] }
+    }
+    return { ok: false, reason: 'missing target address' }
   }
   if (method === 'eth_getLogs') {
     const addr = p0?.address
-    if (typeof addr === 'string') return addr.toLowerCase()
-    if (Array.isArray(addr) && typeof addr[0] === 'string') return addr[0].toLowerCase()
+    if (typeof addr === 'string' && addr.length > 0) {
+      return { ok: true, addresses: [addr.toLowerCase()] }
+    }
+    if (Array.isArray(addr) && addr.length > 0 && addr.every(a => typeof a === 'string' && a.length > 0)) {
+      return { ok: true, addresses: addr.map(a => a.toLowerCase()) }
+    }
+    return { ok: false, reason: 'missing or malformed eth_getLogs address filter' }
   }
-  return null
+  return { ok: false, reason: 'unsupported target method' }
 }
 
 // Decide whether a single JSON-RPC call is permitted. Returns null if allowed,
@@ -103,16 +122,25 @@ function screenCall(call: any): any | null {
   // contract gate. eth_call/getLogs/getStorageAt/getCode target contracts.
   if (method === 'eth_call' || method === 'eth_getLogs' ||
       method === 'eth_getStorageAt' || method === 'eth_getCode') {
-    const to = targetAddressOf(method, params)
-    if (to && !KNOWN_CONTRACTS.has(to)) {
+    const extracted = extractTargetAddresses(method, params)
+    if (!extracted.ok) {
+      if (RPC_PROXY_STRICT) {
+        console.warn(`[rpc-proxy] STRICT blocked ${method} → ${extracted.reason}`)
+        return jsonRpcError(id, -32601, 'Target contract not allowed')
+      }
+      console.warn(`[rpc-proxy] ${method} → ${extracted.reason} (allowed; set RPC_PROXY_STRICT=1 to block)`)
+      return null
+    }
+    const unknown = extracted.addresses.find(addr => !KNOWN_CONTRACTS.has(addr))
+    if (unknown) {
       // Unknown target: could be a user EOA (passkey/ERC-1271 read — legit) or a
       // scrape of some other contract. We can't cheaply tell without a getCode,
       // so log it, and only hard-block under RPC_PROXY_STRICT (mainnet opt-in).
       if (RPC_PROXY_STRICT) {
-        console.warn(`[rpc-proxy] STRICT blocked ${method} → unknown target ${to}`)
+        console.warn(`[rpc-proxy] STRICT blocked ${method} → unknown target ${unknown}`)
         return jsonRpcError(id, -32601, 'Target contract not allowed')
       }
-      console.warn(`[rpc-proxy] ${method} → non-allowlisted target ${to} (allowed; set RPC_PROXY_STRICT=1 to block)`)
+      console.warn(`[rpc-proxy] ${method} → non-allowlisted target ${unknown} (allowed; set RPC_PROXY_STRICT=1 to block)`)
     }
   }
   return null
@@ -177,11 +205,33 @@ const proxyRateLimit = rateLimit({
 interface CacheEntry {
   expiresAt: number
   body: any
+  bytes: number
 }
 type Chain = 'l1' | 'l2'
 
+function parsePositiveInt(raw: string | undefined, fallback: number): number {
+  if (typeof raw !== 'string') return fallback
+  const trimmed = raw.trim()
+  if (!/^\d+$/.test(trimmed)) return fallback
+  const parsed = Number(trimmed)
+  if (!Number.isSafeInteger(parsed) || parsed <= 0) return fallback
+  return parsed
+}
+
+const RPC_CACHE_MAX_ENTRIES = parsePositiveInt(process.env.RPC_CACHE_MAX_ENTRIES, 2_000)
+const RPC_CACHE_MAX_ENTRY_BYTES = parsePositiveInt(process.env.RPC_CACHE_MAX_ENTRY_BYTES, 64 * 1024)
+const RPC_CACHE_MAX_TOTAL_BYTES = parsePositiveInt(process.env.RPC_CACHE_MAX_TOTAL_BYTES, 16 * 1024 * 1024)
+
 const cache = new Map<string, CacheEntry>()
+let cacheTotalBytes = 0
 const inFlight = new Map<string, Promise<any>>()
+
+function deleteCacheEntry(key: string): void {
+  const existing = cache.get(key)
+  if (!existing) return
+  cache.delete(key)
+  cacheTotalBytes = Math.max(0, cacheTotalBytes - existing.bytes)
+}
 
 // Methods we feel safe caching. Each value is the TTL in ms for a
 // "latest"-block read; pinned-block reads use the LONG_TTL.
@@ -455,9 +505,14 @@ async function handleOne(chain: Chain, call: any): Promise<any> {
   const now = Date.now()
 
   const cached = cache.get(key)
-  if (cached && cached.expiresAt > now) {
-    // Return the cached result with the caller's request id.
-    return { ...cached.body, id }
+  if (cached) {
+    if (cached.expiresAt > now) {
+      // Refresh LRU position and return the cached result with the caller's request id.
+      cache.delete(key)
+      cache.set(key, cached)
+      return { ...cached.body, id }
+    }
+    deleteCacheEntry(key)
   }
 
   // In-flight dedup: if another request for the same key is already
@@ -468,7 +523,22 @@ async function handleOne(chain: Chain, call: any): Promise<any> {
       try {
         const upstreamBody = await forwardUpstream(chain, call)
         if (!upstreamBody?.error) {
-          cache.set(key, { expiresAt: Date.now() + ttl, body: upstreamBody })
+          const entryBytes =
+            Buffer.byteLength(key, 'utf8') +
+            Buffer.byteLength(JSON.stringify(upstreamBody), 'utf8')
+          if (entryBytes <= RPC_CACHE_MAX_ENTRY_BYTES && entryBytes <= RPC_CACHE_MAX_TOTAL_BYTES) {
+            deleteCacheEntry(key)
+            while (
+              cache.size >= RPC_CACHE_MAX_ENTRIES ||
+              cacheTotalBytes + entryBytes > RPC_CACHE_MAX_TOTAL_BYTES
+            ) {
+              const oldestKey = cache.keys().next().value
+              if (oldestKey === undefined) break
+              deleteCacheEntry(oldestKey)
+            }
+            cache.set(key, { expiresAt: Date.now() + ttl, body: upstreamBody, bytes: entryBytes })
+            cacheTotalBytes += entryBytes
+          }
         }
         return upstreamBody
       } finally {
@@ -542,7 +612,7 @@ router.get('/health', (_req, res) => {
 setInterval(() => {
   const cutoff = Date.now()
   for (const [k, v] of cache) {
-    if (v.expiresAt <= cutoff) cache.delete(k)
+    if (v.expiresAt <= cutoff) deleteCacheEntry(k)
   }
 }, 60_000).unref?.()
 
