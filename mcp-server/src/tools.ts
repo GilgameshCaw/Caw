@@ -1,6 +1,10 @@
 import type { Tool, CallToolResult } from "@modelcontextprotocol/sdk/types.js"
 import type { CawApi } from "./api.js"
-import { signAction } from "./signing.js"
+import {
+  signAction,
+  MAX_COMPRESSED_TEXT_BYTES,
+  getCompressedTextByteLength,
+} from "./signing.js"
 
 export const TOOLS: Tool[] = [
   {
@@ -141,7 +145,7 @@ export const WRITE_TOOLS: Tool[] = [
     inputSchema: {
       type: "object",
       properties: {
-        text: { type: "string", description: "Post content (max 420 characters)" },
+        text: { type: "string", description: "Post content (max 420 compressed bytes)" },
       },
       required: ["text"],
     },
@@ -191,6 +195,18 @@ export interface WriteConfig {
   verifyingContract: `0x${string}`
 }
 
+const SESSION_KEY_RE = /^0x[0-9a-fA-F]{64}$/
+const ADDRESS_RE = /^0x[0-9a-fA-F]{40}$/
+const MAX_UINT32 = 0xffffffff
+
+function isPositiveUint32(v: unknown): v is number {
+  return typeof v === "number" && Number.isSafeInteger(v) && v > 0 && v <= MAX_UINT32
+}
+
+function isNonNegativeUint32(v: unknown): v is number {
+  return typeof v === "number" && Number.isSafeInteger(v) && v >= 0 && v <= MAX_UINT32
+}
+
 export function getWriteConfig(): WriteConfig | null {
   const key = process.env.CAW_SESSION_KEY
   const sender = process.env.CAW_SENDER_ID
@@ -198,11 +214,24 @@ export function getWriteConfig(): WriteConfig | null {
   const chain = process.env.CAW_CHAIN_ID
   const contract = process.env.CAW_VERIFYING_CONTRACT
   if (!key || !sender || !client || !chain || !contract) return null
+
+  if (!SESSION_KEY_RE.test(key) || !ADDRESS_RE.test(contract)) return null
+  const senderId = Number(sender)
+  const networkId = Number(client)
+  const chainId = Number(chain)
+  if (
+    !Number.isSafeInteger(senderId) || senderId <= 0 ||
+    !Number.isSafeInteger(networkId) || networkId < 0 ||
+    !Number.isSafeInteger(chainId) || chainId <= 0
+  ) {
+    return null
+  }
+
   return {
     sessionKey: key as `0x${string}`,
-    senderId: Number(sender),
-    networkId: Number(client),
-    chainId: Number(chain),
+    senderId,
+    networkId,
+    chainId,
     verifyingContract: contract as `0x${string}`,
   }
 }
@@ -213,27 +242,64 @@ async function handleWriteToolCall(
   name: string,
   args: Record<string, unknown>,
 ): Promise<CallToolResult> {
+  // Validate tool arguments before issuing any network request (e.g. getCawonceHint).
+  switch (name) {
+    case "create_post": {
+      const text = args.text
+      if (typeof text !== "string" || text.trim().length === 0) {
+        return { content: [{ type: "text", text: "Post text cannot be empty." }], isError: true }
+      }
+      const compressedBytes = getCompressedTextByteLength(text)
+      if (compressedBytes > MAX_COMPRESSED_TEXT_BYTES) {
+        return {
+          content: [{
+            type: "text",
+            text: `Post text exceeds ${MAX_COMPRESSED_TEXT_BYTES} compressed byte limit (${compressedBytes} bytes).`,
+          }],
+          isError: true,
+        }
+      }
+      break
+    }
+    case "like_post":
+    case "repost": {
+      if (!isPositiveUint32(args.author_id) || !isNonNegativeUint32(args.post_id)) {
+        return {
+          content: [{
+            type: "text",
+            text: "author_id must be a positive uint32 integer and post_id must be a non-negative uint32 integer.",
+          }],
+          isError: true,
+        }
+      }
+      break
+    }
+    case "follow_user": {
+      if (!isPositiveUint32(args.user_id)) {
+        return {
+          content: [{ type: "text", text: "user_id must be a positive uint32 integer." }],
+          isError: true,
+        }
+      }
+      break
+    }
+    default:
+      return { content: [{ type: "text", text: `Unknown write tool: ${name}` }], isError: true }
+  }
+
   const hint = await api.getCawonceHint(config.senderId)
   const cawonce = hint.cawonce
 
   let signed
   switch (name) {
-    case "create_post": {
-      const text = args.text as string
-      if (!text || text.trim().length === 0) {
-        return { content: [{ type: "text", text: "Post text cannot be empty." }], isError: true }
-      }
-      if (text.length > 420) {
-        return { content: [{ type: "text", text: `Post text exceeds 420 character limit (${text.length} characters).` }], isError: true }
-      }
+    case "create_post":
       signed = await signAction({
         ...config,
         cawonce,
         actionType: "caw",
-        text,
+        text: args.text as string,
       })
       break
-    }
     case "like_post":
       signed = await signAction({
         ...config,
@@ -260,8 +326,6 @@ async function handleWriteToolCall(
         receiverCawonce: args.post_id as number,
       })
       break
-    default:
-      return { content: [{ type: "text", text: `Unknown write tool: ${name}` }], isError: true }
   }
 
   const result = await api.submitAction(signed)
