@@ -330,26 +330,26 @@ export function buildPollMarker(
   duration?: string,
   multiSelect?: boolean,
 ): string | null {
-  const trimmed = options.map(o => o.trim()).filter(o => o.length > 0)
-  if (trimmed.length < POLL_MIN_OPTIONS || trimmed.length > POLL_MAX_OPTIONS) {
+  const choices = options.map((option, index) => ({
+    label: option.trim(),
+    hash: (imageHashes?.[index] || '').trim(),
+  })).filter(({ label }) => label.length > 0)
+  if (choices.length < POLL_MIN_OPTIONS || choices.length > POLL_MAX_OPTIONS) {
     return null
   }
-  for (const o of trimmed) {
-    if (o.includes(':') || o.includes('\n')) return null
+  for (const { label } of choices) {
+    if (label.includes(':') || label.includes('\n')) return null
   }
-  let out = `::poll:${trimmed.join(':')}::`
+  let out = `::poll:${choices.map(({ label }) => label).join(':')}::`
 
   // Image sidecar — only emit when at least one slot is populated AND we
   // have a valid host. Without a host the hashes can't be resolved on a
   // mirror, so there's no point burning marker bytes on them.
-  const hasAnyHash = imageHashes && imageHashes.some(h => POLL_IMAGE_HASH_REGEX.test((h || '').trim()))
+  const hasAnyHash = choices.some(({ hash }) => POLL_IMAGE_HASH_REGEX.test(hash))
   if (hasAnyHash) {
     const cleanHost = (meta?.host || '').trim().toLowerCase()
     if (!POLL_HOST_REGEX.test(cleanHost)) return null
-    const padded = trimmed.map((_, i) => {
-      const h = (imageHashes![i] || '').trim()
-      return POLL_IMAGE_HASH_REGEX.test(h) ? h : ''
-    })
+    const padded = choices.map(({ hash }) => POLL_IMAGE_HASH_REGEX.test(hash) ? hash : '')
     // Build the optional port + scheme segments. Default-port https
     // emits nothing extra; only non-default ports / http get the bytes.
     const scheme = meta?.scheme === 'http' ? 'http' : 'https'
