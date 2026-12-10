@@ -425,4 +425,58 @@ describe('rpc-proxy strict target allowlist and bounded LRU cache', () => {
       },
     )
   })
+
+  it('12) skips entries exceeding RPC_CACHE_MAX_TOTAL_BYTES even when RPC_CACHE_MAX_ENTRY_BYTES is larger, without evicting existing entries', async () => {
+    await withIsolatedProxy(
+      {
+        RPC_CACHE_MAX_ENTRIES: '10',
+        RPC_CACHE_MAX_ENTRY_BYTES: '4096',
+        RPC_CACHE_MAX_TOTAL_BYTES: '256',
+      },
+      'case12-entry-gt-total',
+      async (url) => {
+        // Insert a small entry that fits within 256 bytes
+        nextResultOverride = '0x01'
+        const small1 = await postRpc(url, {
+          jsonrpc: '2.0',
+          id: 90,
+          method: 'eth_call',
+          params: [{ to: MULTICALL3, data: '0x01' }, '0xd1'],
+        })
+        expect(small1.result).to.equal('0x01')
+        expect(upstreamCalls).to.equal(1)
+
+        // Entry > 256B (but < 4096B) must be skipped without evicting the existing small entry
+        nextResultOverride = '0x' + 'aa'.repeat(150) // 302 chars > 256B
+        const big1 = await postRpc(url, {
+          jsonrpc: '2.0',
+          id: 91,
+          method: 'eth_call',
+          params: [{ to: MULTICALL3, data: '0x02' }, '0xd2'],
+        })
+        expect(big1.result).to.equal(nextResultOverride)
+        expect(upstreamCalls).to.equal(2)
+
+        const big2 = await postRpc(url, {
+          jsonrpc: '2.0',
+          id: 92,
+          method: 'eth_call',
+          params: [{ to: MULTICALL3, data: '0x02' }, '0xd2'],
+        })
+        expect(big2.result).to.equal(nextResultOverride)
+        expect(upstreamCalls).to.equal(3)
+
+        // Existing small entry must still be cached (not evicted by the skipped oversized entry)
+        nextResultOverride = '0x01'
+        const small2 = await postRpc(url, {
+          jsonrpc: '2.0',
+          id: 93,
+          method: 'eth_call',
+          params: [{ to: MULTICALL3, data: '0x01' }, '0xd1'],
+        })
+        expect(small2.result).to.equal('0x01')
+        expect(upstreamCalls).to.equal(3)
+      },
+    )
+  })
 })
