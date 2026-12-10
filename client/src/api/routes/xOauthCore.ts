@@ -14,11 +14,12 @@
  * job, because the two flows differ on exactly those axes.
  */
 import crypto from 'crypto'
+import type { Request } from 'express'
 import Redis from 'ioredis'
 
 const redis = process.env.REDIS_URL
-  ? new Redis(process.env.REDIS_URL)
-  : new Redis({ port: 6379, host: '127.0.0.1' })
+  ? new Redis(process.env.REDIS_URL, { lazyConnect: true })
+  : new Redis({ port: 6379, host: '127.0.0.1', lazyConnect: true })
 
 // X kept twitter.com alive for back-compat, but x.com is canonical so the
 // popup reads "authorize on X" and we don't depend on a redirect chain.
@@ -233,18 +234,96 @@ export function validateRedirectUri(raw: unknown, callbackPath: string): string 
   return `${parsed.origin}${parsed.pathname.replace(/\/+$/, '')}`
 }
 
-/**
- * Validate a returnTo URL for the mobile top-level-redirect path. https (or
- * localhost), and same-origin as the initiating FE (anti-phishing, audit H-3).
- * Returns the URL string or null (caller falls back to the popup close-page).
- */
-export function validateReturnTo(raw: unknown, allowedOrigin: string | null): string | null {
-  if (typeof raw !== 'string' || !raw) return null
+function normalizeOrigin(raw: string): string | null {
+  const trimmed = raw.trim()
+  if (!trimmed || trimmed === '*') return null
   let parsed: URL
-  try { parsed = new URL(raw) } catch { return null }
+  try { parsed = new URL(trimmed) } catch { return null }
+  if (parsed.username || parsed.password) return null
   const isLocalhost = parsed.hostname === 'localhost' || parsed.hostname === '127.0.0.1'
   if (parsed.protocol !== 'https:' && !(parsed.protocol === 'http:' && isLocalhost)) return null
-  if (allowedOrigin && parsed.origin !== allowedOrigin) return null
+  return parsed.origin
+}
+
+/**
+ * Derive the server-trusted set of origins permitted for OAuth `returnTo`
+ * redirects. Never trusts the client-supplied `Origin` header.
+ *
+ * Sources:
+ *   1. `PUBLIC_URL` env (canonical node origin).
+ *   2. Explicit URLs in `ALLOWED_ORIGINS` env (`*` is always ignored).
+ *   3. Only when `PUBLIC_URL` is unset: self-host reconstructed from `Host`
+ *      header (first comma-separated entry) or `req.hostname` (`https://`,
+ *      plus `http://` for localhost / 127.0.0.1).
+ */
+export function resolveAllowedReturnToOrigins(
+  req: Pick<Request, 'headers' | 'hostname'>,
+): Set<string> {
+  const origins = new Set<string>()
+
+  const publicUrlRaw = process.env.PUBLIC_URL?.trim()
+  if (publicUrlRaw) {
+    const o = normalizeOrigin(publicUrlRaw)
+    if (o) origins.add(o)
+  }
+
+  const allowedEnv = process.env.ALLOWED_ORIGINS
+  if (allowedEnv) {
+    for (const part of allowedEnv.split(',')) {
+      const o = normalizeOrigin(part)
+      if (o) origins.add(o)
+    }
+  }
+
+  if (!publicUrlRaw) {
+    const rawHostHeader = typeof req.headers?.host === 'string'
+      ? req.headers.host.split(',')[0].trim()
+      : ''
+    const hostCandidate = rawHostHeader || (typeof req.hostname === 'string' ? req.hostname.trim() : '')
+    if (hostCandidate && !/[\s/@\\]/.test(hostCandidate)) {
+      const httpsOrigin = normalizeOrigin(`https://${hostCandidate}`)
+      if (httpsOrigin) origins.add(httpsOrigin)
+      const httpOrigin = normalizeOrigin(`http://${hostCandidate}`)
+      if (httpOrigin) origins.add(httpOrigin)
+    }
+  }
+
+  return origins
+}
+
+/**
+ * Validate a returnTo URL for the mobile top-level-redirect path. Fail-closed:
+ * requires a non-empty allowlist of trusted origins, rejects credential-bearing
+ * URLs, enforces https (or http on localhost/127.0.0.1), and checks exact
+ * origin membership. Returns the normalized URL string or null (caller falls
+ * back to the popup close-page).
+ */
+export function validateReturnTo(
+  raw: unknown,
+  allowedOrigin: string | Iterable<string> | null | undefined,
+): string | null {
+  if (typeof raw !== 'string' || !raw) return null
+  if (allowedOrigin == null) return null
+
+  const allowedOrigins = new Set<string>()
+  if (typeof allowedOrigin === 'string') {
+    const o = normalizeOrigin(allowedOrigin)
+    if (o) allowedOrigins.add(o)
+  } else {
+    for (const entry of allowedOrigin) {
+      if (typeof entry !== 'string') continue
+      const o = normalizeOrigin(entry)
+      if (o) allowedOrigins.add(o)
+    }
+  }
+  if (allowedOrigins.size === 0) return null
+
+  let parsed: URL
+  try { parsed = new URL(raw) } catch { return null }
+  if (parsed.username || parsed.password) return null
+  const isLocalhost = parsed.hostname === 'localhost' || parsed.hostname === '127.0.0.1'
+  if (parsed.protocol !== 'https:' && !(parsed.protocol === 'http:' && isLocalhost)) return null
+  if (!allowedOrigins.has(parsed.origin)) return null
   return parsed.toString()
 }
 

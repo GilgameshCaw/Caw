@@ -37,14 +37,15 @@ import {
   takeState,
   validateRedirectUri as coreValidateRedirectUri,
   validateReturnTo,
+  resolveAllowedReturnToOrigins,
   xOauthConfigured,
 } from './xOauthCore'
 
 const router = Router()
 
 const redis = process.env.REDIS_URL
-  ? new Redis(process.env.REDIS_URL)
-  : new Redis({ port: 6379, host: '127.0.0.1' })
+  ? new Redis(process.env.REDIS_URL, { lazyConnect: true })
+  : new Redis({ port: 6379, host: '127.0.0.1', lazyConnect: true })
 
 // Signup flow uses its OWN state prefix + close-page localStorage key so it
 // never collides with the account-linking flow's signals.
@@ -113,12 +114,8 @@ router.post('/x/signup-start', async (req, res) => {
   try {
     const redirectUri = validateRedirectUri(req.body?.redirectUri)
 
-    const feOrigin = req.headers.origin
-      ?? (req.headers.host ? `${req.protocol}://${req.headers.host}` : null)
-    if (!feOrigin && req.body?.returnTo) {
-      return res.status(400).json({ error: 'returnTo requires Origin header' })
-    }
-    const returnTo = validateReturnTo(req.body?.returnTo, feOrigin ?? null)
+    const allowedOrigins = resolveAllowedReturnToOrigins(req)
+    const returnTo = validateReturnTo(req.body?.returnTo, allowedOrigins)
 
     const clientId = envOrThrow('X_OAUTH_CLIENT_ID')
     const state = newState()

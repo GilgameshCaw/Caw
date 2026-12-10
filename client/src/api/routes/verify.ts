@@ -14,6 +14,7 @@ import {
   takeState,
   validateRedirectUri as coreValidateRedirectUri,
   validateReturnTo,
+  resolveAllowedReturnToOrigins,
   xOauthConfigured,
 } from './xOauthCore'
 
@@ -76,12 +77,8 @@ router.post('/x/start-popup', requireAuth({ field: 'tokenId', verifyOwnership: t
     // back to reconstructing it from Host + protocol. This prevents an
     // adversarial operator node from injecting a foreign returnTo and
     // redirecting users to a phishing page. Fix: audit H-3.
-    const feOrigin = req.headers.origin
-      ?? (req.headers.host ? `${req.protocol}://${req.headers.host}` : null)
-    if (!feOrigin && req.body?.returnTo) {
-      return res.status(400).json({ error: 'returnTo requires Origin header' })
-    }
-    const returnTo = validateReturnTo(req.body?.returnTo, feOrigin ?? null)
+    const allowedOrigins = resolveAllowedReturnToOrigins(req)
+    const returnTo = validateReturnTo(req.body?.returnTo, allowedOrigins)
 
     // verifyOwnership made requireAuth check that the session is still
     // authorized for this token's CURRENT owner. The middleware also
