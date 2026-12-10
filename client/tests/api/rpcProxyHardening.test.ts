@@ -54,13 +54,14 @@ describe('rpc-proxy strict target allowlist and bounded LRU cache', () => {
       })
     })
 
-    for (const k of ['L2_RPC_URL_HTTP', 'RPC_PROXY_STRICT', 'RPC_CACHE_MAX_ENTRIES', 'RPC_CACHE_MAX_ENTRY_BYTES']) {
+    for (const k of ['L2_RPC_URL_HTTP', 'RPC_PROXY_STRICT', 'RPC_CACHE_MAX_ENTRIES', 'RPC_CACHE_MAX_ENTRY_BYTES', 'RPC_CACHE_MAX_TOTAL_BYTES']) {
       savedEnv[k] = process.env[k]
     }
     process.env.L2_RPC_URL_HTTP = upstreamUrl
     process.env.RPC_PROXY_STRICT = '1'
     process.env.RPC_CACHE_MAX_ENTRIES = '3'
     process.env.RPC_CACHE_MAX_ENTRY_BYTES = '512'
+    process.env.RPC_CACHE_MAX_TOTAL_BYTES = '900'
 
     const { default: rpcProxyRouter } = await import('../../src/api/routes/rpc-proxy')
 
@@ -224,5 +225,42 @@ describe('rpc-proxy strict target allowlist and bounded LRU cache', () => {
     })
     expect(second.result).to.equal('0x')
     expect(upstreamCalls).to.equal(2)
+  })
+
+  it('8) evicts oldest entries when total cache bytes exceed RPC_CACHE_MAX_TOTAL_BYTES=900 before hitting entry count cap', async () => {
+    // Each entry: ~90B key + ~280B body ≈ 370B (<= 512B per-entry cap).
+    // 2 entries ≈ 740B <= 900B; inserting the 3rd (≈ 1110B > 900B) must evict the 1st even though maxEntries=3.
+    nextResultOverride = '0x' + 'ef'.repeat(120) // 242 chars
+
+    for (const blockHex of ['0xb1', '0xb2', '0xb3']) {
+      const res = await postRpc(proxyBaseUrl, {
+        jsonrpc: '2.0',
+        id: 40,
+        method: 'eth_call',
+        params: [{ to: MULTICALL3, data: '0x12345678' }, blockHex],
+      })
+      expect(res.result).to.equal(nextResultOverride)
+    }
+    expect(upstreamCalls).to.equal(3)
+
+    // 3rd entry (0xb3) must still be cached (upstreamCalls stays 3)
+    const hit = await postRpc(proxyBaseUrl, {
+      jsonrpc: '2.0',
+      id: 41,
+      method: 'eth_call',
+      params: [{ to: MULTICALL3, data: '0x12345678' }, '0xb3'],
+    })
+    expect(hit.result).to.equal(nextResultOverride)
+    expect(upstreamCalls).to.equal(3)
+
+    // 1st entry (0xb1) must have been evicted by the total byte cap (upstreamCalls becomes 4)
+    const miss = await postRpc(proxyBaseUrl, {
+      jsonrpc: '2.0',
+      id: 42,
+      method: 'eth_call',
+      params: [{ to: MULTICALL3, data: '0x12345678' }, '0xb1'],
+    })
+    expect(miss.result).to.equal(nextResultOverride)
+    expect(upstreamCalls).to.equal(4)
   })
 })

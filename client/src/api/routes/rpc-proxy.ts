@@ -205,6 +205,7 @@ const proxyRateLimit = rateLimit({
 interface CacheEntry {
   expiresAt: number
   body: any
+  bytes: number
 }
 type Chain = 'l1' | 'l2'
 
@@ -218,10 +219,19 @@ function parsePositiveInt(raw: string | undefined, fallback: number): number {
 }
 
 const RPC_CACHE_MAX_ENTRIES = parsePositiveInt(process.env.RPC_CACHE_MAX_ENTRIES, 2_000)
-const RPC_CACHE_MAX_ENTRY_BYTES = parsePositiveInt(process.env.RPC_CACHE_MAX_ENTRY_BYTES, 256 * 1024)
+const RPC_CACHE_MAX_ENTRY_BYTES = parsePositiveInt(process.env.RPC_CACHE_MAX_ENTRY_BYTES, 64 * 1024)
+const RPC_CACHE_MAX_TOTAL_BYTES = parsePositiveInt(process.env.RPC_CACHE_MAX_TOTAL_BYTES, 16 * 1024 * 1024)
 
 const cache = new Map<string, CacheEntry>()
+let cacheTotalBytes = 0
 const inFlight = new Map<string, Promise<any>>()
+
+function deleteCacheEntry(key: string): void {
+  const existing = cache.get(key)
+  if (!existing) return
+  cache.delete(key)
+  cacheTotalBytes = Math.max(0, cacheTotalBytes - existing.bytes)
+}
 
 // Methods we feel safe caching. Each value is the TTL in ms for a
 // "latest"-block read; pinned-block reads use the LONG_TTL.
@@ -502,7 +512,7 @@ async function handleOne(chain: Chain, call: any): Promise<any> {
       cache.set(key, cached)
       return { ...cached.body, id }
     }
-    cache.delete(key)
+    deleteCacheEntry(key)
   }
 
   // In-flight dedup: if another request for the same key is already
@@ -516,14 +526,18 @@ async function handleOne(chain: Chain, call: any): Promise<any> {
           const entryBytes =
             Buffer.byteLength(key, 'utf8') +
             Buffer.byteLength(JSON.stringify(upstreamBody), 'utf8')
-          if (entryBytes <= RPC_CACHE_MAX_ENTRY_BYTES) {
-            cache.delete(key)
-            while (cache.size >= RPC_CACHE_MAX_ENTRIES) {
+          if (entryBytes <= RPC_CACHE_MAX_ENTRY_BYTES && entryBytes <= RPC_CACHE_MAX_TOTAL_BYTES) {
+            deleteCacheEntry(key)
+            while (
+              cache.size >= RPC_CACHE_MAX_ENTRIES ||
+              cacheTotalBytes + entryBytes > RPC_CACHE_MAX_TOTAL_BYTES
+            ) {
               const oldestKey = cache.keys().next().value
               if (oldestKey === undefined) break
-              cache.delete(oldestKey)
+              deleteCacheEntry(oldestKey)
             }
-            cache.set(key, { expiresAt: Date.now() + ttl, body: upstreamBody })
+            cache.set(key, { expiresAt: Date.now() + ttl, body: upstreamBody, bytes: entryBytes })
+            cacheTotalBytes += entryBytes
           }
         }
         return upstreamBody
@@ -598,7 +612,7 @@ router.get('/health', (_req, res) => {
 setInterval(() => {
   const cutoff = Date.now()
   for (const [k, v] of cache) {
-    if (v.expiresAt <= cutoff) cache.delete(k)
+    if (v.expiresAt <= cutoff) deleteCacheEntry(k)
   }
 }, 60_000).unref?.()
 
