@@ -2,15 +2,28 @@ import { privateKeyToAccount } from "viem/accounts"
 import { bytesToHex } from "viem"
 import SmlTxt from "smltxt"
 
+export const MAX_COMPRESSED_TEXT_BYTES = 420
+
 let _smlTxt: SmlTxt | undefined
 function getSmlTxt(): SmlTxt {
   if (!_smlTxt) _smlTxt = SmlTxt.fromPkg()
   return _smlTxt
 }
 
+export function getCompressedTextByteLength(text: string): number {
+  if (!text) return 0
+  return getSmlTxt().compress(text).length
+}
+
 function compressText(text: string): `0x${string}` {
   if (!text) return "0x"
-  return bytesToHex(getSmlTxt().compress(text))
+  const compressed = getSmlTxt().compress(text)
+  if (compressed.length > MAX_COMPRESSED_TEXT_BYTES) {
+    throw new Error(
+      `Compressed post text exceeds ${MAX_COMPRESSED_TEXT_BYTES} byte limit (${compressed.length} bytes).`,
+    )
+  }
+  return bytesToHex(compressed)
 }
 
 const ActionTypeMap = {
@@ -65,7 +78,10 @@ export async function signAction(opts: {
     verifyingContract: opts.verifyingContract,
   }
 
-  const tip = opts.tip ?? 0n
+  if (opts.tip !== undefined && (opts.tip < 0n || opts.tip > (1n << 64n) - 1n)) {
+    throw new Error("Tip amount must be a non-negative uint64.")
+  }
+  const amounts: bigint[] = opts.tip !== undefined ? [opts.tip] : []
   const message = {
     actionType: ActionTypeMap[opts.actionType],
     senderId: opts.senderId,
@@ -74,7 +90,7 @@ export async function signAction(opts: {
     networkId: opts.networkId,
     cawonce: opts.cawonce,
     recipients: [] as number[],
-    amounts: [tip],
+    amounts,
     text: compressText(opts.text ?? ""),
   }
 
