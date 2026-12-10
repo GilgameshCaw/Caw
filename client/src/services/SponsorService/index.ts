@@ -45,6 +45,7 @@ import { cawProfileMinterAbi, smartEoaAbi, cawProfileAbi, cawNetworkManagerAbi }
 import { CAW_NAMES_ADDRESS, CAW_NAMES_MINTER_ADDRESS, SMART_EOA_ADDRESS } from '../../abi/addresses'
 import { pokeIndexTokenId } from '../../api/util/indexerPoke'
 import { getCawPriceCache, getEthPriceCache } from '../ChainSyncService'
+import { isFreshPrice } from './inviteQuote'
 import { weiEthToWeiCaw } from './inviteQuote'
 
 // ─── Param types ────────────────────────────────────────────────────────────
@@ -1283,13 +1284,14 @@ export class SponsorService {
 
     const minFeeEthWei = gasEstimate * gp
 
+    const now = Date.now()
     const cawPrice = getCawPriceCache()
     const ethPrice = getEthPriceCache()
     let minFeeCawWei = 0n
     let priceAvailable = false
     let ethUsd: number | null = null
     let feeEthUsd: number | null = null
-    if (cawPrice && cawPrice.cawPerEth > 0n) {
+    if (cawPrice && cawPrice.cawPerEth > 0n && isFreshPrice(cawPrice.updatedAt, now)) {
       // Same forwarded-value handling as quoteExecuteGasFeeCaw: the relayer also
       // fronts any forwarded inner value (e.g. a withdraw's LZ fee) on CAW-repay
       // batches, so that must be repaid in CAW too.
@@ -1297,7 +1299,7 @@ export class SponsorService {
       minFeeCawWei = weiEthToWeiCaw(ethCostWei, cawPrice.cawPerEth)
       priceAvailable = true
     }
-    if (ethPrice && ethPrice.usdPerEth > 0n) {
+    if (ethPrice && ethPrice.usdPerEth > 0n && isFreshPrice(ethPrice.updatedAt, now)) {
       ethUsd = Number(ethPrice.usdPerEth) / 1e6
       feeEthUsd = (Number(minFeeEthWei) / 1e18) * ethUsd
     }

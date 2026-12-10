@@ -133,7 +133,16 @@ function effectiveGasPriceWei(): bigint {
 // Reject prices older than this. A stale-low CAW price would let a buyer clear
 // the gas floor with too little CAW and inflate the gift budget (M-2). Mirrors
 // the contract's CAP_STALE_THRESHOLD intent.
-const MAX_PRICE_AGE_MS = 15 * 60 * 1000 // 15 minutes
+export const MAX_PRICE_AGE_MS = 15 * 60 * 1000 // 15 minutes
+
+export function isFreshPrice(updatedAt: number, now = Date.now()): boolean {
+  return (
+    Number.isFinite(updatedAt) &&
+    updatedAt > 0 &&
+    updatedAt <= now + 60_000 &&
+    now - updatedAt <= MAX_PRICE_AGE_MS
+  )
+}
 
 // Upper bound on a single code's gift, in WHOLE CAW. Without it, a buyer can tip
 // an arbitrarily large amount and mint ONE single-use code whose maxDepositCawWei
