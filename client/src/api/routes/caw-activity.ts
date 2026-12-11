@@ -92,7 +92,7 @@ router.get('/:tokenId/caw-activity', limiter, async (req, res): Promise<void> =>
       res.status(400).json({ error: 'interval must be hour, 6hour, day, or week' }); return
     }
     const tz = (req.query.tz as string) || 'UTC'
-    if (!/^[A-Za-z_/+-]+$/.test(tz)) {
+    if (!/^[A-Za-z0-9_/+-]+$/.test(tz)) {
       res.status(400).json({ error: 'invalid timezone' }); return
     }
     const tzLiteral = tz.replace(/'/g, "''")
@@ -146,6 +146,8 @@ router.get('/:tokenId/caw-activity', limiter, async (req, res): Promise<void> =>
     // being in tz, then converts to UTC). Chain `AT TIME ZONE 'UTC' AT
     // TIME ZONE tz` to first attach UTC, then convert to local tz for
     // bucketing.
+    // Convert the range parameters to UTC wall-clock timestamps too. Comparing
+    // a bare column to timestamptz instead uses the database session's timezone.
     const bucketExpr = (col: string) => {
       const local = `(${col} AT TIME ZONE 'UTC' AT TIME ZONE '${tzLiteral}')`
       return interval === '6hour'
@@ -170,11 +172,11 @@ router.get('/:tokenId/caw-activity', limiter, async (req, res): Promise<void> =>
         SUM(CASE WHEN CAST("delta" AS NUMERIC) < 0 THEN -CAST("delta" AS NUMERIC) ELSE 0 END) as spent
       FROM "CawOwnershipSnapshot"
       WHERE "tokenId" = ${tokenId}
-        AND "blockTimestamp" >= '${fromIso}'::timestamptz
-        AND "blockTimestamp" <= '${toIso}'::timestamptz
+        AND "blockTimestamp" >= ($1::timestamptz AT TIME ZONE 'UTC')
+        AND "blockTimestamp" <= ($2::timestamptz AT TIME ZONE 'UTC')
       GROUP BY bucket, "reason", "actionType"
       ORDER BY bucket ASC
-    `)
+    `, fromIso, toIso)
 
     // ---------------------------------------------------------------
     // Communal income (staking rewards). For every multiplier change
@@ -198,11 +200,11 @@ router.get('/:tokenId/caw-activity', limiter, async (req, res): Promise<void> =>
         ORDER BY "blockTimestamp" DESC
         LIMIT 1
       ) o ON true
-      WHERE m."blockTimestamp" >= '${fromIso}'::timestamptz
-        AND m."blockTimestamp" <= '${toIso}'::timestamptz
+      WHERE m."blockTimestamp" >= ($1::timestamptz AT TIME ZONE 'UTC')
+        AND m."blockTimestamp" <= ($2::timestamptz AT TIME ZONE 'UTC')
       GROUP BY bucket
       ORDER BY bucket ASC
-    `)
+    `, fromIso, toIso)
 
     // ---------------------------------------------------------------
     // System-wide communal distribution (NOT user-scoped). Total CAW
@@ -216,11 +218,11 @@ router.get('/:tokenId/caw-activity', limiter, async (req, res): Promise<void> =>
         "actionType",
         SUM(CAST("communalAmount" AS NUMERIC)) as total
       FROM "RewardMultiplierSnapshot"
-      WHERE "blockTimestamp" >= '${fromIso}'::timestamptz
-        AND "blockTimestamp" <= '${toIso}'::timestamptz
+      WHERE "blockTimestamp" >= ($1::timestamptz AT TIME ZONE 'UTC')
+        AND "blockTimestamp" <= ($2::timestamptz AT TIME ZONE 'UTC')
       GROUP BY bucket, "actionType"
       ORDER BY bucket ASC
-    `)
+    `, fromIso, toIso)
 
     // ---------------------------------------------------------------
     // Per-bucket end-of-period balance. For each bucket, take the
@@ -241,12 +243,12 @@ router.get('/:tokenId/caw-activity', limiter, async (req, res): Promise<void> =>
           ) as rn
         FROM "CawOwnershipSnapshot"
         WHERE "tokenId" = ${tokenId}
-          AND "blockTimestamp" >= '${fromIso}'::timestamptz
-          AND "blockTimestamp" <= '${toIso}'::timestamptz
+          AND "blockTimestamp" >= ($1::timestamptz AT TIME ZONE 'UTC')
+          AND "blockTimestamp" <= ($2::timestamptz AT TIME ZONE 'UTC')
       ) ranked
       WHERE rn = 1
       ORDER BY bucket ASC
-    `)
+    `, fromIso, toIso)
 
     // For buckets BEFORE the user's first ledger event in the window,
     // OR if no ledger rows exist in the window at all, we still want
@@ -256,10 +258,10 @@ router.get('/:tokenId/caw-activity', limiter, async (req, res): Promise<void> =>
       SELECT "balance"
       FROM "CawOwnershipSnapshot"
       WHERE "tokenId" = ${tokenId}
-        AND "blockTimestamp" < '${fromIso}'::timestamptz
+        AND "blockTimestamp" < ($1::timestamptz AT TIME ZONE 'UTC')
       ORDER BY "blockTimestamp" DESC, "id" DESC
       LIMIT 1
-    `)
+    `, fromIso)
     const balanceBeforeWindow: string | null =
       priorBalanceRows.length > 0 ? String(priorBalanceRows[0].balance) : null
 
@@ -541,7 +543,7 @@ router.get('/caw-activity-all', allStatsLimiter, async (req, res): Promise<void>
       res.status(400).json({ error: 'interval must be hour, 6hour, day, or week' }); return
     }
     const tz = (req.query.tz as string) || 'UTC'
-    if (!/^[A-Za-z_/+-]+$/.test(tz)) {
+    if (!/^[A-Za-z0-9_/+-]+$/.test(tz)) {
       res.status(400).json({ error: 'invalid timezone' }); return
     }
     const tzLiteral = tz.replace(/'/g, "''")
@@ -604,11 +606,11 @@ router.get('/caw-activity-all', allStatsLimiter, async (req, res): Promise<void>
         SUM(CASE WHEN CAST("delta" AS NUMERIC) > 0 THEN CAST("delta" AS NUMERIC) ELSE 0 END) as earned,
         SUM(CASE WHEN CAST("delta" AS NUMERIC) < 0 THEN -CAST("delta" AS NUMERIC) ELSE 0 END) as spent
       FROM "CawOwnershipSnapshot"
-      WHERE "blockTimestamp" >= '${fromIso}'::timestamptz
-        AND "blockTimestamp" <= '${toIso}'::timestamptz
+      WHERE "blockTimestamp" >= ($1::timestamptz AT TIME ZONE 'UTC')
+        AND "blockTimestamp" <= ($2::timestamptz AT TIME ZONE 'UTC')
       GROUP BY bucket, "reason", "actionType"
       ORDER BY bucket ASC
-    `)
+    `, fromIso, toIso)
 
     // ---------------------------------------------------------------
     // System-wide CAW distributed to all stakers per bucket, by
@@ -621,11 +623,11 @@ router.get('/caw-activity-all', allStatsLimiter, async (req, res): Promise<void>
         "actionType",
         SUM(CAST("communalAmount" AS NUMERIC)) as total
       FROM "RewardMultiplierSnapshot"
-      WHERE "blockTimestamp" >= '${fromIso}'::timestamptz
-        AND "blockTimestamp" <= '${toIso}'::timestamptz
+      WHERE "blockTimestamp" >= ($1::timestamptz AT TIME ZONE 'UTC')
+        AND "blockTimestamp" <= ($2::timestamptz AT TIME ZONE 'UTC')
       GROUP BY bucket, "actionType"
       ORDER BY bucket ASC
-    `)
+    `, fromIso, toIso)
 
     const toBig = (v: any): bigint => {
       if (v == null) return 0n

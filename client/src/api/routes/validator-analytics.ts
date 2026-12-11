@@ -186,7 +186,7 @@ router.get('/chart', async (req, res) => {
     // Accept optional timezone for local-time bucketing (e.g. 'America/New_York')
     const tz = (req.query.tz as string) || 'UTC'
     // Validate timezone name: only allow IANA-style identifiers
-    if (!/^[A-Za-z_/+-]+$/.test(tz)) {
+    if (!/^[A-Za-z0-9_/+-]+$/.test(tz)) {
       return res.status(400).json({ error: 'invalid timezone' })
     }
 
