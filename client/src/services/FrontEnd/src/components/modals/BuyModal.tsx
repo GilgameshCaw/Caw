@@ -18,6 +18,7 @@ import { wagmiConfig } from '~/config/Web3Provider'
 import UsernameSvg from '~/components/UsernameSvg'
 import { apiFetch } from '~/api/client'
 import { formatNumberCompact } from '~/utils'
+import { getDutchCurrentPrice } from '~/utils/dutchAuctionPrice'
 import { useT } from '~/i18n/I18nProvider'
 
 const DECIMALS: Record<string, number> = { USDC: 6, USDT: 6 }
@@ -176,22 +177,30 @@ const BuyModal: React.FC = () => {
   // doesn't flash a stale insufficientBalance state.
   const lzFee = syncLzFee ?? 0n
 
-  // Current price for Dutch auctions
-  const currentPrice = useMemo(() => {
-    if (!listing) return '0'
-    if (listing.listingType === 'DUTCH_AUCTION' && listing.endTime && listing.endPrice) {
+  const [auctionTime, setAuctionTime] = useState(Date.now)
+  const dutchEndTime = listing?.listingType === 'DUTCH_AUCTION' && listing.endPrice
+    ? listing.endTime
+    : undefined
+
+  // Refresh only while a Dutch listing is open, and stop at its closing price.
+  useEffect(() => {
+    if (!isOpen || !dutchEndTime) return
+    const end = new Date(dutchEndTime).getTime()
+    const now = Date.now()
+    setAuctionTime(now)
+    if (now >= end) return
+
+    const timer = setInterval(() => {
       const now = Date.now()
-      const start = new Date(listing.startTime).getTime()
-      const end = new Date(listing.endTime).getTime()
-      const elapsed = now - start
-      const duration = end - start
-      if (elapsed >= duration) return listing.endPrice
-      const startP = BigInt(listing.startPrice)
-      const endP = BigInt(listing.endPrice)
-      return (startP - ((startP - endP) * BigInt(Math.floor(elapsed)) / BigInt(Math.floor(duration)))).toString()
-    }
-    return listing.startPrice
-  }, [listing])
+      setAuctionTime(now)
+      if (now >= end) clearInterval(timer)
+    }, 1000)
+    return () => clearInterval(timer)
+  }, [isOpen, dutchEndTime])
+
+  const currentPrice = listing
+    ? getDutchCurrentPrice(listing, auctionTime) ?? listing.startPrice
+    : '0'
 
   // For an ETH listing, the sale's msg.value is price + lzFee drawn from the
   // SAME ETH balance — checked as a SUM, not independently (an ETH-listing

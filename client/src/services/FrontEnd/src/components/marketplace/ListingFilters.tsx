@@ -67,7 +67,7 @@ const ListingFilters: React.FC = () => {
             min={0}
             max={255}
             value={filters.minLength || ''}
-            onChange={e => setFilter('minLength', parseInt(e.target.value) || 0)}
+            onChange={e => setFilter('minLength', Math.trunc(e.currentTarget.valueAsNumber) || 0)}
             placeholder={t('marketplace.filter.placeholder.min')}
             className={`flex-1 min-w-0 ${selectClass}`}
           />
@@ -77,7 +77,7 @@ const ListingFilters: React.FC = () => {
             min={0}
             max={255}
             value={filters.maxLength >= 999 ? '' : filters.maxLength}
-            onChange={e => setFilter('maxLength', parseInt(e.target.value) || 999)}
+            onChange={e => setFilter('maxLength', Math.trunc(e.currentTarget.valueAsNumber) || 999)}
             placeholder={t('marketplace.filter.placeholder.max')}
             className={`flex-1 min-w-0 ${selectClass}`}
           />
