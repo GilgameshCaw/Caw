@@ -7,6 +7,7 @@ import { Service } from '../../Service'
 import { prisma } from '../../prismaClient'
 import { CAW_NAME_MARKETPLACE_ADDRESS, CAW_NAMES_ADDRESS } from '../../abi/addresses'
 import { createNotificationWithGroup } from '../NotificationService'
+import { processBidPlacedEvent } from './bidListingUpdate'
 
 const Config = z.object({
   l1RpcUrl:            z.string().optional(),
@@ -360,91 +361,28 @@ export const marketplaceIndexerService: Service = {
             const bidder = args[1].toLowerCase()
             const amount = args[2].toString()
 
-            const listing = await prisma.marketplaceListing.findUnique({ where: { listingId } })
-            if (listing) {
-              const previousBidder = listing.highestBidder
-
-              // Mark previous highest bid as outbid
-              await prisma.marketplaceBid.updateMany({
-                where: { listingId: listing.id, status: 'ACTIVE' },
-                data: { status: 'OUTBID' },
-              })
-
-              // Idempotency: MarketplaceIndexer holds the checkpoint and
-              // re-scans the WHOLE 2000-block range whenever ANY handler
-              // in this poll fails (see PayoutWithdrawn below) — including
-              // failures unrelated to bids. .create() would insert a
-              // second row for the same on-chain bid on every retry.
-              // @@unique([listingId, bidder, txHash]) makes this an
-              // upsert: a retry hits the `update` branch (a no-op) instead
-              // of duplicating the row. `wasNew` gates the OUTBID
-              // notification below so a retry doesn't re-notify.
-              const before = await prisma.marketplaceBid.findUnique({
-                where: { listingId_bidder_txHash: { listingId: listing.id, bidder, txHash: ev.transactionHash } },
-                select: { id: true },
-              })
-              const wasNew = !before
-              await prisma.marketplaceBid.upsert({
-                where: { listingId_bidder_txHash: { listingId: listing.id, bidder, txHash: ev.transactionHash } },
-                update: {},
-                create: {
-                  listingId: listing.id,
-                  bidder,
-                  amount,
-                  txHash: ev.transactionHash,
-                  status: 'ACTIVE',
-                },
-              })
-
-              await prisma.marketplaceListing.update({
-                where: { listingId },
-                data: {
-                  highestBid: amount,
-                  highestBidder: bidder,
-                },
-              })
-
-              // Notify the previous highest bidder that they've been outbid.
-              // Only on a genuinely new bid — a retry that hit the upsert's
-              // no-op `update` branch must not re-fire this notification
-              // (createNotificationWithGroup below has its own group-key
-              // dedup too, but skipping here avoids the extra lookup and
-              // matches the "gate on new row" pattern used by Sale/
-              // OfferAccepted).
-              if (wasNew && previousBidder && previousBidder.toLowerCase() !== bidder.toLowerCase()) {
-                try {
-                  // Find any profile owned by the outbid wallet
-                  const outbidUser = await prisma.user.findFirst({
-                    where: { address: { equals: previousBidder, mode: 'insensitive' } },
-                    select: { tokenId: true },
+            await processBidPlacedEvent(
+              { listingId, bidder, amount, txHash: ev.transactionHash },
+              {
+                marketplace: { listings: (id) => marketplace.listings(id) },
+                db: prisma,
+                notifyOutbid: async (params) => {
+                  await createNotificationWithGroup(prisma, {
+                    userId: params.userId,
+                    actorId: params.actorId,
+                    type: 'OUTBID',
+                    actionPayload: {
+                      listingId: params.listingId,
+                      username: params.username,
+                      tokenId: params.tokenId,
+                      newBidAmount: params.newBidAmount,
+                      previousBidAmount: params.previousBidAmount,
+                    },
                   })
-                  // Find any profile owned by the new bidder (for actorId)
-                  const newBidderUser = await prisma.user.findFirst({
-                    where: { address: { equals: bidder, mode: 'insensitive' } },
-                    select: { tokenId: true },
-                  })
-                  if (outbidUser) {
-                    await createNotificationWithGroup(prisma, {
-                      userId: outbidUser.tokenId,
-                      actorId: newBidderUser?.tokenId ?? outbidUser.tokenId,
-                      type: 'OUTBID',
-                      actionPayload: {
-                        listingId: listing.listingId,
-                        username: listing.username,
-                        tokenId: listing.tokenId,
-                        newBidAmount: amount,
-                        // Decimal column now; toFixed(0), NOT toString(): Decimal's
-                        // toString goes exponential above 1e21 and BigInt() rejects it.
-                        previousBidAmount: listing.highestBid?.toFixed(0) ?? null,
-                      },
-                    })
-                    console.log(`[Marketplace] Sent OUTBID notification to tokenId=${outbidUser.tokenId} for listing ${listing.listingId}`)
-                  }
-                } catch (err) {
-                  console.warn('[Marketplace] Failed to create OUTBID notification:', err)
-                }
-              }
-            }
+                  console.log(`[Marketplace] Sent OUTBID notification to tokenId=${params.userId} for listing ${params.listingId}`)
+                },
+              },
+            )
           }
 
           // Process BidWithdrawn events
