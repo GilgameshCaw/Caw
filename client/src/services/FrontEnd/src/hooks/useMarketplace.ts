@@ -9,6 +9,7 @@ export function useMarketplaceListings() {
   const [total, setTotal] = useState(0)
   const [loading, setLoading] = useState(true)
   const [offset, setOffset] = useState(0)
+  const [nextCursor, setNextCursor] = useState<string | null>()
   const limit = 24
 
   const fetchListings = useCallback(async (reset = false) => {
@@ -25,7 +26,8 @@ export function useMarketplaceListings() {
         sort: filters.sort,
         status: 'ACTIVE',
       })
-      const data = await apiFetch<{ listings: MarketplaceListing[]; total: number }>(
+      if (!reset && nextCursor) params.set('cursor', nextCursor)
+      const data = await apiFetch<{ listings: MarketplaceListing[]; total: number; nextCursor?: string | null }>(
         `/api/marketplace/listings?${params}`
       )
       if (reset) {
@@ -36,12 +38,13 @@ export function useMarketplaceListings() {
         setOffset(off + data.listings.length)
       }
       setTotal(data.total)
+      setNextCursor(data.nextCursor)
     } catch (err) {
       console.error('[useMarketplace] fetch error:', err)
     } finally {
       setLoading(false)
     }
-  }, [filters, offset])
+  }, [filters, offset, nextCursor])
 
   // Re-fetch when filters change
   useEffect(() => {
@@ -51,7 +54,9 @@ export function useMarketplaceListings() {
   const loadMore = useCallback(() => fetchListings(false), [fetchListings])
   const refresh = useCallback(() => fetchListings(true), [fetchListings])
 
-  return { listings, total, loading, loadMore, refresh, hasMore: listings.length < total }
+  // A separately deployed older API may still require offset pagination.
+  const hasMore = nextCursor === undefined ? listings.length < total : nextCursor !== null
+  return { listings, total, loading, loadMore, refresh, hasMore }
 }
 
 export function useMarketplaceSales() {
