@@ -541,37 +541,68 @@ const WhitepaperPage: React.FC = () => {
     // --- 1. Highlight every occurrence of the term, collecting the marks. -----
     const marks: HTMLElement[] = []
     if (term && term.length >= 2) {
-      const needle = term.toLowerCase()
-      const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT)
-      const textNodes: Text[] = []
+      const pattern = new RegExp(term.replace(/[.*+?^{}()|[\]\\$]/g, '\\$&'), 'gi')
+      const blocks = 'address, article, aside, blockquote, div, dl, dt, dd, figcaption, figure, h1, h2, h3, h4, h5, h6, li, p, section, td, th'
+      const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT | NodeFilter.SHOW_ELEMENT)
+      const runs: Text[][] = []
+      let run: Text[] | undefined
+      let currentBlock: Element | null = null
       while (walker.nextNode()) {
-        const node = walker.currentNode as Text
-        // Skip text already inside code/pre where splitting would corrupt layout.
-        if (node.parentElement?.closest('pre, code')) continue
-        if (node.nodeValue && node.nodeValue.toLowerCase().includes(needle)) textNodes.push(node)
-      }
-      for (const node of textNodes) {
-        const text = node.nodeValue ?? ''
-        const lower = text.toLowerCase()
-        const frag = document.createDocumentFragment()
-        let from = 0
-        let at = lower.indexOf(needle, from)
-        if (at === -1) continue
-        while (at !== -1) {
-          if (at > from) frag.appendChild(document.createTextNode(text.slice(from, at)))
-          const mark = document.createElement('mark')
-          mark.setAttribute('data-wp-hl', '')
-          mark.textContent = text.slice(at, at + needle.length)
-          mark.className = isDark
-            ? 'bg-yellow-400/30 text-yellow-200 rounded-sm'
-            : 'bg-yellow-300/70 text-black rounded-sm'
-          frag.appendChild(mark)
-          marks.push(mark)
-          from = at + needle.length
-          at = lower.indexOf(needle, from)
+        const node = walker.currentNode
+        if (node instanceof Element) {
+          if (node.matches('br, hr, pre, code')) run = undefined
+          continue
         }
-        if (from < text.length) frag.appendChild(document.createTextNode(text.slice(from)))
-        node.parentNode?.replaceChild(frag, node)
+        if (!(node instanceof Text) || !node.data || node.parentElement?.closest('pre, code')) continue
+        const block = node.parentElement?.closest(blocks) ?? root
+        if (!run || block !== currentBlock) {
+          run = []
+          runs.push(run)
+          currentBlock = block
+        }
+        run.push(node)
+      }
+
+      // Match across inline formatting, then wrap only the matched slice of
+      // each text node so the surrounding markup stays in place.
+      for (const nodes of runs) {
+        const text = nodes.map(node => node.data).join('')
+        const matches = Array.from(text.matchAll(pattern), match => ({
+          start: match.index!,
+          end: match.index! + match[0].length,
+        }))
+        let matchIndex = 0
+        let nodeStart = 0
+        for (const node of nodes) {
+          const value = node.data
+          const nodeEnd = nodeStart + value.length
+          if (matchIndex < matches.length && matches[matchIndex].start < nodeEnd) {
+            const fragment = document.createDocumentFragment()
+            let from = 0
+            while (matchIndex < matches.length && matches[matchIndex].start < nodeEnd) {
+              const { start, end } = matches[matchIndex]
+              const sliceStart = Math.max(0, start - nodeStart)
+              const sliceEnd = Math.min(value.length, end - nodeStart)
+              if (sliceStart > from) fragment.append(value.slice(from, sliceStart))
+              const mark = document.createElement('mark')
+              mark.setAttribute('data-wp-hl', '')
+              mark.textContent = value.slice(sliceStart, sliceEnd)
+              mark.className = isDark
+                ? 'bg-yellow-400/30 text-yellow-200 rounded-sm'
+                : 'bg-yellow-300/70 text-black rounded-sm'
+              fragment.append(mark)
+              // Result navigation indexes occurrences, so only the first mark
+              // for each match is a scroll target.
+              if (start >= nodeStart) marks.push(mark)
+              from = sliceEnd
+              if (end > nodeEnd) break
+              matchIndex++
+            }
+            if (from < value.length) fragment.append(value.slice(from))
+            node.replaceWith(fragment)
+          }
+          nodeStart = nodeEnd
+        }
       }
     }
 
