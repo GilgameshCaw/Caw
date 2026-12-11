@@ -15,10 +15,10 @@ const BookmarksPage: React.FC = () => {
   const [bookmarkedPosts, setBookmarkedPosts] = useState<CawItem[]>([])
   const [loading, setLoading] = useState(true)
   const [hasMore, setHasMore] = useState(false)
-  const [nextCursor, setNextCursor] = useState<number | undefined>(undefined)
+  const [nextCursor, setNextCursor] = useState<string | number | undefined>(undefined)
   const [loadingMore, setLoadingMore] = useState(false)
 
-  const fetchBookmarks = useCallback(async (cursor?: number) => {
+  const fetchBookmarks = useCallback(async (cursor?: string | number) => {
     try {
       const params = new URLSearchParams({ limit: '20' })
       if (cursor) params.set('cursor', String(cursor))
@@ -26,7 +26,7 @@ const BookmarksPage: React.FC = () => {
       const data = await apiFetch<{
         bookmarks: CawItem[]
         hasMore: boolean
-        nextCursor?: number
+        nextCursor?: string | number
       }>(`/api/bookmarks?${params}`)
 
       if (cursor) {
