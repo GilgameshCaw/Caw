@@ -18,36 +18,41 @@ interface ImageLightboxProps {
   imgClassName?: string
 }
 
+function LightboxImage({ src, largeSrc, alt, imgClassName }: Pick<ImageLightboxProps, 'src' | 'largeSrc' | 'alt' | 'imgClassName'>) {
+  const [largeLoaded, setLargeLoaded] = useState(false)
+  const className = `max-w-[95vw] max-h-[95vh] object-contain ${imgClassName ?? 'rounded'}`
+  const stopClick = (e: React.MouseEvent) => e.stopPropagation()
+
+  return (
+    <>
+      <img src={src} alt={alt} className={className} hidden={largeLoaded} onClick={stopClick} />
+      {largeSrc && largeSrc !== src && (
+        <img
+          src={largeSrc}
+          alt={alt}
+          className={className}
+          hidden={!largeLoaded}
+          onClick={stopClick}
+          onLoad={() => setLargeLoaded(true)}
+          onError={() => setLargeLoaded(false)}
+        />
+      )}
+    </>
+  )
+}
+
 /**
- * Click-to-expand image modal. Same component for feed images and DM
- * images — DMs pass an already-decrypted blob URL as `src` and skip
- * `largeSrc` (only one variant exists for encrypted attachments).
- *
- * Why `largeSrc` is best-effort: the variant may not exist on the
- * server (uploaded before the variant system shipped, and the avatar
- * backfill doesn't cover post images). The img onError handler falls
- * back to `src` so a missing variant still shows the inline image at
- * full viewport size, which is still a visible improvement over no
- * lightbox at all.
+ * Click-to-expand image modal. Feed images can load a larger variant in
+ * the background while the inline image stays visible. DM blob URLs
+ * use just the inline image.
  *
  * Lightbox renders via portal so it's never clipped by post / feed-item
  * overflow rules.
  */
 const ImageLightbox: React.FC<ImageLightboxProps> = ({ src, largeSrc, alt = '', isOpen, onClose, imgClassName }) => {
-  // Start with the small src so the modal has something to show
-  // immediately, then swap to largeSrc once it's available. If largeSrc
-  // 404s the onError handler keeps us on `src`.
-  const [currentSrc, setCurrentSrc] = useState(largeSrc || src)
-  const [largeFailed, setLargeFailed] = useState(false)
-
   // Touch state for swipe-down-to-close on mobile.
   const touchStartY = useRef<number | null>(null)
   const touchDeltaY = useRef(0)
-
-  useEffect(() => {
-    setCurrentSrc(largeSrc || src)
-    setLargeFailed(false)
-  }, [src, largeSrc])
 
   useEffect(() => {
     if (!isOpen) return
@@ -104,22 +109,7 @@ const ImageLightbox: React.FC<ImageLightboxProps> = ({ src, largeSrc, alt = '', 
       >
         <HiOutlineX className="w-6 h-6" />
       </button>
-      <img
-        src={currentSrc}
-        alt={alt}
-        className={[
-          'max-w-[95vw] max-h-[95vh] object-contain',
-          imgClassName ?? 'rounded'
-        ].join(' ')}
-        onClick={e => e.stopPropagation()}
-        onError={() => {
-          // Large variant 404? Drop to the inline `src` once and stay there.
-          if (largeSrc && currentSrc === largeSrc && !largeFailed) {
-            setLargeFailed(true)
-            setCurrentSrc(src)
-          }
-        }}
-      />
+      <LightboxImage key={JSON.stringify([src, largeSrc])} src={src} largeSrc={largeSrc} alt={alt} imgClassName={imgClassName} />
     </div>
   )
 
