@@ -14,6 +14,7 @@ import { CAW_NAME_MARKETPLACE_ADDRESS, CAW_ADDRESS, CAW_NAME_QUOTER_ADDRESS } fr
 import { cawProfileMarketplaceAbi, cawProfileQuoterAbi } from '~/../../../abi/generated'
 import { wagmiConfig } from '~/config/Web3Provider'
 import { chains } from '~/config/chains'
+import { getDutchCurrentPrice } from '~/utils/dutchAuctionPrice'
 import ProfileCard from './ProfileCard'
 import LiveCountdown from './LiveCountdown'
 import ModalWrapper from '~/components/modals/ModalWrapper'
@@ -37,24 +38,6 @@ function formatPrice(price: string, token: string): string {
   if (token === 'USDC' || token === 'USDT') return num.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })
   return num.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 4 })
 }
-
-function getDutchCurrentPrice(listing: MarketplaceListing): string | null {
-  if (listing.listingType !== 'DUTCH_AUCTION' || !listing.endTime || !listing.endPrice) return null
-
-  const now = Date.now()
-  const start = new Date(listing.startTime).getTime()
-  const end = new Date(listing.endTime).getTime()
-  const elapsed = now - start
-  const duration = end - start
-
-  if (elapsed >= duration) return listing.endPrice
-
-  const startP = BigInt(listing.startPrice)
-  const endP = BigInt(listing.endPrice)
-  const current = startP - ((startP - endP) * BigInt(Math.floor(elapsed)) / BigInt(Math.floor(duration)))
-  return current.toString()
-}
-
 
 function timeAgo(dateStr: string): string {
   const ms = Date.now() - new Date(dateStr).getTime()
@@ -272,13 +255,13 @@ const ListingCard: React.FC<{ listing: MarketplaceListing; showCancel?: boolean 
   const cawPrice = usePriceStore(s => s.priceMap['a-hunters-dream'] ?? 0)
   const badge = TYPE_BADGES[listing.listingType] || TYPE_BADGES.FIXED
 
-  const [dutchPrice, setDutchPrice] = useState(() => getDutchCurrentPrice(listing))
+  const [dutchPrice, setDutchPrice] = useState(() => getDutchCurrentPrice(listing, Date.now()))
 
   // Only Dutch prices depend on the clock. Other prices use the latest listing.
   useEffect(() => {
     if (listing.listingType !== 'DUTCH_AUCTION') return
 
-    const updatePrice = () => setDutchPrice(getDutchCurrentPrice(listing))
+    const updatePrice = () => setDutchPrice(getDutchCurrentPrice(listing, Date.now()))
     updatePrice()
     const interval = setInterval(updatePrice, 1000)
     return () => clearInterval(interval)

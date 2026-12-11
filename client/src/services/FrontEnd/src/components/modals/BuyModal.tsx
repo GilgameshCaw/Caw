@@ -18,6 +18,7 @@ import { wagmiConfig } from '~/config/Web3Provider'
 import UsernameSvg from '~/components/UsernameSvg'
 import { apiFetch } from '~/api/client'
 import { formatNumberCompact } from '~/utils'
+import { getDutchCurrentPrice } from '~/utils/dutchAuctionPrice'
 import { useT } from '~/i18n/I18nProvider'
 
 const DECIMALS: Record<string, number> = { USDC: 6, USDT: 6 }
@@ -197,20 +198,9 @@ const BuyModal: React.FC = () => {
     return () => clearInterval(timer)
   }, [isOpen, dutchEndTime])
 
-  const currentPrice = useMemo(() => {
-    if (!listing) return '0'
-    if (listing.listingType === 'DUTCH_AUCTION' && listing.endTime && listing.endPrice) {
-      const start = new Date(listing.startTime).getTime()
-      const end = new Date(listing.endTime).getTime()
-      const elapsed = auctionTime - start
-      const duration = end - start
-      if (elapsed >= duration) return listing.endPrice
-      const startP = BigInt(listing.startPrice)
-      const endP = BigInt(listing.endPrice)
-      return (startP - ((startP - endP) * BigInt(Math.floor(elapsed)) / BigInt(Math.floor(duration)))).toString()
-    }
-    return listing.startPrice
-  }, [listing, auctionTime])
+  const currentPrice = listing
+    ? getDutchCurrentPrice(listing, auctionTime) ?? listing.startPrice
+    : '0'
 
   // For an ETH listing, the sale's msg.value is price + lzFee drawn from the
   // SAME ETH balance — checked as a SUM, not independently (an ETH-listing
