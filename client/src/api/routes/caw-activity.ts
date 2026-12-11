@@ -92,7 +92,7 @@ router.get('/:tokenId/caw-activity', limiter, async (req, res): Promise<void> =>
       res.status(400).json({ error: 'interval must be hour, 6hour, day, or week' }); return
     }
     const tz = (req.query.tz as string) || 'UTC'
-    if (!/^[A-Za-z_/+-]+$/.test(tz)) {
+    if (!/^[A-Za-z0-9_/+-]+$/.test(tz)) {
       res.status(400).json({ error: 'invalid timezone' }); return
     }
     const tzLiteral = tz.replace(/'/g, "''")
@@ -543,7 +543,7 @@ router.get('/caw-activity-all', allStatsLimiter, async (req, res): Promise<void>
       res.status(400).json({ error: 'interval must be hour, 6hour, day, or week' }); return
     }
     const tz = (req.query.tz as string) || 'UTC'
-    if (!/^[A-Za-z_/+-]+$/.test(tz)) {
+    if (!/^[A-Za-z0-9_/+-]+$/.test(tz)) {
       res.status(400).json({ error: 'invalid timezone' }); return
     }
     const tzLiteral = tz.replace(/'/g, "''")
