@@ -70,27 +70,75 @@ async function saveCursorToS3(cfg: CawAIConfig, cursor: Cursor): Promise<void> {
   }
 }
 
-async function runOnce(
+export interface RunOnceDeps {
+  fetchNewMentions?: typeof fetchNewMentions
+  embedQuery?: typeof embedQuery
+  generateReply?: typeof generateReply
+  postReply?: typeof postReply
+  markReplied?: typeof markReplied
+  persistCursor?: (cursor: Cursor) => Promise<void>
+  failureCounts?: Map<number, number>
+  maxRetriesPerMention?: number
+}
+
+const MAX_FAILURE_COUNT_ENTRIES = 500
+
+export async function runOnce(
   cfg: CawAIConfig,
   rag: RagIndex,
   budget: BudgetTracker,
   cursor: Cursor,
+  deps: RunOnceDeps = {},
 ): Promise<Cursor> {
+  const _fetchNewMentions = deps.fetchNewMentions ?? fetchNewMentions
+  const _embedQuery = deps.embedQuery ?? embedQuery
+  const _generateReply = deps.generateReply ?? generateReply
+  const _postReply = deps.postReply ?? postReply
+  const _markReplied = deps.markReplied ?? markReplied
+  const _persistCursor = deps.persistCursor ?? saveCursor
+  const failureCounts = deps.failureCounts ?? new Map<number, number>()
+  const maxRetriesPerMention = deps.maxRetriesPerMention ?? 3
+
+  function recordFailureOrSkip(notificationId: number, reason: string): 'retry' | 'skip' {
+    const count = (failureCounts.get(notificationId) ?? 0) + 1
+    if (count >= maxRetriesPerMention) {
+      failureCounts.delete(notificationId)
+      console.error(
+        `[CawAI] poison-pill mention notificationId=${notificationId} failed ${count} times (${reason}) — skipping and advancing cursor`,
+      )
+      return 'skip'
+    }
+    if (!failureCounts.has(notificationId) && failureCounts.size >= MAX_FAILURE_COUNT_ENTRIES) {
+      const oldestKey = failureCounts.keys().next().value
+      if (oldestKey !== undefined) failureCounts.delete(oldestKey)
+    }
+    failureCounts.set(notificationId, count)
+    return 'retry'
+  }
+
   if (!budget.hasBudget()) {
     console.log(`[CawAI] daily budget exhausted (cap=$${cfg.dailyUsdBudget}) — skipping pass`)
     return cursor
   }
 
-  const { mentions, newCursor } = await fetchNewMentions(cfg, cursor)
+  let advancedId = cursor.lastSeenNotificationId
+  let hasUnprocessedOrFailed = false
+
+  const { mentions, newCursor } = await _fetchNewMentions(cfg, cursor)
   if (mentions.length === 0) {
     console.log(`[CawAI] no new mentions`)
-    return newCursor
+    if (newCursor.lastSeenNotificationId > advancedId) {
+      await _persistCursor(newCursor)
+      return newCursor
+    }
+    return cursor
   }
   console.log(`[CawAI] processing ${mentions.length} new mentions`)
 
   for (const m of mentions) {
     if (!budget.hasBudget()) {
       console.log(`[CawAI] budget exhausted mid-batch — stopping`)
+      hasUnprocessedOrFailed = true
       break
     }
 
@@ -98,7 +146,7 @@ async function runOnce(
     // RAG retrieval finds contextually relevant chunks.
     let queryEmbedding: number[] = []
     try {
-      queryEmbedding = await embedQuery(m.cawText)
+      queryEmbedding = await _embedQuery(m.cawText)
     } catch (e) {
       console.warn(`[CawAI] embed query failed for cawId=${m.cawId}: ${(e as Error).message} — proceeding with empty context`)
     }
@@ -106,35 +154,89 @@ async function runOnce(
     const retrieved = await rag.search(queryEmbedding, 8)
     const context = rag.formatForPrompt(retrieved)
 
-    const gen = await generateReply(cfg, {
-      userContent: m.cawText,
-      authorHandle: m.authorUsername,
-      retrievedContext: context,
-    })
+    let gen: Awaited<ReturnType<typeof generateReply>>
+    try {
+      gen = await _generateReply(cfg, {
+        userContent: m.cawText,
+        authorHandle: m.authorUsername,
+        retrievedContext: context,
+      })
+    } catch (e) {
+      const msg = (e as Error).message
+      console.warn(`[CawAI] generateReply failed for cawId=${m.cawId}: ${msg}`)
+      if (recordFailureOrSkip(m.notificationId, `generateReply: ${msg}`) === 'skip') {
+        if (!hasUnprocessedOrFailed && m.notificationId > advancedId) {
+          advancedId = m.notificationId
+          await _persistCursor({ lastSeenNotificationId: advancedId })
+        }
+        continue
+      }
+      hasUnprocessedOrFailed = true
+      break
+    }
 
     await budget.record(gen.usdCost)
 
     if (!gen.text || gen.text.trim().length === 0) {
       console.warn(`[CawAI] empty model output for cawId=${m.cawId} — skipping`)
+      failureCounts.delete(m.notificationId)
+      if (!hasUnprocessedOrFailed && m.notificationId > advancedId) {
+        advancedId = m.notificationId
+        await _persistCursor({ lastSeenNotificationId: advancedId })
+      }
       continue
     }
 
     const finalText = clampReply(gen.text, cfg.maxReplyChars, cfg.aiMarker)
 
-    const result = await postReply(cfg, {
-      parentCawId: m.cawId,
-      text: finalText,
-    })
+    let result: Awaited<ReturnType<typeof postReply>>
+    try {
+      result = await _postReply(cfg, {
+        parentCawId: m.cawId,
+        text: finalText,
+      })
+    } catch (e) {
+      const msg = (e as Error).message
+      console.warn(`[CawAI] postReply threw for cawId=${m.cawId}: ${msg}`)
+      if (recordFailureOrSkip(m.notificationId, `postReply threw: ${msg}`) === 'skip') {
+        if (!hasUnprocessedOrFailed && m.notificationId > advancedId) {
+          advancedId = m.notificationId
+          await _persistCursor({ lastSeenNotificationId: advancedId })
+        }
+        continue
+      }
+      hasUnprocessedOrFailed = true
+      break
+    }
 
     if (result.ok) {
-      await markReplied(cfg, [m.notificationId])
+      failureCounts.delete(m.notificationId)
+      await _markReplied(cfg, [m.notificationId])
       console.log(`[CawAI] replied to cawId=${m.cawId} as cawId=${result.cawId}`)
+      if (!hasUnprocessedOrFailed && m.notificationId > advancedId) {
+        advancedId = m.notificationId
+        await _persistCursor({ lastSeenNotificationId: advancedId })
+      }
     } else {
       console.warn(`[CawAI] postReply failed for cawId=${m.cawId}: ${result.error}`)
+      if (recordFailureOrSkip(m.notificationId, `postReply: ${result.error}`) === 'skip') {
+        if (!hasUnprocessedOrFailed && m.notificationId > advancedId) {
+          advancedId = m.notificationId
+          await _persistCursor({ lastSeenNotificationId: advancedId })
+        }
+        continue
+      }
+      hasUnprocessedOrFailed = true
+      break
     }
   }
 
-  return newCursor
+  if (!hasUnprocessedOrFailed && newCursor.lastSeenNotificationId > advancedId) {
+    advancedId = newCursor.lastSeenNotificationId
+    await _persistCursor({ lastSeenNotificationId: advancedId })
+  }
+
+  return { lastSeenNotificationId: advancedId }
 }
 
 export const cawAIService: Service = {
@@ -152,6 +254,7 @@ export const cawAIService: Service = {
     let cursor: Cursor = { lastSeenNotificationId: 0 }
     const rag = new RagIndex()
     const budget = new BudgetTracker('./state/cawai-budget.json', cfg.dailyUsdBudget)
+    const failureCounts = new Map<number, number>()
 
     let stopped = false
     let timer: NodeJS.Timeout | null = null
@@ -166,7 +269,7 @@ export const cawAIService: Service = {
     const tick = async () => {
       if (stopped) return
       try {
-        cursor = await runOnce(cfg, rag, budget, cursor)
+        cursor = await runOnce(cfg, rag, budget, cursor, { failureCounts })
         ctx.heartbeat('poll')
       } catch (e) {
         console.error(`[CawAI] tick error:`, e)
@@ -207,10 +310,9 @@ export async function lambdaHandler(): Promise<{ ok: true }> {
 
   // Load cursor from S3 at Lambda cold-start; /tmp is ephemeral.
   const cursor = await loadCursorFromS3(cfg)
-  const newCursor = await runOnce(cfg, rag, budget, cursor)
-
-  // Persist updated cursor back to S3 before exiting.
-  await saveCursorToS3(cfg, newCursor)
+  await runOnce(cfg, rag, budget, cursor, {
+    persistCursor: (c) => saveCursorToS3(cfg, c),
+  })
 
   return { ok: true }
 }

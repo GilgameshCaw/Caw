@@ -143,12 +143,12 @@ export async function fetchNewMentions(
     })
   }
 
-  // New cursor = highest id we saw (whether or not we acted on it)
+  // New cursor = highest id we saw (whether or not we acted on it).
+  // Caller (runOnce) is responsible for persisting the cursor only after
+  // mentions are safely processed so mid-batch failures never drop mentions.
   const allIds = body.notifications.map(n => n.id)
   const maxId = allIds.length > 0 ? Math.max(...allIds) : cursor.lastSeenNotificationId
   const newCursor: Cursor = { lastSeenNotificationId: Math.max(cursor.lastSeenNotificationId, maxId) }
-
-  await saveCursor(newCursor)
 
   return { mentions, newCursor }
 }
