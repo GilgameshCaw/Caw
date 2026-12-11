@@ -418,11 +418,11 @@ const WhitepaperPage: React.FC = () => {
   useEffect(() => {
     if (!activeId) return
     const canonical = urlFor(activeId)
-    // Compare against the current path's whitepaper portion (ignore locale prefix
-    // / query / hash, which navigate(...) preserves on its own).
-    const current = decodeURIComponent(window.location.pathname)
+    // Compare the pathname only. The localized router adds the locale prefix.
+    const { pathname, search, hash } = window.location
+    const current = decodeURIComponent(pathname)
     if (!current.endsWith(canonical)) {
-      navigate(canonical, { replace: true })
+      navigate({ pathname: canonical, search, hash }, { replace: true })
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [activeId, sectionId, subId])
