@@ -46,7 +46,25 @@ router.get('/', async (req, res) => {
     const userId = await getAuthenticatedUserId(req)
     if (!userId) return res.status(401).json({ error: 'Authentication required' })
 
-    const cursor = req.query.cursor ? Number(req.query.cursor) : undefined
+    const rawCursor = req.query.cursor
+    let legacyCursor: number | undefined
+    let boundary: { createdAt: Date; id: number } | undefined
+    if (rawCursor !== undefined && rawCursor !== '') {
+      const parts = typeof rawCursor === 'string' ? /^(?:(.+)_)?([1-9]\d*)$/.exec(rawCursor) : null
+      const id = Number(parts?.[2])
+      if (!parts || !Number.isInteger(id) || id > 2147483647) {
+        return res.status(400).json({ error: 'Invalid bookmark cursor' })
+      }
+      if (parts[1]) {
+        const createdAt = new Date(parts[1])
+        if (!Number.isFinite(createdAt.getTime()) || createdAt.toISOString() !== parts[1]) {
+          return res.status(400).json({ error: 'Invalid bookmark cursor' })
+        }
+        boundary = { createdAt, id }
+      } else {
+        legacyCursor = id
+      }
+    }
     const limit = Math.min(Number(req.query.limit) || 20, 50)
 
     // Exclude bookmarks whose target caw was deleted/hidden after bookmarking,
@@ -59,10 +77,19 @@ router.get('/', async (req, res) => {
     }
 
     const bookmarks = await prisma.bookmark.findMany({
-      where: { userId, caw: cawWhere },
-      orderBy: { createdAt: 'desc' },
+      where: {
+        userId,
+        caw: cawWhere,
+        ...(boundary && {
+          OR: [
+            { createdAt: { lt: boundary.createdAt } },
+            { createdAt: boundary.createdAt, id: { lt: boundary.id } },
+          ],
+        }),
+      },
+      orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
       take: limit + 1,
-      ...(cursor ? { cursor: { id: cursor }, skip: 1 } : {}),
+      ...(legacyCursor ? { cursor: { id: legacyCursor }, skip: 1 } : {}),
       include: {
         caw: { include: getCawIncludeConfig({ currentUserId: userId }) },
       }
@@ -79,10 +106,11 @@ router.get('/', async (req, res) => {
     await enrichWithPollVotes(shapedBookmarks, userId)
     await enrichWithXBadges(shapedBookmarks)
 
+    const last = items[items.length - 1]
     res.json({
       bookmarks: shapedBookmarks,
       hasMore,
-      nextCursor: hasMore ? items[items.length - 1].id : undefined,
+      nextCursor: hasMore && last ? `${last.createdAt.toISOString()}_${last.id}` : undefined,
     })
   } catch (err) {
     console.error('[Bookmarks] GET error:', err)
