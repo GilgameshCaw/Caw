@@ -40,20 +40,16 @@ const ENV_TO_DEPLOY_STATE_KEY = {
 }
 
 /**
- * Parse a .env file into a flat { KEY: value } map. Tolerates quoted
- * values (matches the parser convention used elsewhere in the CLI).
+ * Parse the single-line address settings from .env. A # starts a comment
+ * outside quotes and is part of the value inside quotes.
  */
 function parseDotenv(text) {
   const parsed = {}
-  for (const line of text.split('\n')) {
-    const m = line.match(/^\s*([A-Z0-9_]+)\s*=\s*(.*?)\s*$/)
-    if (!m) continue
-    let val = m[2]
-    if ((val.startsWith('"') && val.endsWith('"')) ||
-        (val.startsWith("'") && val.endsWith("'"))) {
-      val = val.slice(1, -1)
-    }
-    parsed[m[1]] = val
+  for (const line of text.split(/\r?\n/)) {
+    const match = line.match(/^\s*([A-Z0-9_]+)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^#]*))\s*(?:#.*)?$/)
+    if (!match) continue
+    const [, name, doubleQuoted, singleQuoted, unquoted] = match
+    parsed[name] = doubleQuoted ?? singleQuoted ?? unquoted.trimEnd()
   }
   return parsed
 }
