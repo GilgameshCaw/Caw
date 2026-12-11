@@ -1144,11 +1144,15 @@ const PostForm: React.FC<PostFormProps> = ({ replyTo, quote, onSuccess, placehol
       // Guard against double-clicks: a thread takes seconds to sign, and a
       // second click would re-enter and schedule the same post twice.
       if (isScheduling) return
+      const scheduledAt = new Date(`${scheduledDate}T${scheduledTime}`)
+      const scheduledTimeMs = scheduledAt.getTime()
+      if (!Number.isFinite(scheduledTimeMs) || scheduledTimeMs <= Date.now()) {
+        setScheduleError(t('post_form.error.schedule_in_future'))
+        return
+      }
       setIsScheduling(true)
       setScheduleError(null)
       try {
-        const scheduledAt = new Date(`${scheduledDate}T${scheduledTime}`)
-
         // Build the post content
         let finalText = text
 

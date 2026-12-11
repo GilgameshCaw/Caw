@@ -205,6 +205,7 @@
   "post_form.button.create_account": "Create Account",
   "post_form.error.no_video_schedule": "Scheduled posts do not support video yet.",
   "post_form.error.upload_failed": "Failed to upload images for scheduled post.",
+  "post_form.error.schedule_in_future": "Choose a time in the future.",
   "post_form.error.schedule_failed": "Something went wrong scheduling this post.",
   "post_form.error.wrong_wallet_tooltip": "Please switch to the correct wallet",
   "post_form.tip.tooltip": "Attach a tip to your post",
