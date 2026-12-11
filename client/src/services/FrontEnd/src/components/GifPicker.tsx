@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useCallback, useRef } from 'react'
+import React, { useState, useEffect, useRef } from 'react'
 import { HiSearch, HiX } from 'react-icons/hi'
 import { useTheme } from '~/hooks/useTheme'
 import { apiFetch } from '~/api/client'
@@ -21,23 +21,15 @@ interface GifPickerProps {
   onClose: () => void
 }
 
-// Simple debounce function
-function debounce<T extends (...args: any[]) => any>(func: T, wait: number): T {
-  let timeout: NodeJS.Timeout
-  return ((...args: Parameters<T>) => {
-    clearTimeout(timeout)
-    timeout = setTimeout(() => func(...args), wait)
-  }) as T
-}
-
 const GifPicker: React.FC<GifPickerProps> = ({ initialQuery = '', onSelect, onClose }) => {
   const t = useT()
   const { isDark } = useTheme()
   const [query, setQuery] = useState(initialQuery)
   const [gifs, setGifs] = useState<Gif[]>([])
-  const [loading, setLoading] = useState(false)
-  const [error, setError] = useState<string | null>(null)
+  const [loading, setLoading] = useState(true)
+  const [hasError, setHasError] = useState(false)
   const inputRef = useRef<HTMLInputElement>(null)
+  const initialFetchStarted = useRef(false)
 
   // Focus input on mount
   useEffect(() => {
@@ -46,46 +38,37 @@ const GifPicker: React.FC<GifPickerProps> = ({ initialQuery = '', onSelect, onCl
     }
   }, [])
 
-  // Fetch GIFs based on query
-  const fetchGifs = useCallback(async (searchQuery: string) => {
-    setLoading(true)
-    setError(null)
-
-    try {
-      const endpoint = searchQuery.trim()
-        ? `/api/giphy/search?q=${encodeURIComponent(searchQuery.trim())}&limit=24`
+  useEffect(() => {
+    let active = true
+    // Defer the first fetch by one tick so effect cleanup can cancel it too.
+    const timer = setTimeout(async () => {
+      initialFetchStarted.current = true
+      setLoading(true)
+      setHasError(false)
+      const trimmed = query.trim()
+      const endpoint = trimmed
+        ? `/api/giphy/search?q=${encodeURIComponent(trimmed)}&limit=24`
         : '/api/giphy/trending?limit=24'
 
-      const data = await apiFetch<{ gifs: Gif[] }>(endpoint)
-      setGifs(data.gifs)
-    } catch (err) {
-      console.error('Failed to fetch GIFs:', err)
-      setError(t('gif.error.load_failed'))
-      setGifs([])
-    } finally {
-      setLoading(false)
+      try {
+        const data = await apiFetch<{ gifs: Gif[] }>(endpoint)
+        if (active) setGifs(data.gifs)
+      } catch (err) {
+        if (active) {
+          console.error('Failed to fetch GIFs:', err)
+          setHasError(true)
+          setGifs([])
+        }
+      } finally {
+        if (active) setLoading(false)
+      }
+    }, initialFetchStarted.current ? 400 : 0)
+
+    return () => {
+      active = false
+      clearTimeout(timer)
     }
-  }, [])
-
-  // Debounced search
-  const debouncedFetch = useCallback(
-    debounce((q: string) => fetchGifs(q), 400),
-    [fetchGifs]
-  )
-
-  // Initial fetch and query changes
-  useEffect(() => {
-    if (initialQuery) {
-      fetchGifs(initialQuery)
-    } else {
-      fetchGifs('')
-    }
-  }, []) // Only run on mount
-
-  // Handle query changes
-  useEffect(() => {
-    debouncedFetch(query)
-  }, [query, debouncedFetch])
+  }, [query])
 
   const handleSelect = (gif: Gif) => {
     onSelect(gif)
@@ -155,9 +138,9 @@ const GifPicker: React.FC<GifPickerProps> = ({ initialQuery = '', onSelect, onCl
               />
             ))}
           </div>
-        ) : error ? (
+        ) : hasError ? (
           <div className={`text-center py-8 ${isDark ? 'text-gray-400' : 'text-gray-600'}`}>
-            {error}
+            {t('gif.error.load_failed')}
           </div>
         ) : gifs.length === 0 ? (
           <div className={`text-center py-8 ${isDark ? 'text-gray-400' : 'text-gray-600'}`}>
