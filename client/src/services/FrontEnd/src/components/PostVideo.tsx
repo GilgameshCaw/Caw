@@ -32,6 +32,7 @@ function releaseAudio(el: HTMLVideoElement) {
 // audio slot) intentionally DON'T clear it: that mute reflects video
 // switching, not the user wanting silence.
 let userWantsAudio = false
+const PLAYBACK_VISIBILITY_THRESHOLD = 0.25
 
 /** Video player for posts. Mobile = native browser controls (familiar UX,
  * accessibility, buffering indicator). Desktop = custom hover overlay
@@ -66,6 +67,7 @@ const PostVideo: React.FC<{ url: string; onError?: () => void }> = ({ url, onErr
   // until after mount, but keeping the source order tidy avoids TDZ
   // surprises if the file is ever restructured).
   const videoUserPausedRef = useRef(false)
+  const automaticallyPaused = useRef(new WeakSet<HTMLVideoElement>())
 
   // Pause when the video scrolls off-screen, resume when it scrolls
   // back in. Fixes bug #177 (videos kept playing after swipe-past).
@@ -76,7 +78,7 @@ const PostVideo: React.FC<{ url: string; onError?: () => void }> = ({ url, onErr
     if (!el) return
     const io = new IntersectionObserver(
       ([entry]) => {
-        if (entry.isIntersecting) {
+        if (entry.isIntersecting && entry.intersectionRatio >= PLAYBACK_VISIBILITY_THRESHOLD) {
           // Only auto-resume videos the user hasn't explicitly paused.
           // We can't fully tell intent vs scroll-pause, but
           // `videoUserPausedRef` is flipped in togglePlay below to
@@ -95,7 +97,10 @@ const PostVideo: React.FC<{ url: string; onError?: () => void }> = ({ url, onErr
             claimAudio(el)
           }
         } else {
-          if (!el.paused) el.pause()
+          if (!el.paused) {
+            automaticallyPaused.current.add(el)
+            el.pause()
+          }
           // Reset audio state when leaving the viewport. Without this,
           // scrolling past a video the user unmuted and then scrolling
           // back later would auto-resume it with sound — and if
@@ -106,7 +111,7 @@ const PostVideo: React.FC<{ url: string; onError?: () => void }> = ({ url, onErr
           releaseAudio(el)
         }
       },
-      { threshold: 0.25 },
+      { threshold: PLAYBACK_VISIBILITY_THRESHOLD },
     )
     io.observe(el)
     return () => io.disconnect()
@@ -146,6 +151,14 @@ const PostVideo: React.FC<{ url: string; onError?: () => void }> = ({ url, onErr
     el.addEventListener('volumechange', onVolumeChange)
     return () => { el.removeEventListener('volumechange', onVolumeChange) }
   }, [])
+
+  const trackUserPause = (e: React.SyntheticEvent<HTMLVideoElement>) => {
+    const video = e.currentTarget
+    // The observer can pause a video while part of it is still visible.
+    if (automaticallyPaused.current.delete(video)) return
+    const rect = video.getBoundingClientRect()
+    if (rect.bottom > 0 && rect.top < window.innerHeight) videoUserPausedRef.current = true
+  }
 
   const fmt = (s: number) => {
     if (!isFinite(s)) return '0:00'
@@ -206,20 +219,7 @@ const PostVideo: React.FC<{ url: string; onError?: () => void }> = ({ url, onErr
         playsInline
         preload="metadata"
         onClick={(e) => e.stopPropagation()}
-        // Track user-initiated pauses via the native controls so the
-        // IntersectionObserver doesn't force-resume on the next
-        // scroll back into view.
-        onPause={(e) => {
-          // We only flag user pauses, not auto-pauses. Distinguish by
-          // checking whether the pause came from a fully-visible
-          // state — if the element is on-screen, the only thing that
-          // could have paused it is the user tapping the native
-          // pause button.
-          const v = e.currentTarget
-          const rect = v.getBoundingClientRect()
-          const onScreen = rect.bottom > 0 && rect.top < window.innerHeight
-          if (onScreen) videoUserPausedRef.current = true
-        }}
+        onPause={trackUserPause}
         onPlay={() => { videoUserPausedRef.current = false }}
         onError={onError}
       />
@@ -242,13 +242,7 @@ const PostVideo: React.FC<{ url: string; onError?: () => void }> = ({ url, onErr
           onPlay={() => { setIsPlaying(true); videoUserPausedRef.current = false }}
           onPause={(e) => {
             setIsPlaying(false)
-            // Mark explicit pauses (anything that happens while the
-            // element is on-screen) so the IntersectionObserver
-            // resume doesn't fight a deliberate user pause.
-            const v = e.currentTarget
-            const rect = v.getBoundingClientRect()
-            const onScreen = rect.bottom > 0 && rect.top < window.innerHeight
-            if (onScreen) videoUserPausedRef.current = true
+            trackUserPause(e)
           }}
           onTimeUpdate={(e) => setCurrentTime(e.currentTarget.currentTime)}
           onLoadedMetadata={(e) => setDuration(e.currentTarget.duration)}
