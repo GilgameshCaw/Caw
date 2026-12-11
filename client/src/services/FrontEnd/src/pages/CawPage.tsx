@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react'
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { useParams, useSearchParams, useLocation } from 'react-router-dom'
 import { Link, useNavigate } from '~/utils/localizedRouter'
 import { useT } from '~/i18n/I18nProvider'
@@ -104,6 +104,7 @@ export const CawPage: React.FC = () => {
   // /api/caws/:id/{likes,recaws,tips} endpoints.
   const [likesNextCursor, setLikesNextCursor] = useState<number | null>(null)
   const [likesLoadingMore, setLikesLoadingMore] = useState(false)
+  const likesRequestGeneration = useRef(0)
   const [recawsNextCursor, setRecawsNextCursor] = useState<number | null>(null)
   const [recawsLoadingMore, setRecawsLoadingMore] = useState(false)
   const [tipsNextCursor, setTipsNextCursor] = useState<number | null>(null)
@@ -219,21 +220,24 @@ export const CawPage: React.FC = () => {
     if (!id) return
     if (!wantsInteractions) return
     if (likesAttempted || likesLoaded || likesLoading) return
-    if (!caw) return
+    if (!caw || String(caw.id) !== id) return
     // No DB row for tempId routes — skip the fetch entirely. The redirect
     // effect below moves us to the real id once the action confirms.
     if (isTempIdRoute) return
 
+    const generation = likesRequestGeneration.current
     setLikesAttempted(true)
     setLikesLoading(true)
     setLikesError(null)
     apiFetch<{ likes: LikeIndicator[]; nextCursor?: number; hasMore?: boolean }>(`/api/caws/${id}/likes?limit=500`)
       .then(data => {
+        if (likesRequestGeneration.current !== generation) return
         setLikes(data.likes || [])
         setLikesNextCursor(data.hasMore && data.nextCursor != null ? data.nextCursor : null)
         setLikesLoaded(true)
       })
       .catch(err => {
+        if (likesRequestGeneration.current !== generation) return
         console.error('Error loading likes list:', err)
         // If the API route isn't deployed/restarted yet, the server may return
         // an HTML shell ("<!doctype ...") which blows up JSON parsing.
@@ -244,11 +248,13 @@ export const CawPage: React.FC = () => {
         // Prevent an infinite retry loop.
         setLikesLoaded(false)
       })
-      .finally(() => setLikesLoading(false))
+      .finally(() => {
+        if (likesRequestGeneration.current === generation) setLikesLoading(false)
+      })
   }, [wantsInteractions, id, likesAttempted, likesLoaded, likesLoading, caw, t])
 
-  // Reset likes state when leaving interactions or switching posts
-  useEffect(() => {
+  // Invalidate the old post or tab before its in-flight requests can update the new view.
+  useLayoutEffect(() => {
     // Reset on view toggle or post change so a new attempt can happen.
     setLikesAttempted(false)
     setLikesLoaded(false)
@@ -257,23 +263,29 @@ export const CawPage: React.FC = () => {
     setLikes([])
     setLikesNextCursor(null)
     setLikesLoadingMore(false)
+    return () => { likesRequestGeneration.current++ }
   }, [wantsInteractions, id])
 
   // Load the next page of likes when the user clicks Load More.
   const loadMoreLikes = useCallback(() => {
     if (!id || likesNextCursor == null || likesLoadingMore) return
+    const generation = likesRequestGeneration.current
     setLikesLoadingMore(true)
     apiFetch<{ likes: LikeIndicator[]; nextCursor?: number; hasMore?: boolean }>(
       `/api/caws/${id}/likes?limit=500&cursor=${likesNextCursor}`
     )
       .then(data => {
+        if (likesRequestGeneration.current !== generation) return
         setLikes(prev => [...prev, ...(data.likes || [])])
         setLikesNextCursor(data.hasMore && data.nextCursor != null ? data.nextCursor : null)
       })
       .catch(err => {
+        if (likesRequestGeneration.current !== generation) return
         console.error('Error loading more likes:', err)
       })
-      .finally(() => setLikesLoadingMore(false))
+      .finally(() => {
+        if (likesRequestGeneration.current === generation) setLikesLoadingMore(false)
+      })
   }, [id, likesNextCursor, likesLoadingMore])
 
   const loadMoreRecaws = useCallback(() => {
