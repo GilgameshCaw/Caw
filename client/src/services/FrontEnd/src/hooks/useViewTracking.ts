@@ -1,4 +1,4 @@
-import { useEffect, useRef } from 'react'
+import { useEffect, useMemo, useRef } from 'react'
 import { useActiveToken } from '~/store/tokenDataStore'
 import { apiFetch } from '~/api/client'
 
@@ -66,5 +66,6 @@ export function useViewTracking(cawIds: number[], options: ViewTrackingOptions =
  * Hook to track a single caw view
  */
 export function useViewTrackingSingle(cawId: number | undefined, options: ViewTrackingOptions = {}) {
-  useViewTracking(cawId ? [cawId] : [], options)
+  const cawIds = useMemo(() => cawId ? [cawId] : [], [cawId])
+  useViewTracking(cawIds, options)
 }
