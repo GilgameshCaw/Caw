@@ -71,6 +71,7 @@ const PostVideo: React.FC<{ url: string; onError?: () => void }> = ({ url, onErr
   // back in. Fixes bug #177 (videos kept playing after swipe-past).
   // Uses 0.25 as the threshold so a partial sliver visible at the
   // edge of the viewport doesn't keep playback running.
+  // The desktop and mobile layouts render different video elements.
   useEffect(() => {
     const el = videoRef.current
     if (!el) return
@@ -110,15 +111,7 @@ const PostVideo: React.FC<{ url: string; onError?: () => void }> = ({ url, onErr
     )
     io.observe(el)
     return () => io.disconnect()
-  }, [])
-
-  // Cleanup audio-coordinator slot on unmount.
-  useEffect(() => {
-    return () => {
-      const el = videoRef.current
-      if (el) releaseAudio(el)
-    }
-  }, [])
+  }, [isDesktop])
 
   // Sync the audio coordinator with native-control-driven mute changes.
   // The mobile path uses the browser's built-in <video controls>, so a
@@ -144,8 +137,11 @@ const PostVideo: React.FC<{ url: string; onError?: () => void }> = ({ url, onErr
       else releaseAudio(el)
     }
     el.addEventListener('volumechange', onVolumeChange)
-    return () => { el.removeEventListener('volumechange', onVolumeChange) }
-  }, [])
+    return () => {
+      el.removeEventListener('volumechange', onVolumeChange)
+      releaseAudio(el)
+    }
+  }, [isDesktop])
 
   const fmt = (s: number) => {
     if (!isFinite(s)) return '0:00'
