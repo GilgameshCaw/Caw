@@ -79,6 +79,7 @@
   "notifications_settings.group_similar.description": "Combine multiple likes/reposts into one notification",
   "language_settings.title": "Language",
   "language_settings.subtitle": "Choose your language and how foreign-language posts behave",
+  "language_settings.save_failed": "Could not save your language settings. Please try again.",
   "language_settings.section.display": "Display language",
   "language_settings.section.translation": "Translation",
   "language_settings.your_language.title": "Your language",

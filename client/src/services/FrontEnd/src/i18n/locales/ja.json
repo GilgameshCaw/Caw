@@ -65,6 +65,7 @@
   "notifications_settings.group_similar.description": "複数のいいね/リポストを1つの通知に統合",
   "language_settings.title": "言語",
   "language_settings.subtitle": "言語と外国語の投稿の動作を選択",
+  "language_settings.save_failed": "言語設定を保存できませんでした。もう一度お試しください。",
   "language_settings.section.display": "表示言語",
   "language_settings.section.translation": "翻訳",
   "language_settings.your_language.title": "あなたの言語",
