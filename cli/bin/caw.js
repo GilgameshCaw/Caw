@@ -695,7 +695,7 @@ program
     try {
       const installDir = resolveInstallDir(opts, ROOT_DIR)
       const result = reportConfigDrift(installDir)
-      if (result?.ran && result.mismatches?.length > 0) process.exitCode = 1
+      if (result.ran && !result.ok) process.exitCode = 1
 
       // Service-list drift: services the generator now emits for this node
       // type that client/config.json does not run. --fix appends them (never

@@ -40,20 +40,16 @@ const ENV_TO_DEPLOY_STATE_KEY = {
 }
 
 /**
- * Parse a .env file into a flat { KEY: value } map. Tolerates quoted
- * values (matches the parser convention used elsewhere in the CLI).
+ * Parse the single-line address settings from .env. A # starts a comment
+ * outside quotes and is part of the value inside quotes.
  */
 function parseDotenv(text) {
   const parsed = {}
-  for (const line of text.split('\n')) {
-    const m = line.match(/^\s*([A-Z0-9_]+)\s*=\s*(.*?)\s*$/)
-    if (!m) continue
-    let val = m[2]
-    if ((val.startsWith('"') && val.endsWith('"')) ||
-        (val.startsWith("'") && val.endsWith("'"))) {
-      val = val.slice(1, -1)
-    }
-    parsed[m[1]] = val
+  for (const line of text.split(/\r?\n/)) {
+    const match = line.match(/^\s*([A-Z0-9_]+)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^#]*))\s*(?:#.*)?$/)
+    if (!match) continue
+    const [, name, doubleQuoted, singleQuoted, unquoted] = match
+    parsed[name] = doubleQuoted ?? singleQuoted ?? unquoted.trimEnd()
   }
   return parsed
 }
@@ -64,16 +60,22 @@ function parseDotenv(text) {
  * flow or a standalone command.
  *
  * @param {Record<string,string>} envVars - parsed client/.env
- * @param {Record<string,string>} deployStateAddresses - deploy-state.json's `addresses` map
- * @returns {{ ok: boolean, mismatches: Array<{envVar, deployStateKey, envValue, deployStateValue}>, skipped: Array<{envVar, reason}> }}
+ * @param {Record<string,unknown>} deployStateAddresses - deploy-state.json's `addresses` map
+ * @returns {{ ok: boolean, mismatches: Array<{envVar, deployStateKey, envValue, deployStateValue}>, invalid: Array<{envVar, deployStateKey}>, skipped: Array<{envVar, reason}> }}
  */
 export function diffConfigAddresses(envVars, deployStateAddresses) {
   const mismatches = []
+  const invalid = []
   const skipped = []
 
   for (const [envVar, deployStateKey] of Object.entries(ENV_TO_DEPLOY_STATE_KEY)) {
     const envValue = envVars[envVar]
     const deployStateValue = deployStateAddresses[deployStateKey]
+
+    if (deployStateValue !== undefined && typeof deployStateValue !== 'string') {
+      invalid.push({ envVar, deployStateKey })
+      continue
+    }
 
     if (!envValue && !deployStateValue) {
       skipped.push({ envVar, reason: 'absent on both sides' })
@@ -92,7 +94,7 @@ export function diffConfigAddresses(envVars, deployStateAddresses) {
     }
   }
 
-  return { ok: mismatches.length === 0, mismatches, skipped }
+  return { ok: mismatches.length === 0 && invalid.length === 0, mismatches, invalid, skipped }
 }
 
 /**
@@ -146,9 +148,13 @@ export function reportConfigDrift(installDir) {
     return result
   }
 
-  if (result.mismatches.length === 0) {
+  for (const { envVar, deployStateKey } of result.invalid) {
+    console.log(warn(`  ⚠ Skipping ${envVar}: ${result.deployStatePath} addresses.${deployStateKey} must be a string.`))
+  }
+
+  if (result.ok) {
     console.log(success(`  OK — ${Object.keys(ENV_TO_DEPLOY_STATE_KEY).length - result.skipped.length} address var(s) match deploy-state.json`))
-  } else {
+  } else if (result.mismatches.length > 0) {
     console.log(warn(`  ⚠ ${result.mismatches.length} address var(s) drifted from deploy-state.json:`))
     for (const { envVar, deployStateKey, envValue, deployStateValue } of result.mismatches) {
       console.log(warn(`    ${envVar} mismatch:`))
