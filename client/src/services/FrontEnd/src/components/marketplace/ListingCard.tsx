@@ -272,30 +272,24 @@ const ListingCard: React.FC<{ listing: MarketplaceListing; showCancel?: boolean 
   const cawPrice = usePriceStore(s => s.priceMap['a-hunters-dream'] ?? 0)
   const badge = TYPE_BADGES[listing.listingType] || TYPE_BADGES.FIXED
 
-  // Calculate initial price
-  const calculatePrice = () => {
-    if (listing.listingType === 'DUTCH_AUCTION') {
-      const current = getDutchCurrentPrice(listing)
-      return current || listing.startPrice
-    }
-    if (listing.listingType === 'ENGLISH_AUCTION' && listing.highestBid && listing.highestBid !== '0') {
-      return listing.highestBid
-    }
-    return listing.startPrice
-  }
+  const [dutchPrice, setDutchPrice] = useState(() => getDutchCurrentPrice(listing))
 
-  const [rawPrice, setRawPrice] = useState(() => calculatePrice())
-
-  // Update price every second for Dutch auctions
+  // Only Dutch prices depend on the clock. Other prices use the latest listing.
   useEffect(() => {
     if (listing.listingType !== 'DUTCH_AUCTION') return
 
-    const interval = setInterval(() => {
-      setRawPrice(calculatePrice())
-    }, 1000)
-
+    const updatePrice = () => setDutchPrice(getDutchCurrentPrice(listing))
+    updatePrice()
+    const interval = setInterval(updatePrice, 1000)
     return () => clearInterval(interval)
   }, [listing])
+
+  let rawPrice = listing.startPrice
+  if (listing.listingType === 'DUTCH_AUCTION') {
+    rawPrice = dutchPrice ?? listing.startPrice
+  } else if (listing.listingType === 'ENGLISH_AUCTION' && listing.highestBid && listing.highestBid !== '0') {
+    rawPrice = listing.highestBid
+  }
 
   const displayPrice = useMemo(() => formatPrice(rawPrice, listing.paymentToken), [rawPrice, listing.paymentToken])
 
