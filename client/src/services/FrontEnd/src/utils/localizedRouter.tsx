@@ -61,7 +61,7 @@ function localizeTarget(to: To, locale: string | null): To {
   }
   if (!to.startsWith('/')) return to
   // Already has a locale prefix? Leave it alone.
-  if (parseLocaleFromPath(to).locale != null) return to
+  if (parseLocaleFromPath(to.split(/[?#]/, 1)[0]).locale != null) return to
   return withLocalePrefix(to, locale)
 }
 
@@ -120,7 +120,7 @@ export function useLocalizedHref(): (path: string) => string {
   return useCallback(
     (path: string) => {
       if (!path.startsWith('/')) return path
-      if (parseLocaleFromPath(path).locale != null) return path
+      if (parseLocaleFromPath(path.split(/[?#]/, 1)[0]).locale != null) return path
       return withLocalePrefix(path, locale)
     },
     [locale],
