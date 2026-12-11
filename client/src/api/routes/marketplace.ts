@@ -13,11 +13,11 @@ const router = Router()
 /**
  * GET /api/marketplace/listings
  * Filtered, sorted, paginated active listings.
- * Query params: type, minLength, maxLength, paymentToken, sort, limit, offset, status
+ * Query params: type, minLength, maxLength, paymentToken, sort, limit, cursor, offset, status
  */
 router.get('/listings', async (req, res) => {
   try {
-    const limit = Math.min(parseInt(req.query.limit as string) || 24, 100)
+    const limit = Math.max(1, Math.min(parseInt(req.query.limit as string) || 24, 100))
     const offset = parseInt(req.query.offset as string) || 0
     const status = (req.query.status as string) || 'ACTIVE'
     const listingType = req.query.type as string | undefined
@@ -52,24 +52,45 @@ router.get('/listings', async (req, res) => {
       ]
     }
 
-    // Price columns are DECIMAL(78,0) (migration 20260921000000), so the
-    // database sorts them numerically and price_asc/price_desc are plain
-    // orderBy clauses like every other sort mode.
-    let orderBy: any = { createdAt: 'desc' }
-    switch (sort) {
-      case 'price_asc':  orderBy = { startPrice: 'asc' }; break
-      case 'price_desc': orderBy = { startPrice: 'desc' }; break
-      case 'newest':     orderBy = { createdAt: 'desc' }; break
-      case 'length_asc': orderBy = { usernameLength: 'asc' }; break
-      case 'length_desc': orderBy = { usernameLength: 'desc' }; break
+    // Prices are DECIMAL, so pagination keeps the price as a string rather
+    // than rounding it through a JS number. id breaks ties in each sort.
+    const sortField = sort === 'price_asc' || sort === 'price_desc' ? 'startPrice'
+      : sort === 'length_asc' || sort === 'length_desc' ? 'usernameLength' : 'createdAt'
+    const direction = sort === 'price_asc' || sort === 'length_asc' ? 'asc' : 'desc'
+    const orderBy = [{ [sortField]: direction }, { id: direction }] as const
+    const cursor = req.query.cursor
+    const pageWhere = { ...where }
+    if (cursor !== undefined) {
+      let boundary: { sort: string; value: string; id: number }
+      try {
+        if (typeof cursor !== 'string') throw new Error()
+        boundary = JSON.parse(Buffer.from(cursor, 'base64url').toString('utf8'))
+        if (boundary?.sort !== sort || typeof boundary.value !== 'string'
+          || !Number.isInteger(boundary.id) || boundary.id < 1 || boundary.id > 2147483647) throw new Error()
+      } catch {
+        return res.status(400).json({ error: 'Invalid listings cursor' })
+      }
+      const value = sortField === 'createdAt' ? new Date(boundary.value)
+        : sortField === 'usernameLength' ? Number(boundary.value) : boundary.value
+      if ((value instanceof Date && !Number.isFinite(value.getTime()))
+        || (typeof value === 'number' && (!Number.isInteger(value) || value < 0 || value > 2147483647))
+        || (sortField === 'startPrice' && !/^-?\d{1,78}$/.test(boundary.value))) {
+        return res.status(400).json({ error: 'Invalid listings cursor' })
+      }
+      const operator = direction === 'asc' ? 'gt' : 'lt'
+      // Use the saved sort value and id, even when that listing was removed.
+      pageWhere.AND = [{ OR: [
+        { [sortField]: { [operator]: value } },
+        { [sortField]: value, id: { [operator]: boundary.id } },
+      ] }]
     }
 
-    const [listings, total] = await Promise.all([
+    const [rows, total] = await Promise.all([
       prisma.marketplaceListing.findMany({
-        where,
-        orderBy,
-        take: limit,
-        skip: offset,
+        where: pageWhere,
+        orderBy: [...orderBy],
+        take: limit + 1,
+        skip: cursor === undefined ? offset : 0,
         include: {
           bids: { where: { status: 'ACTIVE' }, orderBy: { amount: 'desc' }, take: 1 },
           _count: { select: { bids: true } },
@@ -78,7 +99,15 @@ router.get('/listings', async (req, res) => {
       prisma.marketplaceListing.count({ where }),
     ])
 
-    res.json({ listings, total })
+    const listings = rows.slice(0, limit)
+    const last = listings.at(-1)
+    let nextCursor: string | null = null
+    if (rows.length > limit && last) {
+      const sortValue = last[sortField]
+      const value = sortValue instanceof Date ? sortValue.toISOString() : sortValue.toFixed()
+      nextCursor = Buffer.from(JSON.stringify({ sort, value, id: last.id })).toString('base64url')
+    }
+    res.json({ listings, total, nextCursor })
   } catch (err: any) {
     console.error('[marketplace] listings error:', err)
     res.status(500).json({ error: 'Internal server error' })

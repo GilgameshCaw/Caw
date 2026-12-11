@@ -9,10 +9,11 @@ export function useMarketplaceListings() {
   const [total, setTotal] = useState(0)
   const [loading, setLoading] = useState(true)
   const [offset, setOffset] = useState(0)
+  const [nextCursor, setNextCursor] = useState<string | null>()
   const limit = 24
   const latestRequest = useRef(0)
 
-  const fetchListings = useCallback(async (off: number, reset: boolean) => {
+  const fetchListings = useCallback(async (off: number, reset: boolean, cursor?: string | null) => {
     const request = ++latestRequest.current
     setLoading(true)
     try {
@@ -26,7 +27,8 @@ export function useMarketplaceListings() {
         sort,
         status: 'ACTIVE',
       })
-      const data = await apiFetch<{ listings: MarketplaceListing[]; total: number }>(
+      if (!reset && cursor) params.set('cursor', cursor)
+      const data = await apiFetch<{ listings: MarketplaceListing[]; total: number; nextCursor?: string | null }>(
         `/api/marketplace/listings?${params}`
       )
       if (request !== latestRequest.current) return
@@ -38,6 +40,7 @@ export function useMarketplaceListings() {
         setOffset(off + data.listings.length)
       }
       setTotal(data.total)
+      setNextCursor(data.nextCursor)
     } catch (err) {
       if (request === latestRequest.current) console.error('[useMarketplace] fetch error:', err)
     } finally {
@@ -51,10 +54,12 @@ export function useMarketplaceListings() {
     return () => { latestRequest.current++ }
   }, [fetchListings, refreshCounter])
 
-  const loadMore = useCallback(() => fetchListings(offset, false), [fetchListings, offset])
+  const loadMore = useCallback(() => fetchListings(offset, false, nextCursor), [fetchListings, offset, nextCursor])
   const refresh = useCallback(() => fetchListings(0, true), [fetchListings])
 
-  return { listings, total, loading, loadMore, refresh, hasMore: listings.length < total }
+  // A separately deployed older API may still require offset pagination.
+  const hasMore = nextCursor === undefined ? listings.length < total : nextCursor !== null
+  return { listings, total, loading, loadMore, refresh, hasMore }
 }
 
 export function useMarketplaceSales() {
