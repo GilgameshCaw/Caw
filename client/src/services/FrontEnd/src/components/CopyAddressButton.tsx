@@ -1,5 +1,5 @@
-import React, { useState } from 'react'
-import { HiClipboardCopy, HiCheck } from 'react-icons/hi'
+import React, { useEffect, useState } from 'react'
+import { HiClipboardCopy, HiCheck, HiExclamationCircle } from 'react-icons/hi'
 import Tooltip from '~/components/Tooltip'
 import { useTheme } from '~/hooks/useTheme'
 import { formatAddress } from '~/utils'
@@ -23,15 +23,28 @@ const CopyAddressButton: React.FC<CopyAddressButtonProps> = ({
   className = '',
 }) => {
   const { isDark } = useTheme()
-  const [copied, setCopied] = useState(false)
+  const [status, setStatus] = useState<'idle' | 'copying' | 'copied' | 'failed'>('idle')
 
-  const handleClick = (e: React.MouseEvent) => {
+  useEffect(() => {
+    if (status !== 'copied') return
+    const timer = setTimeout(() => setStatus('idle'), 2000)
+    return () => clearTimeout(timer)
+  }, [status])
+
+  const handleClick = async (e: React.MouseEvent) => {
     e.preventDefault()
     e.stopPropagation()
-    navigator.clipboard.writeText(address)
-    setCopied(true)
-    setTimeout(() => setCopied(false), 2000)
+    if (status === 'copying') return
+    setStatus('copying')
+    try {
+      await navigator.clipboard.writeText(address)
+      setStatus('copied')
+    } catch {
+      setStatus('failed')
+    }
   }
+
+  const message = status === 'copied' ? 'Copied!' : status === 'failed' ? 'Could not copy address' : ''
 
   // p-1.5 + larger icons give roughly a 32px square on the icon-only
   // variant — well above the 24px tap-target floor and matched to other
@@ -43,14 +56,17 @@ const CopyAddressButton: React.FC<CopyAddressButtonProps> = ({
   }`
 
   return (
-    <Tooltip text={copied ? 'Copied!' : 'Click to copy full address'}>
-      <button onClick={handleClick} className={`${baseClasses} ${className}`} aria-label="Copy address">
+    <Tooltip text={message || 'Click to copy full address'}>
+      <button onClick={handleClick} className={`${baseClasses} ${className}`} aria-label="Copy address" aria-busy={status === 'copying'}>
         {!iconOnly && formatAddress(address, shortFirst, shortLast)}
-        {copied
+        {status === 'copied'
           ? <HiCheck className="w-3.5 h-3.5 text-green-500" />
-          : <HiClipboardCopy className="w-3.5 h-3.5" />
+          : status === 'failed'
+            ? <HiExclamationCircle className="w-3.5 h-3.5 text-red-500" />
+            : <HiClipboardCopy className="w-3.5 h-3.5" />
         }
       </button>
+      <span role="status" className="sr-only">{message}</span>
     </Tooltip>
   )
 }
