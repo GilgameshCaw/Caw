@@ -1049,7 +1049,7 @@ model CawOwnershipCurrent {
 model MarketplacePayout {
   id              Int       @id @default(autoincrement())
   seller          String
-  amount          BigInt
+  amount          Decimal   @db.Decimal(78, 0)
   status          String    @default("pending")
   queuedAt        DateTime  @default(now())
   queuedTxHash    String
@@ -1076,10 +1076,10 @@ model Network {
   lastSyncedAt       DateTime?
   lastSyncedBlock    BigInt?
   creationBlock      BigInt?
-  withdrawFeeCeiling BigInt    @default(0)
-  depositFeeCeiling  BigInt    @default(0)
-  authFeeCeiling     BigInt    @default(0)
-  mintFeeCeiling     BigInt    @default(0)
+  withdrawFeeCeiling String    @default("0")
+  depositFeeCeiling  String    @default("0")
+  authFeeCeiling     String    @default("0")
+  mintFeeCeiling     String    @default("0")
 
   @@index([ownerAddress], map: "Client_ownerAddress_idx")
 }
