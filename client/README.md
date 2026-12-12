@@ -2,17 +2,24 @@
 
 ### To start
 
-> **Warning — data loss:** `npm run prisma:reset` resets the configured database and removes existing data. Before running it, verify the database connection and ensure that the target database is intended to be reset. Back up any data you need to preserve. Do not use this command as a routine startup step for an existing database.
+> **Warning — schema changes:** `npm run dev` runs `prisma:push`, which uses `--accept-data-loss`. Verify the target database and back up any important data before starting. Schema changes may cause data loss.
 
 ```bash
 # install dependencies
 npm install
 
-# reset & push Prisma schema
-npm run prisma:reset
-
 # run everything in dev
 npm run dev
+```
+
+### Optional database reset (fresh or disposable development databases only)
+
+If you intentionally need to reset a fresh or disposable development database, run the following command after installing dependencies and before starting the application.
+
+> **Warning — data loss:** `npm run prisma:reset` resets the configured database and removes existing data. Verify the database connection before running it. Do not run this command against a database containing data you need to preserve.
+
+```bash
+npm run prisma:reset
 ```
 
 ## 🗄️ Database & Cache Setup
