@@ -2,6 +2,8 @@
 
 ### To start
 
+> **Warning — data loss:** `npm run prisma:reset` resets the configured database and removes existing data. Before running it, verify the database connection and ensure that the target database is intended to be reset. Back up any data you need to preserve. Do not use this command as a routine startup step for an existing database.
+
 ```bash
 # install dependencies
 npm install
