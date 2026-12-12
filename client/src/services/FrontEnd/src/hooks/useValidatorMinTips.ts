@@ -26,8 +26,8 @@ export function useValidatorMinTips(): {
   total: number
   isLoading: boolean
 } {
-  const getActiveInstances = useInstanceStore(s => s.getActiveInstances)
-  const instances = useMemo(() => getActiveInstances(), [getActiveInstances])
+  const peers = useInstanceStore(s => s.instances)
+  const instances = useMemo(() => peers.filter(instance => instance.active), [peers])
 
   const results = useQueries({
     queries: instances.map(inst => ({
@@ -40,15 +40,15 @@ export function useValidatorMinTips(): {
             `${inst.apiUrl}/api/validator-analytics/tip-config`,
             { signal: ctrl.signal },
           )
-          clearTimeout(t)
           if (!res.ok) throw new Error(`HTTP ${res.status}`)
           const data = (await res.json()) as TipConfigResponse
           const minWei = BigInt(data.minTipPerActionWei ?? '0')
           return { apiUrl: inst.apiUrl, minWei }
         } catch {
-          clearTimeout(t)
           // Treat unreachable / malformed as 0 (no floor imposed)
           return { apiUrl: inst.apiUrl, minWei: 0n }
+        } finally {
+          clearTimeout(t)
         }
       },
       staleTime: STALE_TIME_MS,
