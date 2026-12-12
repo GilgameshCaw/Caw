@@ -156,3 +156,26 @@ upgrade path — the vkey is immutable by design.
 > (`processActionsWithZkSigs`) cannot be exercised by anyone building locally.
 > If the version is unrecoverable, plan a redeploy with a pinned, released
 > toolchain instead.
+
+---
+
+## Circuit parity fixes and `zkProgramVKey` regeneration
+
+The SP1 / EVM validation parity hardening in `program/src/main.rs` (checked
+batch `cawonce` arithmetic, `action_count <= 256` bounds, rejection of trailing
+bytes in `packed_actions` and `packed_sigs`, and restricting ECDSA recovery `v`
+to `{27, 28}`) modifies the guest ELF.
+
+- **Next deployment:** Regenerate `zkProgramVKey` from the rebuilt guest ELF and
+  update `solidity/test/zk-fixtures/groth16-fixture.json`,
+  `solidity/scripts/deploy.js`, and `solidity/scripts/verify-etherscan.js` in
+  lockstep.
+- **Current deployment:** Because `zkProgramVKey` on the already-deployed
+  `CawActions` contract is `immutable`, the existing fixture and deployed vkey
+  constants are intentionally left unchanged by this PR.
+- **Measured reference build (path-remapped, cross-directory clean-build verified, not applied to deployed contract):**
+  - `script/build.rs` remaps the workspace root (`/caw-zk`), `CARGO_HOME` (`/cargo-home`), `RUSTUP_HOME` (`/rustup-home`), and `HOME` (`/home-dir`) via `--remap-path-prefix` so host paths are not embedded in the guest ELF (set `SP1_DOCKER=1` to opt into Docker builds).
+  - Toolchain: `sp1up -v v6.1.0` / `cargo-prove sp1 (d454975 2026-04-11T01:54:01.305546215Z)` / `rustc +succinct 1.93.0-dev`
+  - Derived `zkProgramVKey`: `0x0093f0ada4a2485e94548b3da5a4ac21eb8fc86b6891071b29757c1255a35318`
+  - Guest ELF (`sig-recovery-program`) SHA-256: `87d808959a6bcffb3075a58b39e5355af471ba2e1bd305a90a07c52f6bd26e66`
+  - Verified bit-identical across two independent checkout directories and two independent `CARGO_HOME` directories with 0 host path strings in the resulting ELF.

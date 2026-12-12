@@ -24,9 +24,9 @@ use alloc::vec::Vec;
 use alloy_sol_types::SolType;
 use k256::ecdsa::{RecoveryId, Signature, VerifyingKey};
 use sig_recovery_lib::{
-    action_batch_struct_hash, action_data_struct_hash, eip712_digest, parse_action_count,
-    parse_num_groups, unpack_action, unpack_sig_group, CircuitInputs, Keccak,
-    PublicValuesStruct,
+    action_batch_struct_hash, action_data_struct_hash, checked_batch_cawonce, eip712_digest,
+    unpack_action, unpack_sig_group, validate_action_count, validate_consumed_all,
+    validate_recovery_v, validate_sigs_header, CircuitInputs, Keccak, PublicValuesStruct,
 };
 use tiny_keccak::{Hasher, Keccak as TinyKeccak};
 
@@ -52,7 +52,8 @@ fn ecdsa_recover(digest: &[u8; 32], v: u8, r: &[u8; 32], s: &[u8; 32]) -> [u8; 2
     sig_bytes[..32].copy_from_slice(r);
     sig_bytes[32..].copy_from_slice(s);
     let signature = Signature::from_slice(&sig_bytes).expect("invalid (r,s)");
-    let recovery_id = RecoveryId::try_from(v.wrapping_sub(27)).expect("v must be 27 or 28");
+    let rec_id_byte = validate_recovery_v(v).expect("v must be 27 or 28");
+    let recovery_id = RecoveryId::try_from(rec_id_byte).expect("v must be 27 or 28");
 
     let verifying_key = VerifyingKey::recover_from_prehash(digest, &signature, recovery_id)
         .expect("ecdsa_recover failed");
@@ -81,9 +82,8 @@ pub fn main() {
     let CircuitInputs { packed_actions, packed_sigs, domain_separator } = inputs;
 
     let k = ZkKeccak;
-    let action_count = parse_action_count(&packed_actions) as usize;
-    let num_groups = parse_num_groups(&packed_sigs) as usize;
-    assert!(num_groups > 0 && num_groups <= action_count, "Bad sig group count");
+    let action_count = validate_action_count(&packed_actions).expect("invalid action count");
+    let num_groups = validate_sigs_header(&packed_sigs, action_count).expect("invalid packed_sigs");
 
     // Walk groups. For each group: figure out which action range it covers,
     // compute the group's digest (single-action vs ActionBatch), recover the
@@ -130,7 +130,7 @@ pub fn main() {
                     assert_eq!(a.sender_id, first.sender_id, "Mixed senders in batch");
                     assert_eq!(
                         a.cawonce,
-                        first.cawonce + i as u32,
+                        checked_batch_cawonce(first.cawonce, i).expect("cawonce overflow in batch"),
                         "Non-contiguous cawonces in batch"
                     );
                 }
@@ -159,6 +159,10 @@ pub fn main() {
     }
 
     assert_eq!(actions_seen, action_count, "Sigs don't cover all actions");
+    validate_consumed_all(action_pos, packed_actions.len(), "packed_actions")
+        .expect("trailing bytes in packed_actions");
+    validate_consumed_all(sig_pos, packed_sigs.len(), "packed_sigs")
+        .expect("trailing bytes in packed_sigs");
 
     // Compute the four public-input hashes.
     let packed_actions_hash = k.keccak256(&packed_actions);
