@@ -67,10 +67,13 @@ function zkDir(): string {
 
 export const DEFAULT_ZK_PROVER_TIMEOUT_MS = 20 * 60 * 1000
 export const DEFAULT_ZK_PROVER_KILL_GRACE_MS = 5000
+export const MAX_ZK_PROVER_TIMEOUT_MS = 2_147_483_647
 
 /**
  * Parse ZK_PROVER_TIMEOUT_MS safely.
  * Only positive finite integers are accepted; invalid values fall back to defaultMs.
+ * Values above Node.js setTimeout's 32-bit signed max (2_147_483_647 ms) are clamped
+ * so setTimeout never overflows to 1 ms.
  */
 export function parseZkProverTimeoutMs(
   raw: string | undefined,
@@ -81,7 +84,21 @@ export function parseZkProverTimeoutMs(
   if (!/^\d+$/.test(trimmed)) return defaultMs
   const parsed = Number(trimmed)
   if (!Number.isSafeInteger(parsed) || parsed <= 0) return defaultMs
-  return parsed
+  return Math.min(parsed, MAX_ZK_PROVER_TIMEOUT_MS)
+}
+
+/**
+ * Returns true if any process in the POSIX process group `-pid` is still alive.
+ */
+export function isProcessGroupAlive(pid: number): boolean {
+  if (process.platform === 'win32' || pid <= 0) return false
+  try {
+    process.kill(-pid, 0)
+    return true
+  } catch (err: any) {
+    if (err?.code === 'EPERM') return true
+    return false
+  }
 }
 
 export interface ProveBatchOptions {
@@ -130,11 +147,11 @@ export async function proveBatch(
   const spawnFn = opts.spawnImpl ?? spawn
   const timeoutMs =
     opts.timeoutMs !== undefined && Number.isFinite(opts.timeoutMs) && opts.timeoutMs > 0
-      ? opts.timeoutMs
+      ? Math.min(opts.timeoutMs, MAX_ZK_PROVER_TIMEOUT_MS)
       : parseZkProverTimeoutMs(process.env.ZK_PROVER_TIMEOUT_MS)
   const killGraceMs =
     opts.killGraceMs !== undefined && Number.isFinite(opts.killGraceMs) && opts.killGraceMs > 0
-      ? opts.killGraceMs
+      ? Math.min(opts.killGraceMs, MAX_ZK_PROVER_TIMEOUT_MS)
       : DEFAULT_ZK_PROVER_KILL_GRACE_MS
 
   const tmp = await fs.promises.mkdtemp(path.join(baseDir, 'caw-zk-'))
@@ -167,6 +184,11 @@ export async function proveBatch(
         },
       )
 
+      const onParentExit = () => {
+        terminateProcessTree(child, 'SIGTERM')
+      }
+      process.once('exit', onParentExit)
+
       const clearAllTimers = () => {
         clearTimeout(timeoutTimer)
         if (killGraceTimer !== undefined) {
@@ -183,6 +205,7 @@ export async function proveBatch(
         if (settled) return
         settled = true
         clearAllTimers()
+        process.off('exit', onParentExit)
         if (err) reject(err)
         else resolve()
       }
@@ -206,6 +229,16 @@ export async function proveBatch(
       child.on('error', (err) => finish(err))
       child.on('exit', (code, signal) => {
         if (timedOut) {
+          if (
+            process.platform !== 'win32' &&
+            typeof child.pid === 'number' &&
+            child.pid > 0 &&
+            isProcessGroupAlive(child.pid)
+          ) {
+            // Parent exited on SIGTERM, but descendants in the process group
+            // are still alive; keep killGraceTimer running so SIGKILL escalates.
+            return
+          }
           finish(new Error(`prove-batch timed out after ${timeoutMs}ms`))
         } else if (code === 0) {
           finish()

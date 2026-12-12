@@ -6,6 +6,7 @@ import * as os from 'os'
 import * as path from 'path'
 import {
   DEFAULT_ZK_PROVER_TIMEOUT_MS,
+  MAX_ZK_PROVER_TIMEOUT_MS,
   parseZkProverTimeoutMs,
   proveBatch,
   type ProveBatchInput,
@@ -330,5 +331,113 @@ describe('ValidatorService zkProver (ZK-4)', () => {
     expect(caught).to.not.equal(null)
     expect(caught!.message).to.include('timed out')
     expect(await listRemainingTempDirs(tmpBaseDir)).to.deep.equal([])
+  })
+
+  it('(g) parseZkProverTimeoutMs clamps values above MAX_ZK_PROVER_TIMEOUT_MS to 2_147_483_647', () => {
+    expect(parseZkProverTimeoutMs(String(MAX_ZK_PROVER_TIMEOUT_MS))).to.equal(MAX_ZK_PROVER_TIMEOUT_MS)
+    expect(parseZkProverTimeoutMs(String(MAX_ZK_PROVER_TIMEOUT_MS + 1))).to.equal(MAX_ZK_PROVER_TIMEOUT_MS)
+    expect(parseZkProverTimeoutMs('999999999999')).to.equal(MAX_ZK_PROVER_TIMEOUT_MS)
+  })
+
+  it('(h) surviving grandchild ignoring SIGTERM is escalated to SIGKILL even after parent exits immediately on SIGTERM', async () => {
+    const pidFile = path.join(tmpBaseDir, 'surviving-grandchild.pid')
+
+    const parentScript = `
+      const { spawn } = require('child_process');
+      const fs = require('fs');
+      const grand = spawn(
+        process.execPath,
+        ['-e', "process.on('SIGTERM', () => {}); setInterval(() => {}, 1000);"],
+        { stdio: 'ignore' }
+      );
+      fs.writeFileSync(${JSON.stringify(pidFile)}, String(grand.pid));
+      process.on('SIGTERM', () => process.exit(0));
+      setInterval(() => {}, 1000);
+    `
+
+    const spawnWrapper = ((_cmd: string, _args: readonly string[], options: any) => {
+      return realSpawn(process.execPath, ['-e', parentScript], {
+        detached: options?.detached,
+        stdio: 'ignore',
+      })
+    }) as any
+
+    let caught: Error | null = null
+    try {
+      await proveBatch(SAMPLE_INPUT, {
+        spawnImpl: spawnWrapper,
+        tmpBaseDir,
+        timeoutMs: 300,
+        killGraceMs: 150,
+      })
+    } catch (err: any) {
+      caught = err
+    }
+
+    expect(caught).to.not.equal(null)
+    expect(caught!.message).to.include('timed out')
+
+    const grandchildPid = Number(fs.readFileSync(pidFile, 'utf8').trim())
+    expect(grandchildPid).to.be.greaterThan(0)
+
+    let dead = false
+    for (let i = 0; i < 20; i++) {
+      try {
+        process.kill(grandchildPid, 0)
+        await new Promise(r => setTimeout(r, 25))
+      } catch (err: any) {
+        if (err?.code === 'ESRCH') {
+          dead = true
+          break
+        }
+      }
+    }
+    expect(dead).to.equal(true)
+    expect(await listRemainingTempDirs(tmpBaseDir)).to.deep.equal([])
+  })
+
+  it('(i) does not leak process exit listeners across normal, error, and timeout runs', async () => {
+    const before = process.listenerCount('exit')
+
+    // 1. Normal
+    const okSpawn = ((_cmd: string, args: readonly string[]) => {
+      const child = new EventEmitter() as any
+      child.kill = () => true
+      const outPath = extractOutputPath(args)
+      setImmediate(() => {
+        fs.writeFileSync(outPath, JSON.stringify(SAMPLE_OUTPUT))
+        child.emit('exit', 0, null)
+      })
+      return child
+    }) as any
+    await proveBatch(SAMPLE_INPUT, { spawnImpl: okSpawn, tmpBaseDir, timeoutMs: 5000 })
+    expect(process.listenerCount('exit')).to.equal(before)
+
+    // 2. Error
+    const errSpawn = (() => {
+      const child = new EventEmitter() as any
+      child.kill = () => true
+      setImmediate(() => child.emit('exit', 1, null))
+      return child
+    }) as any
+    try {
+      await proveBatch(SAMPLE_INPUT, { spawnImpl: errSpawn, tmpBaseDir, timeoutMs: 5000 })
+    } catch {
+      // expected
+    }
+    expect(process.listenerCount('exit')).to.equal(before)
+
+    // 3. Timeout
+    const hangSpawn = (() => {
+      const child = new EventEmitter() as any
+      child.kill = () => true
+      return child
+    }) as any
+    try {
+      await proveBatch(SAMPLE_INPUT, { spawnImpl: hangSpawn, tmpBaseDir, timeoutMs: 20, killGraceMs: 20 })
+    } catch {
+      // expected
+    }
+    expect(process.listenerCount('exit')).to.equal(before)
   })
 })
