@@ -1,4 +1,4 @@
-import { useEffect, useRef } from 'react'
+import { useEffect } from 'react'
 import { useActiveToken } from '~/store/tokenDataStore'
 import { useAuthStore } from '~/store/authStore'
 import { useBalanceChangeStore } from '~/store/balanceChangeStore'
@@ -47,38 +47,32 @@ export function useIncomingBalanceWatcher() {
   const activeToken = useActiveToken()
   const tokenId = activeToken?.tokenId
   const isAuthorized = useAuthStore(s => tokenId ? s.isTokenAuthorized(tokenId) : false)
-  const intervalRef = useRef<ReturnType<typeof setInterval> | null>(null)
-  const lastSeenIdRef = useRef<number | null>(null)
-  const seededRef = useRef(false)
-  const cancelledRef = useRef(false)
 
   useEffect(() => {
     if (!tokenId || !isAuthorized) return
 
-    cancelledRef.current = false
-    // Reset cursor when the token changes — different user, different history.
-    lastSeenIdRef.current = null
-    seededRef.current = false
+    let interval: ReturnType<typeof setInterval> | undefined
+    let lastSeenId: number | null = null
+    let cancelled = false
 
     const poll = async () => {
-      if (cancelledRef.current) return
+      if (cancelled) return
       try {
         const data = await apiFetch<{ notifications: NotificationLite[] }>(
           `/api/notifications?userId=${tokenId}&limit=20`
         )
-        if (cancelledRef.current) return
+        if (cancelled) return
         const notifications = data?.notifications || []
 
         // First poll: seed the cursor without firing toasts. Anything past
         // this point that arrives is "new during this session" and gets
         // toasted.
-        if (!seededRef.current) {
-          lastSeenIdRef.current = notifications[0]?.id ?? 0
-          seededRef.current = true
+        if (lastSeenId === null) {
+          lastSeenId = notifications[0]?.id ?? 0
           return
         }
 
-        const cursor = lastSeenIdRef.current ?? 0
+        const cursor = lastSeenId
         // Notifications come back desc by createdAt — walk them, fire on
         // any with id > cursor, then advance cursor to the max id seen.
         let newMax = cursor
@@ -110,20 +104,20 @@ export function useIncomingBalanceWatcher() {
           }
         }
 
-        lastSeenIdRef.current = newMax
+        lastSeenId = newMax
       } catch {
         // Silently fail — balance toasts are non-critical
       }
     }
 
     const start = () => {
-      if (intervalRef.current) return
-      intervalRef.current = setInterval(poll, POLL_INTERVAL_MS)
+      if (interval) return
+      interval = setInterval(poll, POLL_INTERVAL_MS)
     }
     const stop = () => {
-      if (intervalRef.current) {
-        clearInterval(intervalRef.current)
-        intervalRef.current = null
+      if (interval) {
+        clearInterval(interval)
+        interval = undefined
       }
     }
 
@@ -141,7 +135,7 @@ export function useIncomingBalanceWatcher() {
     document.addEventListener('visibilitychange', onVisibilityChange)
 
     return () => {
-      cancelledRef.current = true
+      cancelled = true
       stop()
       document.removeEventListener('visibilitychange', onVisibilityChange)
     }
