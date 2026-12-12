@@ -1,7 +1,7 @@
 import { getUserAvatar, getDefaultAvatarForUser } from "~/utils/defaultAvatar"
 import Avatar from "~/components/Avatar"
 import { ThumbtackIcon } from "~/components/icons/ThumbtackIcon"
-import { getJSON, setJSON } from "~/utils/safeStorage"
+import { getJSON, getJSONArray, setJSON } from "~/utils/safeStorage"
 // src/components/FeedItem.tsx - UPDATED FOR CONSISTENCY
 import React, { useState, useRef, useEffect } from 'react'
 import { useQueryClient } from '@tanstack/react-query'
@@ -1093,7 +1093,7 @@ const FeedItem: React.FC<{ item: CawItem; isMainPost?: boolean; isReply?: boolea
           // Don't save yet - will save when modal closes
         } else {
           // No modal needed, save immediately
-          const hiddenPosts = getJSON<string[]>('hiddenPosts', [])
+          const hiddenPosts = getJSONArray<string>('hiddenPosts')
           hiddenPosts.push(useItem.id)
           setJSON('hiddenPosts', [...new Set(hiddenPosts)])
           window.dispatchEvent(new CustomEvent('mutePreferencesChanged'))
@@ -1105,7 +1105,7 @@ const FeedItem: React.FC<{ item: CawItem; isMainPost?: boolean; isReply?: boolea
           setMuteConfirmAction('mute-account')
           setShowMuteConfirmModal(true)
         } else {
-          const mutedAccounts = getJSON<number[]>('mutedAccounts', [])
+          const mutedAccounts = getJSONArray<number>('mutedAccounts')
           mutedAccounts.push(useItem.user.tokenId)
           setJSON('mutedAccounts', [...new Set(mutedAccounts)])
           window.dispatchEvent(new CustomEvent('mutePreferencesChanged'))
@@ -2382,9 +2382,9 @@ const FeedItem: React.FC<{ item: CawItem; isMainPost?: boolean; isReply?: boolea
         isOpen={showMuteWordsModal}
         onClose={() => setShowMuteWordsModal(false)}
         postContent={useItem.content}
-        existingMutedWords={getJSON<string[]>('mutedWords', [])}
+        existingMutedWords={getJSONArray<string>('mutedWords')}
         onMute={(words) => {
-          const mutedWords = getJSON<string[]>('mutedWords', [])
+          const mutedWords = getJSONArray<string>('mutedWords')
           mutedWords.push(...words)
           setJSON('mutedWords', [...new Set(mutedWords)])
           window.dispatchEvent(new CustomEvent('mutePreferencesChanged'))
@@ -2406,7 +2406,7 @@ const FeedItem: React.FC<{ item: CawItem; isMainPost?: boolean; isReply?: boolea
           switch (muteConfirmAction) {
             case 'hide-post': {
               // Use useItem.id (the original post) - for recaws this hides the original, which also hides all recaws
-              const hiddenPosts = getJSON<string[]>('hiddenPosts', [])
+              const hiddenPosts = getJSONArray<string>('hiddenPosts')
               hiddenPosts.push(useItem.id)
               setJSON('hiddenPosts', [...new Set(hiddenPosts)])
               window.dispatchEvent(new CustomEvent('mutePreferencesChanged'))
@@ -2424,7 +2424,7 @@ const FeedItem: React.FC<{ item: CawItem; isMainPost?: boolean; isReply?: boolea
               break
             }
             case 'mute-account': {
-              const mutedAccounts = getJSON<number[]>('mutedAccounts', [])
+              const mutedAccounts = getJSONArray<number>('mutedAccounts')
               mutedAccounts.push(useItem.user.tokenId)
               setJSON('mutedAccounts', [...new Set(mutedAccounts)])
               window.dispatchEvent(new CustomEvent('mutePreferencesChanged'))

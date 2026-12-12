@@ -19,6 +19,12 @@ export function getJSON<T>(key: string, defaultValue: T): T {
   }
 }
 
+/** Read a stored list, treating non-array JSON as an empty list. */
+export function getJSONArray<T>(key: string): T[] {
+  const value = getJSON<unknown>(key, null)
+  return Array.isArray(value) ? value : []
+}
+
 /** Write a JSON value to localStorage. Silently swallows quota / disabled-storage
  *  errors — callers that need to know about failure should write directly. */
 export function setJSON(key: string, value: unknown): void {
