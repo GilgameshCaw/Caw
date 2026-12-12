@@ -1,4 +1,11 @@
 {
+  "schedule_picker.date": "Select date",
+  "schedule_picker.previous_month": "Previous month",
+  "schedule_picker.next_month": "Next month",
+  "schedule_picker.clear": "Clear",
+  "schedule_picker.today": "Today",
+  "schedule_picker.hour": "Hour",
+  "schedule_picker.minute": "Minute",
   "_meta": {
     "name": "English",
     "code": "en"

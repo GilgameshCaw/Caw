@@ -1,4 +1,11 @@
 {
+  "schedule_picker.date": "日付を選択",
+  "schedule_picker.previous_month": "前の月",
+  "schedule_picker.next_month": "次の月",
+  "schedule_picker.clear": "クリア",
+  "schedule_picker.today": "今日",
+  "schedule_picker.hour": "時",
+  "schedule_picker.minute": "分",
   "_meta": {
     "name": "Japanese",
     "native": "日本語",

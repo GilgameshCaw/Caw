@@ -1,4 +1,11 @@
 {
+  "schedule_picker.date": "Seleccionar fecha",
+  "schedule_picker.previous_month": "Mes anterior",
+  "schedule_picker.next_month": "Mes siguiente",
+  "schedule_picker.clear": "Borrar",
+  "schedule_picker.today": "Hoy",
+  "schedule_picker.hour": "Hora",
+  "schedule_picker.minute": "Minuto",
   "_meta": {
     "name": "Spanish",
     "native": "Español",
