@@ -7,6 +7,7 @@ import { Service } from '../../Service'
 import { prisma } from '../../prismaClient'
 import { CAW_NAME_MARKETPLACE_ADDRESS, CAW_NAMES_ADDRESS } from '../../abi/addresses'
 import { createNotificationWithGroup } from '../NotificationService'
+import { formatWeiAmount, sumPayoutAmounts } from './payoutAmount'
 
 const Config = z.object({
   l1RpcUrl:            z.string().optional(),
@@ -798,7 +799,7 @@ export const marketplaceIndexerService: Service = {
           for (const event of payoutsQueued) {
             const ev = event as ethers.EventLog
             const seller = String(ev.args[0]).toLowerCase()
-            const amount = BigInt(ev.args[1].toString())
+            const amount = formatWeiAmount(ev.args[1])
             try {
               // Idempotency: MarketplaceIndexer holds the checkpoint and
               // re-scans the WHOLE 2000-block range whenever ANY handler
@@ -848,7 +849,7 @@ export const marketplaceIndexerService: Service = {
                 where: { seller, status: 'pending' },
               })
 
-              const pendingSum = pendingRows.reduce((acc, r) => acc + r.amount, 0n)
+              const pendingSum = sumPayoutAmounts(pendingRows)
               if (pendingSum !== amount) {
                 console.warn(
                   `[MarketplaceIndexer] PayoutWithdrawn amount mismatch for seller=${seller.slice(0, 10)}...: ` +

@@ -220,10 +220,10 @@ async function syncNetwork(networkId: number): Promise<boolean> {
         depositFee: network.depositFee.toString(),
         withdrawFee: network.withdrawFee.toString(),
         authFee: network.authFee.toString(),
-        withdrawFeeCeiling: BigInt(network.withdrawFeeCeiling?.toString() || '0'),
-        depositFeeCeiling:  BigInt(network.depositFeeCeiling?.toString()  || '0'),
-        authFeeCeiling:     BigInt(network.authFeeCeiling?.toString()     || '0'),
-        mintFeeCeiling:     BigInt(network.mintFeeCeiling?.toString()     || '0'),
+        withdrawFeeCeiling: BigInt(network.withdrawFeeCeiling?.toString() || '0').toString(),
+        depositFeeCeiling:  BigInt(network.depositFeeCeiling?.toString()  || '0').toString(),
+        authFeeCeiling:     BigInt(network.authFeeCeiling?.toString()     || '0').toString(),
+        mintFeeCeiling:     BigInt(network.mintFeeCeiling?.toString()     || '0').toString(),
         lastSyncedAt: new Date(),
         lastSyncedBlock: BigInt(currentBlock),
       },
@@ -235,10 +235,10 @@ async function syncNetwork(networkId: number): Promise<boolean> {
         depositFee: network.depositFee.toString(),
         withdrawFee: network.withdrawFee.toString(),
         authFee: network.authFee.toString(),
-        withdrawFeeCeiling: BigInt(network.withdrawFeeCeiling?.toString() || '0'),
-        depositFeeCeiling:  BigInt(network.depositFeeCeiling?.toString()  || '0'),
-        authFeeCeiling:     BigInt(network.authFeeCeiling?.toString()     || '0'),
-        mintFeeCeiling:     BigInt(network.mintFeeCeiling?.toString()     || '0'),
+        withdrawFeeCeiling: BigInt(network.withdrawFeeCeiling?.toString() || '0').toString(),
+        depositFeeCeiling:  BigInt(network.depositFeeCeiling?.toString()  || '0').toString(),
+        authFeeCeiling:     BigInt(network.authFeeCeiling?.toString()     || '0').toString(),
+        mintFeeCeiling:     BigInt(network.mintFeeCeiling?.toString()     || '0').toString(),
         creationBlock:      network.creationBlock ? BigInt(network.creationBlock.toString()) : null,
         lastSyncedAt: new Date(),
         lastSyncedBlock: BigInt(currentBlock),
@@ -1115,10 +1115,10 @@ async function handleNetworkCreated(args: any, txHash: string): Promise<void> {
         depositFee:        BigInt(n.depositFee?.toString() || '0').toString(),
         withdrawFee:       BigInt(n.withdrawFee?.toString()|| '0').toString(),
         authFee:           BigInt(n.authFee?.toString()    || '0').toString(),
-        withdrawFeeCeiling: BigInt(n.withdrawFeeCeiling?.toString() || '0'),
-        depositFeeCeiling:  BigInt(n.depositFeeCeiling?.toString()  || '0'),
-        authFeeCeiling:     BigInt(n.authFeeCeiling?.toString()     || '0'),
-        mintFeeCeiling:     BigInt(n.mintFeeCeiling?.toString()     || '0'),
+        withdrawFeeCeiling: BigInt(n.withdrawFeeCeiling?.toString() || '0').toString(),
+        depositFeeCeiling:  BigInt(n.depositFeeCeiling?.toString()  || '0').toString(),
+        authFeeCeiling:     BigInt(n.authFeeCeiling?.toString()     || '0').toString(),
+        mintFeeCeiling:     BigInt(n.mintFeeCeiling?.toString()     || '0').toString(),
         creationBlock:      n.creationBlock ? BigInt(n.creationBlock.toString()) : undefined,
         lastSyncedAt: new Date(),
       },
@@ -1130,10 +1130,10 @@ async function handleNetworkCreated(args: any, txHash: string): Promise<void> {
         depositFee:        BigInt(n.depositFee?.toString() || '0').toString(),
         withdrawFee:       BigInt(n.withdrawFee?.toString()|| '0').toString(),
         authFee:           BigInt(n.authFee?.toString()    || '0').toString(),
-        withdrawFeeCeiling: BigInt(n.withdrawFeeCeiling?.toString() || '0'),
-        depositFeeCeiling:  BigInt(n.depositFeeCeiling?.toString()  || '0'),
-        authFeeCeiling:     BigInt(n.authFeeCeiling?.toString()     || '0'),
-        mintFeeCeiling:     BigInt(n.mintFeeCeiling?.toString()     || '0'),
+        withdrawFeeCeiling: BigInt(n.withdrawFeeCeiling?.toString() || '0').toString(),
+        depositFeeCeiling:  BigInt(n.depositFeeCeiling?.toString()  || '0').toString(),
+        authFeeCeiling:     BigInt(n.authFeeCeiling?.toString()     || '0').toString(),
+        mintFeeCeiling:     BigInt(n.mintFeeCeiling?.toString()     || '0').toString(),
         creationBlock:      n.creationBlock ? BigInt(n.creationBlock.toString()) : null,
         lastSyncedAt: new Date(),
       },
@@ -1177,8 +1177,8 @@ async function handleFeeCeilingLowered(
   ceilingColumn: 'withdrawFeeCeiling' | 'depositFeeCeiling' | 'authFeeCeiling' | 'mintFeeCeiling',
 ): Promise<void> {
   const networkId  = Number(args.networkId)
-  const newCeiling = BigInt(args.newCeiling?.toString() || '0')
-  const oldCeiling = BigInt(args.oldCeiling?.toString() || '0')
+  const newCeiling = BigInt(args.newCeiling?.toString() || '0').toString()
+  const oldCeiling = BigInt(args.oldCeiling?.toString() || '0').toString()
 
   try {
     await prisma.network.update({
