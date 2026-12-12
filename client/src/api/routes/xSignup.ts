@@ -26,14 +26,14 @@ import Redis from 'ioredis'
 import { prisma } from '../../prismaClient'
 import {
   buildAuthUrl,
-  closePagePostMessage as renderClosePage,
   envOrThrow,
   exchangeCodeForUser,
   generatePkce,
   isSponsoredQualified,
   newState,
   putState,
-  redirectPageWithResult as renderRedirectPage,
+  sendOAuthClosePage,
+  sendOAuthRedirectPage,
   takeState,
   validateRedirectUri as coreValidateRedirectUri,
   validateReturnTo,
@@ -59,9 +59,6 @@ const QUALIFIED_PREFIX  = 'sponsor:xqualified:'
 const QUALIFIED_TTL_SEC = 15 * 60
 
 const validateRedirectUri = (raw: unknown) => coreValidateRedirectUri(raw, CALLBACK_PATH)
-const closePage = (payload: Record<string, any>) => renderClosePage(payload, STORAGE_KEY)
-const redirectPage = (payload: Record<string, any>, returnTo: string) =>
-  renderRedirectPage(payload, returnTo, STORAGE_KEY)
 
 /**
  * Issue a single-use X-qualified token bound to an xUserId. Stored in Redis so
@@ -152,16 +149,18 @@ router.get('/x/signup-callback', async (req, res) => {
 
   let returnTo: string | null = null
   const respond = (payload: Record<string, any>) =>
-    res.send(returnTo ? redirectPage(payload, returnTo) : closePage(payload))
+    returnTo
+      ? sendOAuthRedirectPage(res, payload, returnTo, STORAGE_KEY)
+      : sendOAuthClosePage(res, payload, STORAGE_KEY)
 
-  if (error) return res.send(closePage({ ok: false, error: 'cancelled' }))
-  if (!code || !state) return res.send(closePage({ ok: false, error: 'missing_code' }))
+  if (error) return sendOAuthClosePage(res, { ok: false, error: 'cancelled' }, STORAGE_KEY)
+  if (!code || !state) return sendOAuthClosePage(res, { ok: false, error: 'missing_code' }, STORAGE_KEY)
 
   try {
     const parsed = await takeState<{ codeVerifier: string; redirectUri: string; returnTo?: string | null }>(
       STATE_PREFIX, state,
     )
-    if (!parsed) return res.send(closePage({ ok: false, error: 'invalid_state' }))
+    if (!parsed) return sendOAuthClosePage(res, { ok: false, error: 'invalid_state' }, STORAGE_KEY)
     returnTo = parsed.returnTo || null
 
     let xProfile

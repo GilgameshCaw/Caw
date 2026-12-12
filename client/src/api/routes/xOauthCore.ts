@@ -14,6 +14,7 @@
  * job, because the two flows differ on exactly those axes.
  */
 import crypto from 'crypto'
+import type { Response } from 'express'
 import Redis from 'ioredis'
 
 const redis = process.env.REDIS_URL
@@ -249,16 +250,32 @@ export function validateReturnTo(raw: unknown, allowedOrigin: string | null): st
 }
 
 /**
+ * Generate a 128-bit cryptographic nonce (base64) for per-response CSP.
+ */
+export function generateCspNonce(): string {
+  return crypto.randomBytes(16).toString('base64')
+}
+
+/**
+ * Build a strict per-response Content-Security-Policy for OAuth callback HTML
+ * pages, overriding the global static-hash policy with a per-request nonce.
+ */
+export function buildOAuthCallbackCsp(nonce: string): string {
+  return `default-src 'none'; script-src 'nonce-${nonce}'; style-src 'nonce-${nonce}'; base-uri 'none'; frame-ancestors 'none'`
+}
+
+/**
  * Popup close-page: writes the result envelope to localStorage under
  * `storageKey` (the FE listens for a storage event on that key), then closes
  * the window. Each flow passes its own key so signup + link signals don't
  * collide.
  */
-export function closePagePostMessage(payload: Record<string, any>, storageKey: string): string {
+export function closePagePostMessage(payload: Record<string, any>, storageKey: string, nonce?: string): string {
   const json = JSON.stringify(payload).replace(/</g, '\\u003c')
   const keyJs = JSON.stringify(storageKey).replace(/</g, '\\u003c')
+  const scriptOpen = nonce ? `<script nonce="${nonce}">` : '<script>'
   return `<!doctype html><meta charset="utf-8"><title>X verification</title>
-<script>
+${scriptOpen}
 (function () {
   try {
     var envelope = { source: 'caw-xverify', payload: ${json}, at: Date.now() };
@@ -274,14 +291,16 @@ export function closePagePostMessage(payload: Record<string, any>, storageKey: s
  * Mobile redirect variant: writes the result to localStorage (same key the
  * popup flow uses), then top-level navigates back to returnTo.
  */
-export function redirectPageWithResult(payload: Record<string, any>, returnTo: string, storageKey: string): string {
+export function redirectPageWithResult(payload: Record<string, any>, returnTo: string, storageKey: string, nonce?: string): string {
   const json     = JSON.stringify(payload).replace(/</g, '\\u003c')
   const returnJs = JSON.stringify(returnTo).replace(/</g, '\\u003c')
   const keyJs    = JSON.stringify(storageKey).replace(/</g, '\\u003c')
+  const styleOpen  = nonce ? `<style nonce="${nonce}">` : '<style>'
+  const scriptOpen = nonce ? `<script nonce="${nonce}">` : '<script>'
   return `<!doctype html><meta charset="utf-8"><title>Returning to CAW…</title>
-<style>body{font:14px system-ui;display:flex;align-items:center;justify-content:center;height:100vh;margin:0;background:#000;color:#fff}</style>
+${styleOpen}body{font:14px system-ui;display:flex;align-items:center;justify-content:center;height:100vh;margin:0;background:#000;color:#fff}</style>
 <div>Returning to CAW…</div>
-<script>
+${scriptOpen}
 (function () {
   try {
     var envelope = { source: 'caw-xverify', payload: ${json}, at: Date.now() };
@@ -294,4 +313,31 @@ export function redirectPageWithResult(payload: Record<string, any>, returnTo: s
   }
 })();
 </script>`
+}
+
+/**
+ * Send an OAuth callback HTML response with a fresh per-response CSP nonce and
+ * no-store caching headers so the header nonce and inline tag nonces cannot
+ * diverge.
+ */
+export function sendOAuthCallbackHtml(res: Response, renderHtml: (nonce: string) => string): Response {
+  const nonce = generateCspNonce()
+  res.setHeader('Content-Security-Policy', buildOAuthCallbackCsp(nonce))
+  res.setHeader('Cache-Control', 'no-store')
+  res.setHeader('Pragma', 'no-cache')
+  res.setHeader('Content-Type', 'text/html; charset=utf-8')
+  return res.send(renderHtml(nonce))
+}
+
+export function sendOAuthClosePage(res: Response, payload: Record<string, any>, storageKey: string): Response {
+  return sendOAuthCallbackHtml(res, (nonce) => closePagePostMessage(payload, storageKey, nonce))
+}
+
+export function sendOAuthRedirectPage(
+  res: Response,
+  payload: Record<string, any>,
+  returnTo: string,
+  storageKey: string,
+): Response {
+  return sendOAuthCallbackHtml(res, (nonce) => redirectPageWithResult(payload, returnTo, storageKey, nonce))
 }

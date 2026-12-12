@@ -4,13 +4,13 @@ import { requireAuth } from '../middleware/auth'
 import {
   bucketFollowers,
   buildAuthUrl,
-  closePagePostMessage as renderClosePage,
   envOrThrow,
   exchangeCodeForUser,
   generatePkce,
   newState,
   putState,
-  redirectPageWithResult as renderRedirectPage,
+  sendOAuthClosePage,
+  sendOAuthRedirectPage,
   takeState,
   validateRedirectUri as coreValidateRedirectUri,
   validateReturnTo,
@@ -25,12 +25,8 @@ const STATE_PREFIX  = 'caw:xverify:state:'
 const STORAGE_KEY   = 'caw:xverify:result'
 const CALLBACK_PATH = '/api/verify/x/callback'
 
-// Thin wrappers so existing callsites stay terse and the close-pages bind the
-// link-flow storage key.
+// Thin wrapper so existing callsites stay terse.
 const validateRedirectUri = (raw: unknown) => coreValidateRedirectUri(raw, CALLBACK_PATH)
-const closePagePostMessage = (payload: Record<string, any>) => renderClosePage(payload, STORAGE_KEY)
-const redirectPageWithResult = (payload: Record<string, any>, returnTo: string) =>
-  renderRedirectPage(payload, returnTo, STORAGE_KEY)
 
 /**
  * POST /api/verify/x/start-popup
@@ -127,19 +123,19 @@ router.get('/x/callback', async (req, res) => {
   // happy path always knows the returnTo, so this only matters for
   // adversarial inputs.
   if (error) {
-    return res.send(closePagePostMessage({ ok: false, error: 'cancelled' }))
+    return sendOAuthClosePage(res, { ok: false, error: 'cancelled' }, STORAGE_KEY)
   }
   if (!code || !state) {
-    return res.send(closePagePostMessage({ ok: false, error: 'missing_code' }))
+    return sendOAuthClosePage(res, { ok: false, error: 'missing_code' }, STORAGE_KEY)
   }
 
   // Resolve returnTo BEFORE the try-block so we can use it in catches and
   // post-state-lookup errors. Only set after the state is read.
   let returnTo: string | null = null
   const respond = (payload: Record<string, any>) => {
-    return res.send(returnTo
-      ? redirectPageWithResult(payload, returnTo)
-      : closePagePostMessage(payload))
+    return returnTo
+      ? sendOAuthRedirectPage(res, payload, returnTo, STORAGE_KEY)
+      : sendOAuthClosePage(res, payload, STORAGE_KEY)
   }
 
   try {
@@ -151,7 +147,7 @@ router.get('/x/callback', async (req, res) => {
       returnTo?:    string | null
     }>(STATE_PREFIX, state)
     if (!parsed) {
-      return res.send(closePagePostMessage({ ok: false, error: 'invalid_state' }))
+      return sendOAuthClosePage(res, { ok: false, error: 'invalid_state' }, STORAGE_KEY)
     }
     const { tokenId, address, codeVerifier, redirectUri } = parsed
     returnTo = parsed.returnTo || null

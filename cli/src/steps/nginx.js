@@ -426,7 +426,47 @@ const NGINX_PATCHES = [
     ),
     isApplied: (s) => s.includes('limit_req zone=caw_general'),
   },
+  {
+    name: 'explicitly set non-CSP security headers on /api/ so Express owns API CSP',
+    pattern: /location \/api\/ \{([^}]*)\}/,
+    isApplied: (s) => {
+      const m = s.match(/location \/api\/ \{([^}]*)\}/)
+      return Boolean(m && m[1].includes('add_header '))
+    },
+    apply: (s) => s.replace(
+      /location \/api\/ \{([^}]*)\}/,
+      (_, body) => `location /api/ {${body.replace(/\s*$/, '')}
+        # Express owns Content-Security-Policy for /api/ routes (including
+        # per-request nonce CSP on OAuth callbacks). Re-stating the non-CSP
+        # security headers here prevents nginx from inheriting and appending
+        # the server-level static Content-Security-Policy as a second header.
+        add_header Strict-Transport-Security "max-age=31536000; includeSubDomains; preload" always;
+        add_header X-Content-Type-Options "nosniff" always;
+        add_header X-Frame-Options "DENY" always;
+        add_header Referrer-Policy "strict-origin-when-cross-origin" always;
+        add_header Permissions-Policy "geolocation=(), microphone=(), camera=()" always;
+    }`,
+    ),
+  },
 ]
+
+/**
+ * Pure helper that applies all pending NGINX_PATCHES to a rendered config text.
+ */
+export function applyNginxPatches(configText, { onMissingAnchor } = {}) {
+  let patched = configText
+  const applied = []
+  for (const p of NGINX_PATCHES) {
+    if (p.isApplied(patched)) continue
+    if (!p.pattern.test(patched)) {
+      if (onMissingAnchor) onMissingAnchor(p.name)
+      continue
+    }
+    patched = p.apply(patched)
+    applied.push(p.name)
+  }
+  return { patched, applied }
+}
 
 
 export function patchMainNginxConfig(installDir) {
@@ -474,20 +514,14 @@ export function patchMainNginxConfig(installDir) {
   }
 
   // Apply each patch only if its target state isn't already present.
-  let patched = original
-  const applied = []
-  for (const p of NGINX_PATCHES) {
-    if (p.isApplied(patched)) continue
-    if (!p.pattern.test(patched)) {
+  const { patched, applied } = applyNginxPatches(original, {
+    onMissingAnchor: (name) => {
       // Pattern doesn't match — likely an operator-customized config or
       // a future template change we don't know how to update. Log and
       // skip rather than risk a half-edit.
-      console.log(warn(`  Nginx patch "${p.name}" couldn't locate its anchor — skipping. Edit ${sitesAvailable} by hand or re-run 'caw install'.`))
-      continue
-    }
-    patched = p.apply(patched)
-    applied.push(p.name)
-  }
+      console.log(warn(`  Nginx patch "${name}" couldn't locate its anchor — skipping. Edit ${sitesAvailable} by hand or re-run 'caw install'.`))
+    },
+  })
 
   if (patched === original) {
     return { status: 'unchanged', domain, sitesAvailable }
@@ -608,7 +642,7 @@ export const CSP_POLICY = [
   "object-src 'none'",
 ].join('; ')
 
-function renderNginxConf({ domain, apiPort, frontendDist, uploadsDir, tls, nginxSupportsHttp2Directive }) {
+export function renderNginxConf({ domain, apiPort, frontendDist, uploadsDir, tls, nginxSupportsHttp2Directive }) {
   // The built frontend is a SPA — every unknown path falls through to
   // index.html so React Router handles the route. /api and /socket.io go to
   // the Node server. Static assets in /assets/ get long cache headers.
@@ -656,6 +690,15 @@ function renderNginxConf({ domain, apiPort, frontendDist, uploadsDir, tls, nginx
         proxy_set_header X-Forwarded-For \$proxy_add_x_forwarded_for;
         proxy_set_header X-Forwarded-Proto \$scheme;
         proxy_read_timeout 300s;
+        # Express owns Content-Security-Policy for /api/ routes (including
+        # per-request nonce CSP on OAuth callbacks). Re-stating the non-CSP
+        # security headers here prevents nginx from inheriting and appending
+        # the server-level static Content-Security-Policy as a second header.
+        add_header Strict-Transport-Security "max-age=31536000; includeSubDomains; preload" always;
+        add_header X-Content-Type-Options "nosniff" always;
+        add_header X-Frame-Options "DENY" always;
+        add_header Referrer-Policy "strict-origin-when-cross-origin" always;
+        add_header Permissions-Policy "geolocation=(), microphone=(), camera=()" always;
     }
 
     location /socket.io/ {
