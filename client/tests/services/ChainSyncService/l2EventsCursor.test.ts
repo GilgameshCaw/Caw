@@ -440,34 +440,80 @@ describe('ChainSyncService L2 event handlers & cursor hold (M6-1)', () => {
     expect(store.get(key).spent).to.equal('777')
   })
 
-  it('(9) skips permanent data errors (P2020) so cursor advances, while still holding cursor on transient DB errors (P1001 / Error)', async () => {
+  it('(9) holds cursor (fail-closed) and logs CRITICAL on non-retryable DB errors (P2020 / PrismaClientValidationError), and holds cursor without CRITICAL on transient DB errors', async () => {
     const p2020 = Object.assign(new Error('Value out of range for the type'), { code: 'P2020' })
+    const validationErr = Object.assign(new Error('Invalid argument'), { name: 'PrismaClientValidationError' })
     const p1001 = Object.assign(new Error('Can not reach database server'), { code: 'P1001' })
 
-    // Permanent data error (P2020) -> skipped, returns true so cursor advances
-    const depsPermanent = makeDeps({
-      sessionKeyUpsert: async () => { throw p2020 },
-      sessionKeyUpdateMany: async () => { throw p2020 },
-      networkAuthUpsert: async () => { throw p2020 },
-    })
-    const batch: L2EventItem[] = [
-      { kind: 'created', ev: { args: sampleCreatedArgs } },
-      { kind: 'revoked', ev: { args: sampleRevokedArgs } },
-      { kind: 'authed', ev: { args: sampleAuthedArgs } },
-    ]
-    expect(await processL2EventBatch(batch, depsPermanent)).to.equal(true)
+    const origError = console.error
+    const logged: string[] = []
+    console.error = (...args: any[]) => {
+      logged.push(args.map(String).join(' '))
+    }
 
-    // Transient DB error (P1001) -> held, returns false
-    const depsTransientP1001 = makeDeps({
-      sessionKeyUpsert: async () => { throw p1001 },
-    })
-    expect(await processL2EventBatch([{ kind: 'created', ev: { args: sampleCreatedArgs } }], depsTransientP1001)).to.equal(false)
+    try {
+      for (const nonRetryableErr of [p2020, validationErr]) {
+        // 1. handleSessionCreated outer catch
+        logged.length = 0
+        let subsequentCalled = false
+        const depsOuter = makeDeps({
+          sessionKeyUpsert: async () => { throw nonRetryableErr },
+          sessionKeyUpdateMany: async () => { subsequentCalled = true; return { count: 1 } },
+        })
+        const okOuter = await processL2EventBatch(
+          [
+            { kind: 'created', ev: { args: sampleCreatedArgs } },
+            { kind: 'revoked', ev: { args: sampleRevokedArgs } },
+          ],
+          depsOuter,
+        )
+        expect(okOuter).to.equal(false)
+        expect(subsequentCalled).to.equal(false)
+        expect(logged.some(m => m.includes('[ChainSync:L2Events] CRITICAL:'))).to.equal(true)
 
-    // Generic Error -> held, returns false
-    const depsGeneric = makeDeps({
-      networkAuthUpsert: async () => { throw new Error('unexpected DB error') },
-    })
-    expect(await processL2EventBatch([{ kind: 'authed', ev: { args: sampleAuthedArgs } }], depsGeneric)).to.equal(false)
+        // 2. handleSessionCreated inner txQueueRecovery catch
+        logged.length = 0
+        const depsInner = makeDeps({
+          txQueueUpdateMany: async () => { throw nonRetryableErr },
+        })
+        expect(await processL2EventBatch([{ kind: 'created', ev: { args: sampleCreatedArgs } }], depsInner)).to.equal(false)
+        expect(logged.some(m => m.includes('[ChainSync:L2Events] CRITICAL:'))).to.equal(true)
+
+        // 3. handleSessionRevoked catch
+        logged.length = 0
+        const depsRevoked = makeDeps({
+          sessionKeyUpdateMany: async () => { throw nonRetryableErr },
+        })
+        expect(await processL2EventBatch([{ kind: 'revoked', ev: { args: sampleRevokedArgs } }], depsRevoked)).to.equal(false)
+        expect(logged.some(m => m.includes('[ChainSync:L2Events] CRITICAL:'))).to.equal(true)
+
+        // 4. handleAuthenticated catch
+        logged.length = 0
+        const depsAuthed = makeDeps({
+          networkAuthUpsert: async () => { throw nonRetryableErr },
+        })
+        expect(await processL2EventBatch([{ kind: 'authed', ev: { args: sampleAuthedArgs } }], depsAuthed)).to.equal(false)
+        expect(logged.some(m => m.includes('[ChainSync:L2Events] CRITICAL:'))).to.equal(true)
+      }
+
+      // Transient DB error (P1001) -> held, returns false, no CRITICAL log
+      logged.length = 0
+      const depsTransientP1001 = makeDeps({
+        sessionKeyUpsert: async () => { throw p1001 },
+      })
+      expect(await processL2EventBatch([{ kind: 'created', ev: { args: sampleCreatedArgs } }], depsTransientP1001)).to.equal(false)
+      expect(logged.some(m => m.includes('CRITICAL:'))).to.equal(false)
+
+      // Generic Error -> held, returns false, no CRITICAL log
+      logged.length = 0
+      const depsGeneric = makeDeps({
+        networkAuthUpsert: async () => { throw new Error('unexpected DB error') },
+      })
+      expect(await processL2EventBatch([{ kind: 'authed', ev: { args: sampleAuthedArgs } }], depsGeneric)).to.equal(false)
+      expect(logged.some(m => m.includes('CRITICAL:'))).to.equal(false)
+    } finally {
+      console.error = origError
+    }
   })
 
   it('(10) getLogs failure logs "getLogs failed for range", calls onRpcError, and holds cursor', async () => {

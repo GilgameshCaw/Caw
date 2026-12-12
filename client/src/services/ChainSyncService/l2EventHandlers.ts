@@ -38,10 +38,10 @@ export interface L2EventItem {
 export const MAX_PG_BIGINT = (1n << 63n) - 1n // 9223372036854775807n (PostgreSQL INT8 max)
 
 /**
- * Returns true for permanent DB data/validation errors (e.g. out-of-range value
- * or Prisma client validation failure) that would fail identically on every
- * retry and wedge the cursor forever. Transient connection errors, FK errors
- * (P2003), and unknown errors return false so the cursor is held for retry.
+ * Identifies non-retryable DB data/validation errors (e.g. out-of-range value
+ * P2020 or PrismaClientValidationError) so handlers can emit a distinct
+ * CRITICAL operational log. Callers still fail closed and hold the cursor
+ * rather than skipping events or advancing past unprocessed state.
  */
 export function isPermanentDbDataError(err: any): boolean {
   return err?.code === 'P2020' || err?.name === 'PrismaClientValidationError'
@@ -49,10 +49,10 @@ export function isPermanentDbDataError(err: any): boolean {
 
 // PrismaClientValidationError can also stem from an implementation bug rather
 // than bad on-chain data; emit a distinct CRITICAL log format so log monitoring
-// reliably alerts on any skipped event instead of blending into transient errors.
+// reliably alerts while the cursor is held for operator intervention.
 function logNonRetryableDbError(handlerName: string, eventId: string, err: any): void {
   console.error(
-    `[ChainSync:L2Events] CRITICAL: skipping non-retryable DB error in ${handlerName} (${eventId}) [name=${err?.name ?? 'unknown'}, code=${err?.code ?? 'none'}]:`,
+    `[ChainSync:L2Events] CRITICAL: non-retryable DB error in ${handlerName} (${eventId}); holding cursor [name=${err?.name ?? 'unknown'}, code=${err?.code ?? 'none'}]:`,
     err?.message ?? err,
   )
 }
@@ -194,7 +194,7 @@ export async function handleSessionCreated(args: any, deps: L2EventHandlerDeps):
     } catch (err: any) {
       if (isPermanentDbDataError(err)) {
         logNonRetryableDbError('handleSessionCreated/txQueueRecovery', `owner=${owner}, session=${sessionAddress}`, err)
-        return true
+        return false
       }
       console.error(`[ChainSync:L2Events] Failed to clear pendingQuickSignTxHash for ${owner}:`, err.message)
       return false
@@ -202,7 +202,7 @@ export async function handleSessionCreated(args: any, deps: L2EventHandlerDeps):
   } catch (err: any) {
     if (isPermanentDbDataError(err)) {
       logNonRetryableDbError('handleSessionCreated', `owner=${owner}, session=${sessionAddress}`, err)
-      return true
+      return false
     }
     console.error(`[ChainSync:L2Events] Failed to upsert SessionKey for ${owner}/${sessionAddress}:`, err.message)
     return false
@@ -222,7 +222,7 @@ export async function handleSessionRevoked(args: any, deps: L2EventHandlerDeps):
   } catch (err: any) {
     if (isPermanentDbDataError(err)) {
       logNonRetryableDbError('handleSessionRevoked', `owner=${owner}, session=${sessionAddress}`, err)
-      return true
+      return false
     }
     console.error(`[ChainSync:L2Events] Failed to revoke SessionKey for ${owner}/${sessionAddress}:`, err.message)
     return false
@@ -243,7 +243,7 @@ export async function handleAuthenticated(args: any, deps: L2EventHandlerDeps): 
   } catch (err: any) {
     if (isPermanentDbDataError(err)) {
       logNonRetryableDbError('handleAuthenticated', `networkId=${networkId}, tokenId=${tokenId}`, err)
-      return true
+      return false
     }
     console.error(`[ChainSync:L2Events] Failed to upsert NetworkAuth for ${networkId}/${tokenId}:`, err.message)
     return false
