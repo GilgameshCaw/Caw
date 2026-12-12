@@ -1,6 +1,7 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react'
 import { HiChevronLeft, HiChevronRight } from 'react-icons/hi'
 import ThemedListbox from '~/components/forms/ThemedListbox'
+import { useLocale, useT } from '~/i18n/I18nProvider'
 
 const pad2 = (n: number) => String(n).padStart(2, '0')
 const isValidDate = (d: Date) => !Number.isNaN(d.getTime())
@@ -33,7 +34,14 @@ export function DesktopDatePicker({
   onOpenChange: (open: boolean) => void
   onChange: (next: string) => void
 }) {
+  const t = useT()
   const rootRef = useRef<HTMLDivElement>(null)
+
+  const locale = useLocale()
+  const weekdays = useMemo(() => {
+    const format = new Intl.DateTimeFormat(locale, { weekday: 'short', timeZone: 'UTC' })
+    return Array.from({ length: 7 }, (_, i) => format.format(Date.UTC(2024, 0, 1 + i)))
+  }, [locale])
 
   const selected = useMemo(() => {
     if (!value) return null
@@ -65,7 +73,7 @@ export function DesktopDatePicker({
   }, [open, onOpenChange])
 
   const display = selected
-    ? selected.toLocaleDateString(undefined, { year: 'numeric', month: '2-digit', day: '2-digit' })
+    ? selected.toLocaleDateString(locale, { year: 'numeric', month: '2-digit', day: '2-digit' })
     : ''
 
   const year = cursor.getFullYear()
@@ -109,7 +117,7 @@ export function DesktopDatePicker({
         aria-haspopup="dialog"
         aria-expanded={open}
       >
-        <span className={display ? '' : subtleText(isDark)}>{display || 'dd/mm/aaaa'}</span>
+        <span className={display ? '' : subtleText(isDark)}>{display || t('schedule_picker.date')}</span>
         <span className={subtleText(isDark)}>
           <svg className="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
             <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M8 7V3m8 4V3m-9 8h10M5 21h14a2 2 0 002-2V7a2 2 0 00-2-2H5a2 2 0 00-2 2v12a2 2 0 002 2z" />
@@ -124,26 +132,26 @@ export function DesktopDatePicker({
               type="button"
               className={`p-1 rounded-md ${hoverBg(isDark)} ${subtleText(isDark)}`}
               onClick={() => setCursor(new Date(year, month - 1, 1))}
-              aria-label="Previous month"
+              aria-label={t('schedule_picker.previous_month')}
             >
               <HiChevronLeft className="w-5 h-5" />
             </button>
             <div className={`text-sm font-semibold ${isDark ? 'text-white' : 'text-gray-900'}`}>
-              {cursor.toLocaleString(undefined, { month: 'long', year: 'numeric' })}
+              {cursor.toLocaleString(locale, { month: 'long', year: 'numeric' })}
             </div>
             <button
               type="button"
               className={`p-1 rounded-md ${hoverBg(isDark)} ${subtleText(isDark)}`}
               onClick={() => setCursor(new Date(year, month + 1, 1))}
-              aria-label="Next month"
+              aria-label={t('schedule_picker.next_month')}
             >
               <HiChevronRight className="w-5 h-5" />
             </button>
           </div>
 
           <div className={`grid grid-cols-7 gap-1 text-[11px] mb-1 ${subtleText(isDark)}`}>
-            {['LU', 'MA', 'MI', 'JU', 'VI', 'SA', 'DO'].map(d => (
-              <div key={d} className="text-center py-1">{d}</div>
+            {weekdays.map((d, i) => (
+              <div key={i} className="text-center py-1">{d}</div>
             ))}
           </div>
 
@@ -184,7 +192,7 @@ export function DesktopDatePicker({
                 onOpenChange(false)
               }}
             >
-              Borrar
+              {t('schedule_picker.clear')}
             </button>
             <button
               type="button"
@@ -196,7 +204,7 @@ export function DesktopDatePicker({
                 onOpenChange(false)
               }}
             >
-              Hoy
+              {t('schedule_picker.today')}
             </button>
           </div>
         </div>
@@ -218,6 +226,7 @@ export function DesktopTimePicker({
   onOpenChange: (open: boolean) => void
   onChange: (next: string) => void
 }) {
+  const t = useT()
   const rootRef = useRef<HTMLDivElement>(null)
 
   useEffect(() => {
@@ -272,7 +281,7 @@ export function DesktopTimePicker({
         <div className={`${panelClass(isDark)} right-0 w-[320px] p-3`} role="dialog">
           <div className="grid grid-cols-2 gap-3">
             <div>
-              <div className={`text-xs mb-1 ${subtleText(isDark)}`}>Hour</div>
+              <div className={`text-xs mb-1 ${subtleText(isDark)}`}>{t('schedule_picker.hour')}</div>
               <ThemedListbox
                 isDark={isDark}
                 value={(selH || '00')}
@@ -281,7 +290,7 @@ export function DesktopTimePicker({
               />
             </div>
             <div>
-              <div className={`text-xs mb-1 ${subtleText(isDark)}`}>Minute</div>
+              <div className={`text-xs mb-1 ${subtleText(isDark)}`}>{t('schedule_picker.minute')}</div>
               <ThemedListbox
                 isDark={isDark}
                 value={(selM || '00')}
@@ -300,7 +309,7 @@ export function DesktopTimePicker({
                 onOpenChange(false)
               }}
             >
-              Borrar
+              {t('schedule_picker.clear')}
             </button>
             <button
               type="button"
