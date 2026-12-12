@@ -156,3 +156,20 @@ upgrade path — the vkey is immutable by design.
 > (`processActionsWithZkSigs`) cannot be exercised by anyone building locally.
 > If the version is unrecoverable, plan a redeploy with a pinned, released
 > toolchain instead.
+
+---
+
+## Circuit parity fixes and `zkProgramVKey` regeneration
+
+The SP1 / EVM validation parity hardening in `program/src/main.rs` (checked
+batch `cawonce` arithmetic, `action_count <= 256` bounds, rejection of trailing
+bytes in `packed_actions` and `packed_sigs`, and restricting ECDSA recovery `v`
+to `{27, 28}`) modifies the guest ELF.
+
+- **Next deployment:** Regenerate `zkProgramVKey` from the rebuilt guest ELF and
+  update `solidity/test/zk-fixtures/groth16-fixture.json`,
+  `solidity/scripts/deploy.js`, and `solidity/scripts/verify-etherscan.js` in
+  lockstep.
+- **Current deployment:** Because `zkProgramVKey` on the already-deployed
+  `CawActions` contract is `immutable`, the existing fixture and deployed vkey
+  constants are intentionally left unchanged by this PR.
