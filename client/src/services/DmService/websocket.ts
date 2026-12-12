@@ -3,8 +3,9 @@ import { Server as SocketIOServer, Socket } from 'socket.io'
 import { prisma } from '../../prismaClient'
 import { getSession } from '../../api/sessionStore'
 import { SESSION_COOKIE_NAME } from '../../api/middleware/auth'
+import { registerSocketHandlers, joinUserConversationsForSocket } from './websocketHandlers'
 
-interface AuthenticatedSocket extends Socket {
+export interface AuthenticatedSocket extends Socket {
   userId?: number
   username?: string
 }
@@ -91,8 +92,8 @@ export class DmWebSocketService {
         const cookieToken = cookieHeader.match(cookieRe)?.[1]
         const sessionToken = cookieToken
           ? decodeURIComponent(cookieToken)
-          : (socket.handshake.auth.sessionToken as string | undefined)
-        const userId = Number(socket.handshake.auth.userId)
+          : (socket.handshake.auth?.sessionToken as string | undefined)
+        const userId = Number(socket.handshake.auth?.userId)
         // Intentionally ignore client-supplied username — it is resolved from
         // the DB below after session validation to prevent impersonation.
         // (L-2: client-supplied username in handshake.)
@@ -140,106 +141,26 @@ export class DmWebSocketService {
       socket.join(`user:${socket.userId}`)
       this.joinUserConversations(socket)
 
-      socket.on('join-conversation', async (conversationId: string) => {
-        const participant = await prisma.conversationParticipant.findUnique({
-          where: {
-            conversationId_userId: {
-              conversationId,
-              userId: socket.userId!
+      registerSocketHandlers(socket, {
+        db: prisma,
+        consumeToken,
+        emitToUser: (userId, event, data) => this.emitToUser(userId, event, data),
+        onDisconnect: () => {
+          if (socket.userId && this.userSockets.has(socket.userId)) {
+            this.userSockets.get(socket.userId)!.delete(socket.id)
+            if (this.userSockets.get(socket.userId)!.size === 0) {
+              this.userSockets.delete(socket.userId)
             }
           }
-        })
-
-        if (participant) {
-          socket.join(`conversation:${conversationId}`)
+          // M-2: clean up rate-limit buckets
+          eventBuckets.delete(socket.id)
         }
-      })
-
-      socket.on('leave-conversation', (conversationId: string) => {
-        socket.leave(`conversation:${conversationId}`)
-      })
-
-      socket.on('typing', (data: { conversationId: string; isTyping: boolean }) => {
-        // M-2: 5-token bucket, refill 1/sec
-        if (!consumeToken(socket.id, 'typing', 5, 1)) return
-        socket.to(`conversation:${data.conversationId}`).emit('user-typing', {
-          userId: socket.userId,
-          username: socket.username,
-          isTyping: data.isTyping
-        })
-      })
-
-      socket.on('mark-read', async (data: { messageIds: string[] }) => {
-        // L-2: hard cap on array length
-        if (!Array.isArray(data.messageIds) || data.messageIds.length > 100) return
-
-        // M-2: 10-token bucket, refill 1/sec
-        if (!consumeToken(socket.id, 'markRead', 10, 1)) return
-
-        // H-2: verify each messageId belongs to a conversation where
-        // socket.userId is a participant; silently drop non-member ids.
-        const rawMessages = await prisma.message.findMany({
-          where: { id: { in: data.messageIds } },
-          select: { id: true, conversationId: true, senderId: true }
-        })
-
-        if (rawMessages.length === 0) return
-
-        const convIds = [...new Set(rawMessages.map(m => m.conversationId))]
-        const memberships = await prisma.conversationParticipant.findMany({
-          where: { conversationId: { in: convIds }, userId: socket.userId! },
-          select: { conversationId: true }
-        })
-        const memberConvIds = new Set(memberships.map(p => p.conversationId))
-
-        const allowedMessages = rawMessages.filter(m => memberConvIds.has(m.conversationId))
-        if (allowedMessages.length === 0) return
-
-        const allowedIds = allowedMessages.map(m => m.id)
-
-        await prisma.messageReceipt.createMany({
-          data: allowedIds.map(messageId => ({
-            messageId,
-            userId: socket.userId!,
-            readAt: new Date()
-          })),
-          skipDuplicates: true
-        })
-
-        for (const message of allowedMessages) {
-          this.emitToUser(message.senderId, 'message-read', {
-            messageIds: allowedIds,
-            readBy: socket.userId,
-            conversationId: message.conversationId
-          })
-        }
-      })
-
-      socket.on('disconnect', () => {
-        if (socket.userId && this.userSockets.has(socket.userId)) {
-          this.userSockets.get(socket.userId)!.delete(socket.id)
-          if (this.userSockets.get(socket.userId)!.size === 0) {
-            this.userSockets.delete(socket.userId)
-          }
-        }
-        // M-2: clean up rate-limit buckets
-        eventBuckets.delete(socket.id)
-
       })
     })
   }
 
   private async joinUserConversations(socket: AuthenticatedSocket) {
-    if (!socket.userId) return
-
-    const conversations = await prisma.conversationParticipant.findMany({
-      where: { userId: socket.userId },
-      select: { conversationId: true }
-    })
-
-    for (const { conversationId } of conversations) {
-      socket.join(`conversation:${conversationId}`)
-    }
+    await joinUserConversationsForSocket(socket, prisma)
   }
 
   emitToUser(userId: number, event: string, data: any) {
