@@ -79,6 +79,9 @@ contract CawActions {
   error WithdrawZeroAmount();
   error InvalidValidator();
   error WrongProfileForSession(); // token-scoped session used for a different tokenId
+  error InvalidMsgValue();
+  error UnexpectedETH();
+  error EthRefundFailed();
 
   enum ActionType { CAW, LIKE, UNLIKE, RECAW, FOLLOW, UNFOLLOW, WITHDRAW, OTHER }
 
@@ -382,8 +385,23 @@ contract CawActions {
       keccak256(packedActions)
     );
 
-    if (c.withdrawCount > 0) {
-      _handleWithdrawals(c.withdrawBitmap, c.withdrawCount, actionCount, packedActions);
+    _finalizeWithdrawals(
+      c.withdrawBitmap, c.withdrawCount, actionCount, packedActions, withdrawFee, withdrawLzTokenAmount, false
+    );
+  }
+
+  function _finalizeWithdrawals(
+    uint256 withdrawBitmap,
+    uint16 withdrawCount,
+    uint256 actionCount,
+    bytes calldata packedActions,
+    uint256 withdrawFee,
+    uint256 withdrawLzTokenAmount,
+    bool allowRefundOnZeroWithdraws
+  ) private {
+    if (withdrawCount > 0) {
+      if (msg.value != withdrawFee) revert InvalidMsgValue();
+      _handleWithdrawals(withdrawBitmap, withdrawCount, actionCount, packedActions);
       // bypassLZ mode legitimately needs zero LZ fee but still requires
       // the L1 credit to fire. LZ mode requires a non-zero fee for the
       // cross-chain message. A zero fee in non-bypassLZ mode would skip
@@ -392,6 +410,13 @@ contract CawActions {
       // fix C-1 (tightened in Round 3).
       if (withdrawFee == 0 && !cawProfile.bypassLZ()) revert NoWithdrawFee();
       _executeWithdrawals(withdrawFee, withdrawLzTokenAmount);
+    } else if (!allowRefundOnZeroWithdraws) {
+      if (msg.value != 0) revert UnexpectedETH();
+    } else if (msg.value > 0) {
+      if (withdrawFee == 0) revert UnexpectedETH();
+      if (msg.value != withdrawFee) revert InvalidMsgValue();
+      (bool refunded, ) = payable(msg.sender).call{value: msg.value}("");
+      if (!refunded) revert EthRefundFailed();
     }
   }
 
@@ -501,12 +526,9 @@ contract CawActions {
       packedActionsHash
     );
 
-    if (c.withdrawCount > 0) {
-      _handleWithdrawals(c.withdrawBitmap, c.withdrawCount, actionCount, packedActions);
-      // See processActions for the bypassLZ rationale.
-      if (withdrawFee == 0 && !cawProfile.bypassLZ()) revert NoWithdrawFee();
-      _executeWithdrawals(withdrawFee, withdrawLzTokenAmount);
-    }
+    _finalizeWithdrawals(
+      c.withdrawBitmap, c.withdrawCount, actionCount, packedActions, withdrawFee, withdrawLzTokenAmount, true
+    );
   }
 
   /// @dev ZK-path equivalent of _processOneGroup. Reads (groupSize, v, r, s)
@@ -983,12 +1005,9 @@ contract CawActions {
     // withdraws so the per-action withdraw bookkeeping isn't lost; the
     // _executeWithdrawals call requires either a positive LZ fee or the
     // bypassLZ co-deployment shortcut.
-    if (sc.withdrawCount > 0) {
-      _handleWithdrawals(sc.withdrawBitmap, sc.withdrawCount, actionCount, packedActions);
-      // See processActions for the bypassLZ rationale.
-      if (withdrawFee == 0 && !cawProfile.bypassLZ()) revert NoWithdrawFee();
-      _executeWithdrawals(withdrawFee, withdrawLzTokenAmount);
-    }
+    _finalizeWithdrawals(
+      sc.withdrawBitmap, sc.withdrawCount, actionCount, packedActions, withdrawFee, withdrawLzTokenAmount, true
+    );
   }
 
   /// @dev Bookkeeping for safeProcessActions, kept on the stack as a struct
