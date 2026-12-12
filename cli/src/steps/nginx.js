@@ -459,7 +459,7 @@ export function applyNginxPatches(configText, { onMissingAnchor } = {}) {
   for (const p of NGINX_PATCHES) {
     if (p.isApplied(patched)) continue
     if (!p.pattern.test(patched)) {
-      if (onMissingAnchor) onMissingAnchor(p)
+      if (onMissingAnchor) onMissingAnchor(p.name)
       continue
     }
     patched = p.apply(patched)
@@ -515,11 +515,11 @@ export function patchMainNginxConfig(installDir) {
 
   // Apply each patch only if its target state isn't already present.
   const { patched, applied } = applyNginxPatches(original, {
-    onMissingAnchor: (p) => {
+    onMissingAnchor: (name) => {
       // Pattern doesn't match — likely an operator-customized config or
       // a future template change we don't know how to update. Log and
       // skip rather than risk a half-edit.
-      console.log(warn(`  Nginx patch "${p.name}" couldn't locate its anchor — skipping. Edit ${sitesAvailable} by hand or re-run 'caw install'.`))
+      console.log(warn(`  Nginx patch "${name}" couldn't locate its anchor — skipping. Edit ${sitesAvailable} by hand or re-run 'caw install'.`))
     },
   })
 

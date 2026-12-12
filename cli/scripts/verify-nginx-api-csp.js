@@ -100,5 +100,22 @@ const secondPass = applyNginxPatches(patchedResult.patched)
 check('applyNginxPatches second pass is idempotent (applied: [])', secondPass.applied, [])
 check('applyNginxPatches second pass leaves text unchanged', secondPass.patched === patchedResult.patched, true)
 
+// 4) Custom config without location /api/ anchor is safely skipped
+const customConfig = `server {
+    listen 443 ssl;
+    server_name custom.example.com;
+    location / {
+        try_files $uri /index.html;
+    }
+}
+`
+const missing = []
+const customResult = applyNginxPatches(customConfig, {
+  onMissingAnchor: (name) => missing.push(name),
+})
+check('applyNginxPatches leaves custom config without /api/ unchanged', customResult.patched === customConfig, true)
+check('applyNginxPatches does not apply /api/ patch when anchor is missing', customResult.applied.includes(expectedPatchName), false)
+check('applyNginxPatches invokes onMissingAnchor for /api/ patch', missing.includes(expectedPatchName), true)
+
 console.log(`\n${count - failures}/${count} passed`)
 process.exit(failures > 0 ? 1 : 0)
