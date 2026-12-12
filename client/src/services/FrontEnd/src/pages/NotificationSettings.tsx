@@ -59,8 +59,10 @@ const NotificationSettings: React.FC = () => {
 
   const saveTipFloor = useCallback(async () => {
     if (!myTokenId) return
-    const parsed = parseInt(tipFloorInput, 10)
-    if (isNaN(parsed) || parsed < 0 || parsed > 1_000_000) return
+    const input = tipFloorInput.trim()
+    if (!input) return
+    const parsed = Number(input)
+    if (!Number.isInteger(parsed) || parsed < 0 || parsed > 1_000_000) return
     setTipFloorSaving(true)
     setTipFloorError(null)
     try {
