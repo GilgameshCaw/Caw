@@ -608,7 +608,7 @@ export const CSP_POLICY = [
   "object-src 'none'",
 ].join('; ')
 
-function renderNginxConf({ domain, apiPort, frontendDist, uploadsDir, tls, nginxSupportsHttp2Directive }) {
+export function renderNginxConf({ domain, apiPort, frontendDist, uploadsDir, tls, nginxSupportsHttp2Directive }) {
   // The built frontend is a SPA — every unknown path falls through to
   // index.html so React Router handles the route. /api and /socket.io go to
   // the Node server. Static assets in /assets/ get long cache headers.
@@ -656,6 +656,15 @@ function renderNginxConf({ domain, apiPort, frontendDist, uploadsDir, tls, nginx
         proxy_set_header X-Forwarded-For \$proxy_add_x_forwarded_for;
         proxy_set_header X-Forwarded-Proto \$scheme;
         proxy_read_timeout 300s;
+        # Express owns Content-Security-Policy for /api/ routes (including
+        # per-request nonce CSP on OAuth callbacks). Re-stating the non-CSP
+        # security headers here prevents nginx from inheriting and appending
+        # the server-level static Content-Security-Policy as a second header.
+        add_header Strict-Transport-Security "max-age=31536000; includeSubDomains; preload" always;
+        add_header X-Content-Type-Options "nosniff" always;
+        add_header X-Frame-Options "DENY" always;
+        add_header Referrer-Policy "strict-origin-when-cross-origin" always;
+        add_header Permissions-Policy "geolocation=(), microphone=(), camera=()" always;
     }
 
     location /socket.io/ {
