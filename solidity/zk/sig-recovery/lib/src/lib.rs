@@ -106,9 +106,30 @@ pub struct UnpackedAction<'a> {
     pub slice_end: usize,
 }
 
+pub const MAX_ACTIONS_PER_BATCH: usize = 256;
+
 pub fn parse_action_count(packed: &[u8]) -> u16 {
     debug_assert!(packed.len() >= 2);
     u16::from_be_bytes([packed[0], packed[1]])
+}
+
+pub fn validate_action_count(packed: &[u8]) -> Result<usize, &'static str> {
+    if packed.len() < 2 {
+        return Err("packed_actions shorter than 2-byte header");
+    }
+    let count = u16::from_be_bytes([packed[0], packed[1]]) as usize;
+    if count == 0 {
+        return Err("action_count must be > 0");
+    }
+    if count > MAX_ACTIONS_PER_BATCH {
+        return Err("action_count exceeds MAX_ACTIONS_PER_BATCH");
+    }
+    Ok(count)
+}
+
+pub fn checked_batch_cawonce(first_cawonce: u32, index: usize) -> Result<u32, &'static str> {
+    let offset = u32::try_from(index).map_err(|_| "batch index overflows u32")?;
+    first_cawonce.checked_add(offset).ok_or("cawonce overflow in batch")
 }
 
 pub fn unpack_action(packed: &[u8], pos: usize) -> (UnpackedAction<'_>, usize) {

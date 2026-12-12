@@ -24,9 +24,9 @@ use alloc::vec::Vec;
 use alloy_sol_types::SolType;
 use k256::ecdsa::{RecoveryId, Signature, VerifyingKey};
 use sig_recovery_lib::{
-    action_batch_struct_hash, action_data_struct_hash, eip712_digest, parse_action_count,
-    parse_num_groups, unpack_action, unpack_sig_group, CircuitInputs, Keccak,
-    PublicValuesStruct,
+    action_batch_struct_hash, action_data_struct_hash, checked_batch_cawonce, eip712_digest,
+    parse_num_groups, unpack_action, unpack_sig_group, validate_action_count, CircuitInputs,
+    Keccak, PublicValuesStruct,
 };
 use tiny_keccak::{Hasher, Keccak as TinyKeccak};
 
@@ -81,7 +81,7 @@ pub fn main() {
     let CircuitInputs { packed_actions, packed_sigs, domain_separator } = inputs;
 
     let k = ZkKeccak;
-    let action_count = parse_action_count(&packed_actions) as usize;
+    let action_count = validate_action_count(&packed_actions).expect("invalid action count");
     let num_groups = parse_num_groups(&packed_sigs) as usize;
     assert!(num_groups > 0 && num_groups <= action_count, "Bad sig group count");
 
@@ -130,7 +130,7 @@ pub fn main() {
                     assert_eq!(a.sender_id, first.sender_id, "Mixed senders in batch");
                     assert_eq!(
                         a.cawonce,
-                        first.cawonce + i as u32,
+                        checked_batch_cawonce(first.cawonce, i).expect("cawonce overflow in batch"),
                         "Non-contiguous cawonces in batch"
                     );
                 }
