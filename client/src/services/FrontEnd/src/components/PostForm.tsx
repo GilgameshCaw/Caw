@@ -374,8 +374,9 @@ const PostForm: React.FC<PostFormProps> = ({ replyTo, quote, onSuccess, placehol
   const openAiImages = () => (aiConnected ? setAiGenOpen(true) : setAiModalOpen(true))
   const handleAiImage = (file: File) => {
     if (selectedMedia.filter((m: any) => m.type === 'image' || m.type === 'gif').length >= 4) return
+    const preview = createMediaPreview(file)
     setSelectedMedia((prev: any[]) => [...prev, {
-      file, type: 'image', preview: URL.createObjectURL(file), size: file.size, storageType: 'off-chain',
+      file, type: 'image', preview, size: file.size, storageType: 'off-chain',
     }])
   }
 
@@ -526,6 +527,30 @@ const PostForm: React.FC<PostFormProps> = ({ replyTo, quote, onSuccess, placehol
   // iOS keep ta.value populated at end, so this is an unused fallback there.
   const lastComposedRef = useRef<{ value: string; caret: number } | null>(null)
   const [selectedMedia, setSelectedMedia] = useState<any[]>([])
+  const ownedMediaPreviews = useRef(new Set<string>())
+
+  const createMediaPreview = (file: File) => {
+    const url = URL.createObjectURL(file)
+    ownedMediaPreviews.current.add(url)
+    return url
+  }
+
+  useEffect(() => {
+    const visible = new Set(selectedMedia.map(media => media.preview))
+    for (const url of ownedMediaPreviews.current) {
+      if (visible.has(url)) continue
+      URL.revokeObjectURL(url)
+      ownedMediaPreviews.current.delete(url)
+    }
+  }, [selectedMedia])
+
+  useEffect(() => {
+    const previews = ownedMediaPreviews.current
+    return () => {
+      previews.forEach(url => URL.revokeObjectURL(url))
+      previews.clear()
+    }
+  }, [])
   const [isDragOverTextarea, setIsDragOverTextarea] = useState(false)
   const [showGifPicker, setShowGifPicker] = useState(false)
   const [showEmojiPicker, setShowEmojiPicker] = useState(false)
@@ -813,7 +838,7 @@ const PostForm: React.FC<PostFormProps> = ({ replyTo, quote, onSuccess, placehol
       const mediaFile = {
         file,
         type: isImage ? 'image' : 'video',
-        preview: URL.createObjectURL(file),
+        preview: createMediaPreview(file),
         size: file.size,
         storageType: 'off-chain'
       }
@@ -1116,7 +1141,7 @@ const PostForm: React.FC<PostFormProps> = ({ replyTo, quote, onSuccess, placehol
         const mediaFile = {
           file,
           type: isImage ? 'image' : 'video',
-          preview: URL.createObjectURL(file),
+          preview: createMediaPreview(file),
           size: file.size,
           storageType: 'off-chain' // default to off-chain
         }
