@@ -230,6 +230,7 @@ export function useFollowButton({
     }
 
     const POLL_TIMEOUT = 5 * 60 * 1000 // 5 minutes
+    let cancelled = false
 
     const checkStatus = async () => {
       try {
@@ -256,6 +257,7 @@ export function useFollowButton({
         const status = await apiFetch<{ isFollowing: boolean; isPending: boolean }>(
           `/api/users/follow-status?followerId=${effectiveTokenId}&followingId=${targetUserId}`
         )
+        if (cancelled) return
 
         if (status.isPending) {
           // Still processing — keep polling
@@ -308,6 +310,7 @@ export function useFollowButton({
 
     // Cleanup on unmount or when dependencies change
     return () => {
+      cancelled = true
       clearTimeout(initialDelay)
       if (pollIntervalRef.current) {
         clearInterval(pollIntervalRef.current)
