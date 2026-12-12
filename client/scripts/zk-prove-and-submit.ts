@@ -10,7 +10,9 @@
 //     "validatorId": <number>,
 //     "packedActions": "0x…",
 //     "packedSigs":    "0x…",
-//     "signers":       ["0xabc…", "0xdef…", …]   // one per action, lowercase ok
+//     "signers":       ["0xabc…", "0xdef…", …],  // one per action, lowercase ok
+//     "withdrawFee": "0",            // optional native fee in wei
+//     "withdrawLzTokenAmount": "0"   // optional LayerZero token fee
 //   }
 //
 // To capture one: instrument ValidatorService.processActions to fs.writeFile()
@@ -71,6 +73,7 @@ async function main() {
     process.exit(1)
   }
   const multiData: MultiDataFile = JSON.parse(fs.readFileSync(inputPath, 'utf8'))
+  const withdrawFee = multiData.withdrawFee || '0'
   if (!multiData.packedActions?.startsWith('0x')) throw new Error('packedActions must be 0x-prefixed hex')
   if (!multiData.packedSigs?.startsWith('0x')) throw new Error('packedSigs must be 0x-prefixed hex')
   if (!Array.isArray(multiData.signers) || multiData.signers.length === 0) throw new Error('signers must be a non-empty array')
@@ -124,8 +127,9 @@ async function main() {
     multiData.packedSigs,
     signersHex,
     proofRes.proof,
-    multiData.withdrawFee || '0',
+    withdrawFee,
     multiData.withdrawLzTokenAmount || '0',
+    { value: withdrawFee },
   )
   console.log(`tx hash: ${tx.hash}`)
 
