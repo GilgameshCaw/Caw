@@ -6,6 +6,7 @@ import { JsonRpcProvider, Contract, verifyTypedData, AbiCoder, dataSlice, id as 
 import { makeVerifiedJsonRpcProvider, getL1HttpRpcUrl, getL2HttpRpcUrl, getEthMainnetHttpRpcUrl, redactRpcUrl, isConnectionError } from '../../utils/rpcProvider'
 import { cawNetworkManagerAbi, cawProfileAbi } from '../../abi/generated'
 import { NETWORK_MANAGER_ADDRESS, CAW_NAMES_L2_ADDRESS, CAW_PAIR_ADDRESS, CAW_ADDRESS, CAW_NAMES_ADDRESS } from '../../abi/addresses'
+import { processL2EventBatch, syncL2EventChunk } from './l2EventHandlers'
 
 // Mainnet token addresses for price fetching (distinct from testnet contract addresses)
 const MAINNET_CAW_ADDRESS = '0xf3b9569F82B18aEf890De263B84189bd33EBe452'
@@ -824,158 +825,6 @@ async function setLastSyncedL2Block(block: number): Promise<void> {
   })
 }
 
-async function handleSessionCreated(args: any) {
-  const owner = String(args.owner).toLowerCase()
-  const sessionAddress = String(args.sessionKey).toLowerCase()
-  const expiry = BigInt(args.expiry?.toString() || '0')
-  const scopeBitmap = Number(args.scopeBitmap)
-  const spendLimit = String(args.spendLimit?.toString() || '0')
-  const perActionTipRate = String(args.perActionTipRate?.toString() || '0')
-
-  try {
-    await prisma.sessionKey.upsert({
-      where: { ownerAddress_sessionAddress: { ownerAddress: owner, sessionAddress } },
-      update: {
-        expiry,
-        scopeBitmap,
-        spendLimit,
-        perActionTipRate,
-        revokedAt: null,      // re-creating a session clears any prior revocation
-        spent: '0',           // new session starts with zero spent
-        lastSyncedAt: new Date(),
-      },
-      create: {
-        ownerAddress: owner,
-        sessionAddress,
-        expiry,
-        scopeBitmap,
-        spendLimit,
-        perActionTipRate,
-        lastSyncedAt: new Date(),
-      },
-    })
-
-    // Clear any TxQueue rows held on `pendingQuickSignTxHash` for this
-    // (owner, sessionKey) pair: the session has now landed on L2 and the
-    // validator can simulate them on the next tick. Mirror of how the
-    // PendingMintDeposit watcher clears `pendingDepositTxHash`. Since
-    // TxQueue has no owner-address column, key off the matched SessionKey
-    // row's tokenId chain (User.address → User.tokenId → TxQueue.senderId).
-    try {
-      const user = await prisma.user.findFirst({
-        where: { address: owner },
-        select: { tokenId: true },
-      })
-      if (user?.tokenId) {
-        const cleared = await prisma.txQueue.updateMany({
-          where: {
-            senderId: user.tokenId,
-            pendingQuickSignTxHash: { not: null },
-          },
-          data: {
-            pendingQuickSignTxHash: null,
-            // If the row is sitting in waiting_for_deposit purely because of the
-            // session leg, promote it back so the validator picks it up.
-            // (Rows held for both deposit + session will keep the deposit hold;
-            // we only null the session-side flag here.)
-          },
-        })
-        if (cleared.count > 0) {
-          console.log(`[ChainSync:L2Events] Cleared pendingQuickSignTxHash on ${cleared.count} TxQueue rows for senderId=${user.tokenId}`)
-        }
-        // If any of those rows are still in waiting_for_deposit but have no
-        // pendingDepositTxHash (i.e. they were held for session only), promote
-        // them back to pending now.
-        const promoted = await prisma.txQueue.updateMany({
-          where: {
-            senderId: user.tokenId,
-            status: 'waiting_for_deposit',
-            pendingDepositTxHash: null,
-            pendingQuickSignTxHash: null,
-          },
-          data: { status: 'pending', reason: null },
-        })
-        if (promoted.count > 0) {
-          console.log(`[ChainSync:L2Events] Promoted ${promoted.count} session-held rows back to pending for senderId=${user.tokenId}`)
-        }
-
-        // Recovery: if a previous DataCleaner / Validator sweep already
-        // failed a TxQueue row because the session timeout elapsed BEFORE
-        // we indexed this SessionCreated event, the row's signedTx is
-        // still valid (the signer matches the session that just landed).
-        // Recover it by recomputing the signer from the stored payload
-        // and unfailing any matching rows.
-        const failedRows = await prisma.txQueue.findMany({
-          where: {
-            senderId: user.tokenId,
-            status: 'failed',
-            reason: { startsWith: 'Quick Sign session did not register' },
-          },
-          select: { id: true, signedTx: true, payload: true },
-        })
-        for (const row of failedRows) {
-          try {
-            const payload = row.payload as any
-            const { data, domain, types } = payload ?? {}
-            if (!data || !domain || !types?.ActionData) continue
-            const signer = verifyTypedData(
-              domain,
-              { ActionData: types.ActionData },
-              data,
-              row.signedTx,
-            ).toLowerCase()
-            if (signer !== sessionAddress) continue
-            // Match — the row was signed by the session that just landed.
-            await prisma.txQueue.update({
-              where: { id: row.id },
-              data: {
-                status: 'pending',
-                reason: null,
-                pendingQuickSignTxHash: null,
-              },
-            })
-            console.log(`[ChainSync:L2Events] Recovery: unfailed TxQueue ${row.id} (signer ${signer} matches newly-landed session)`)
-          } catch {
-            // Bad signature / payload — leave the row failed.
-          }
-        }
-      }
-    } catch (err: any) {
-      console.error(`[ChainSync:L2Events] Failed to clear pendingQuickSignTxHash for ${owner}:`, err.message)
-    }
-  } catch (err: any) {
-    console.error(`[ChainSync:L2Events] Failed to upsert SessionKey for ${owner}/${sessionAddress}:`, err.message)
-  }
-}
-
-async function handleSessionRevoked(args: any) {
-  const owner = String(args.owner).toLowerCase()
-  const sessionAddress = String(args.sessionKey).toLowerCase()
-  try {
-    await prisma.sessionKey.updateMany({
-      where: { ownerAddress: owner, sessionAddress, revokedAt: null },
-      data: { revokedAt: new Date(), lastSyncedAt: new Date() },
-    })
-  } catch (err: any) {
-    console.error(`[ChainSync:L2Events] Failed to revoke SessionKey for ${owner}/${sessionAddress}:`, err.message)
-  }
-}
-
-async function handleAuthenticated(args: any) {
-  // V2: event field is cawClientId (kept for compatibility); maps to networkId
-  const networkId = Number(args.cawClientId ?? args.networkId)
-  const tokenId = Number(args.tokenId)
-  try {
-    await prisma.networkAuth.upsert({
-      where: { networkId_tokenId: { networkId, tokenId } },
-      update: { authenticated: true, lastSyncedAt: new Date() },
-      create: { networkId, tokenId, authenticated: true, lastSyncedAt: new Date() },
-    })
-  } catch (err: any) {
-    console.error(`[ChainSync:L2Events] Failed to upsert NetworkAuth for ${networkId}/${tokenId}:`, err.message)
-  }
-}
-
 async function syncL2Events(): Promise<void> {
   if (!l2Provider) {
     console.log('[ChainSync:L2Events] Skipping — L2 provider not available')
@@ -1001,41 +850,36 @@ async function syncL2Events(): Promise<void> {
   while (cursor <= latestBlock) {
     const toBlock = Math.min(cursor + L2_EVENT_CHUNK_SIZE - 1, latestBlock)
 
-    try {
-      // Sequential to avoid ethers' RPC batching — see MarketplaceIndexer
-      // comment for rationale. Batched member-failures on rate limit are
-      // far more painful than a 300ms serial latency hit.
-      const created = await contract.queryFilter(contract.filters.SessionCreated(), cursor, toBlock)
-      const revoked = await contract.queryFilter(contract.filters.SessionRevoked(), cursor, toBlock)
-      const authed = await contract.queryFilter(contract.filters.Authenticated(), cursor, toBlock)
+    const result = await syncL2EventChunk(cursor, toBlock, {
+      fetchEvents: async (from, to) => {
+        // Sequential to avoid ethers' RPC batching — see MarketplaceIndexer
+        // comment for rationale. Batched member-failures on rate limit are
+        // far more painful than a 300ms serial latency hit.
+        const created = await contract.queryFilter(contract.filters.SessionCreated(), from, to)
+        const revoked = await contract.queryFilter(contract.filters.SessionRevoked(), from, to)
+        const authed = await contract.queryFilter(contract.filters.Authenticated(), from, to)
 
-      // Process in block/logIndex order to handle a revoke+create in the same block correctly
-      const combined = [
-        ...created.map(e => ({ ev: e, kind: 'created' as const })),
-        ...revoked.map(e => ({ ev: e, kind: 'revoked' as const })),
-        ...authed.map(e => ({ ev: e, kind: 'authed' as const })),
-      ].sort((a, b) => {
-        if (a.ev.blockNumber !== b.ev.blockNumber) return a.ev.blockNumber - b.ev.blockNumber
-        return ((a.ev as any).index ?? (a.ev as any).logIndex ?? 0) - ((b.ev as any).index ?? (b.ev as any).logIndex ?? 0)
-      })
+        // Process in block/logIndex order to handle a revoke+create in the same block correctly
+        return [
+          ...created.map(e => ({ ev: e, kind: 'created' as const })),
+          ...revoked.map(e => ({ ev: e, kind: 'revoked' as const })),
+          ...authed.map(e => ({ ev: e, kind: 'authed' as const })),
+        ].sort((a, b) => {
+          if (a.ev.blockNumber !== b.ev.blockNumber) return a.ev.blockNumber - b.ev.blockNumber
+          return ((a.ev as any).index ?? (a.ev as any).logIndex ?? 0) - ((b.ev as any).index ?? (b.ev as any).logIndex ?? 0)
+        })
+      },
+      processBatch: combined => processL2EventBatch(combined, { db: prisma, verifyTypedData }),
+      saveCheckpoint: to => setLastSyncedL2Block(to),
+      onRpcError: err => maybeRebuildProviders(err),
+    })
 
-      for (const { ev, kind } of combined) {
-        const args = (ev as any).args
-        if (!args) continue
-        if (kind === 'created') await handleSessionCreated(args)
-        else if (kind === 'revoked') await handleSessionRevoked(args)
-        else if (kind === 'authed') await handleAuthenticated(args)
-      }
-
-      totalEvents += combined.length
-      await setLastSyncedL2Block(toBlock)
-    } catch (err: any) {
-      console.error(`[ChainSync:L2Events] getLogs failed for range ${cursor}-${toBlock}:`, err.message?.slice(0, 200))
-      maybeRebuildProviders(err)
+    if (!result.ok) {
       // Break out — next tick will retry from the current cursor
       return
     }
 
+    totalEvents += result.eventCount
     cursor = toBlock + 1
   }
 
