@@ -221,6 +221,14 @@ pub fn validate_consumed_all(pos: usize, len: usize, label: &'static str) -> Res
     Ok(())
 }
 
+pub fn validate_recovery_v(v: u8) -> Result<u8, &'static str> {
+    match v {
+        27 => Ok(0),
+        28 => Ok(1),
+        _ => Err("v must be 27 or 28"),
+    }
+}
+
 pub fn unpack_sig_group(sigs: &[u8], pos: usize) -> (SigGroup, usize) {
     let group_size = u16::from_be_bytes([sigs[pos], sigs[pos + 1]]);
     let v = sigs[pos + 2];
