@@ -184,10 +184,47 @@ export async function proveBatch(
         },
       )
 
-      const onParentExit = () => {
-        terminateProcessTree(child, 'SIGTERM')
+      let cleanedSync = false
+      const cleanupSync = () => {
+        if (cleanedSync) return
+        cleanedSync = true
+        try {
+          terminateProcessTree(child, 'SIGKILL')
+        } catch {
+          // best effort
+        }
+        try {
+          fs.rmSync(tmp, { recursive: true, force: true })
+        } catch {
+          // best effort
+        }
       }
+
+      // Note: an OS-level SIGKILL to the parent process is uncatchable and
+      // remains out of scope for in-process cleanup.
+      const onParentExit = () => {
+        cleanupSync()
+      }
+
+      const removeProcessListeners = () => {
+        process.off('exit', onParentExit)
+        process.off('SIGTERM', onSigTerm)
+        process.off('SIGINT', onSigInt)
+      }
+
+      const makeSignalHandler = (sig: 'SIGTERM' | 'SIGINT') => () => {
+        removeProcessListeners()
+        cleanupSync()
+        if (process.listenerCount(sig) === 0) {
+          process.kill(process.pid, sig)
+        }
+      }
+      const onSigTerm = makeSignalHandler('SIGTERM')
+      const onSigInt = makeSignalHandler('SIGINT')
+
       process.once('exit', onParentExit)
+      process.once('SIGTERM', onSigTerm)
+      process.once('SIGINT', onSigInt)
 
       const clearAllTimers = () => {
         clearTimeout(timeoutTimer)
@@ -205,7 +242,7 @@ export async function proveBatch(
         if (settled) return
         settled = true
         clearAllTimers()
-        process.off('exit', onParentExit)
+        removeProcessListeners()
         if (err) reject(err)
         else resolve()
       }

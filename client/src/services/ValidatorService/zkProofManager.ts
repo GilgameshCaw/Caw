@@ -85,7 +85,13 @@ export class ZkProofManager {
   private expectedZkVkey: string | null = null
 
   constructor(opts: ZkProofManagerOptions = {}) {
-    this.maxEntries = opts.maxEntries ?? DEFAULT_ZK_CACHE_MAX_ENTRIES
+    if (opts.maxEntries === undefined) {
+      this.maxEntries = DEFAULT_ZK_CACHE_MAX_ENTRIES
+    } else if (Number.isSafeInteger(opts.maxEntries) && opts.maxEntries >= 0) {
+      this.maxEntries = opts.maxEntries
+    } else {
+      this.maxEntries = DEFAULT_ZK_CACHE_MAX_ENTRIES
+    }
     this.ttlMs = opts.ttlMs ?? DEFAULT_ZK_CACHE_TTL_MS
     this.now = opts.now ?? (() => Date.now())
     this.logger = opts.logger ?? console
@@ -158,7 +164,21 @@ export class ZkProofManager {
     }
 
     if (p.signersHash !== undefined) {
-      const actualSignersHash = keccak256(p.signers).toLowerCase()
+      if (typeof p.signersHash !== 'string') {
+        this.logger.warn(
+          `[Validator/ZK] stageZkProof rejected — invalid signersHash type (${typeof p.signersHash}).`,
+        )
+        return false
+      }
+      let actualSignersHash: string
+      try {
+        actualSignersHash = keccak256(p.signers).toLowerCase()
+      } catch (err: any) {
+        this.logger.warn(
+          `[Validator/ZK] stageZkProof rejected — failed to hash signers: ${err?.message ?? String(err)}`,
+        )
+        return false
+      }
       if (actualSignersHash !== p.signersHash.toLowerCase()) {
         this.logger.error(
           `[Validator/ZK] CRITICAL: stageZkProof rejected — signersHash mismatch. ` +
@@ -166,6 +186,10 @@ export class ZkProofManager {
         )
         return false
       }
+    }
+
+    if (this.maxEntries <= 0) {
+      return false
     }
 
     this.pruneExpired()

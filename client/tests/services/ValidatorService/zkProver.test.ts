@@ -396,8 +396,16 @@ describe('ValidatorService zkProver (ZK-4)', () => {
     expect(await listRemainingTempDirs(tmpBaseDir)).to.deep.equal([])
   })
 
-  it('(i) does not leak process exit listeners across normal, error, and timeout runs', async () => {
-    const before = process.listenerCount('exit')
+  it('(i) does not leak process exit, SIGTERM, or SIGINT listeners across normal, error, and timeout runs', async () => {
+    const beforeExit = process.listenerCount('exit')
+    const beforeTerm = process.listenerCount('SIGTERM')
+    const beforeInt = process.listenerCount('SIGINT')
+
+    const assertCountsUnchanged = () => {
+      expect(process.listenerCount('exit')).to.equal(beforeExit)
+      expect(process.listenerCount('SIGTERM')).to.equal(beforeTerm)
+      expect(process.listenerCount('SIGINT')).to.equal(beforeInt)
+    }
 
     // 1. Normal
     const okSpawn = ((_cmd: string, args: readonly string[]) => {
@@ -411,7 +419,7 @@ describe('ValidatorService zkProver (ZK-4)', () => {
       return child
     }) as any
     await proveBatch(SAMPLE_INPUT, { spawnImpl: okSpawn, tmpBaseDir, timeoutMs: 5000 })
-    expect(process.listenerCount('exit')).to.equal(before)
+    assertCountsUnchanged()
 
     // 2. Error
     const errSpawn = (() => {
@@ -425,7 +433,7 @@ describe('ValidatorService zkProver (ZK-4)', () => {
     } catch {
       // expected
     }
-    expect(process.listenerCount('exit')).to.equal(before)
+    assertCountsUnchanged()
 
     // 3. Timeout
     const hangSpawn = (() => {
@@ -438,6 +446,155 @@ describe('ValidatorService zkProver (ZK-4)', () => {
     } catch {
       // expected
     }
-    expect(process.listenerCount('exit')).to.equal(before)
+    assertCountsUnchanged()
+  })
+
+  async function waitForFile(filePath: string, maxAttempts = 60, intervalMs = 50): Promise<string> {
+    for (let i = 0; i < maxAttempts; i++) {
+      if (fs.existsSync(filePath)) {
+        const content = fs.readFileSync(filePath, 'utf8').trim()
+        if (content.length > 0) return content
+      }
+      await new Promise(r => setTimeout(r, intervalMs))
+    }
+    throw new Error(`Timed out waiting for ${filePath}`)
+  }
+
+  async function waitProcessDead(pid: number, maxAttempts = 40, intervalMs = 50): Promise<boolean> {
+    for (let i = 0; i < maxAttempts; i++) {
+      try {
+        process.kill(pid, 0)
+        await new Promise(r => setTimeout(r, intervalMs))
+      } catch (err: any) {
+        if (err?.code === 'ESRCH') return true
+      }
+    }
+    return false
+  }
+
+  it('(j) external SIGTERM to parent process terminates detached prover group (including SIGTERM-ignoring grandchild) and removes temp dir', async function () {
+    this.timeout(15_000)
+    const proverModulePath = path.resolve(__dirname, '../../../src/services/ValidatorService/zkProver.ts')
+    const pidsFile = path.join(tmpBaseDir, 'sigterm-parent-pids.json')
+    const driverScript = `
+      import { spawn } from 'child_process';
+      import * as fs from 'fs';
+      import { proveBatch } from ${JSON.stringify(proverModulePath)};
+
+      const grandScript = "process.on('SIGTERM', () => {}); setInterval(() => {}, 1000);";
+      const childScript = \`
+        const { spawn } = require('child_process');
+        const fs = require('fs');
+        const grand = spawn(process.execPath, ['-e', \${JSON.stringify(grandScript)}], { stdio: 'ignore' });
+        fs.writeFileSync(${JSON.stringify(pidsFile)}, JSON.stringify({ childPid: process.pid, grandPid: grand.pid }));
+        process.on('SIGTERM', () => {});
+        setInterval(() => {}, 1000);
+      \`;
+
+      proveBatch(
+        ${JSON.stringify(SAMPLE_INPUT)},
+        {
+          tmpBaseDir: ${JSON.stringify(tmpBaseDir)},
+          timeoutMs: 30_000,
+          spawnImpl: ((_cmd: string, _args: readonly string[], options: any) => {
+            return spawn(process.execPath, ['-e', childScript], {
+              detached: options?.detached,
+              stdio: 'ignore',
+            });
+          }) as any,
+        }
+      ).catch(() => {});
+    `
+
+    const driverPath = path.join(tmpBaseDir, 'driver-sigterm.ts')
+    fs.writeFileSync(driverPath, driverScript)
+
+    const parent = realSpawn(process.execPath, ['--import=tsx', driverPath], {
+      cwd: path.resolve(__dirname, '../../..'),
+      stdio: 'ignore',
+    })
+
+    const rawPids = await waitForFile(pidsFile)
+    const { childPid, grandPid } = JSON.parse(rawPids) as { childPid: number; grandPid: number }
+    expect(childPid).to.be.greaterThan(0)
+    expect(grandPid).to.be.greaterThan(0)
+
+    const exitPromise = new Promise<{ code: number | null; signal: NodeJS.Signals | null }>((resolve) => {
+      parent.once('exit', (code, signal) => resolve({ code, signal }))
+    })
+
+    parent.kill('SIGTERM')
+    const parentResult = await exitPromise
+    expect(parentResult.signal).to.equal('SIGTERM')
+
+    expect(await waitProcessDead(childPid)).to.equal(true)
+    expect(await waitProcessDead(grandPid)).to.equal(true)
+    expect(await listRemainingTempDirs(tmpBaseDir)).to.deep.equal([])
+  })
+
+  it('(k) explicit process.exit(0) in parent process terminates detached prover group (including SIGTERM-ignoring grandchild) and removes temp dir', async function () {
+    this.timeout(15_000)
+    const proverModulePath = path.resolve(__dirname, '../../../src/services/ValidatorService/zkProver.ts')
+    const pidsFile = path.join(tmpBaseDir, 'exit-parent-pids.json')
+    const driverScript = `
+      import { spawn } from 'child_process';
+      import * as fs from 'fs';
+      import { proveBatch } from ${JSON.stringify(proverModulePath)};
+
+      const grandScript = "process.on('SIGTERM', () => {}); setInterval(() => {}, 1000);";
+      const childScript = \`
+        const { spawn } = require('child_process');
+        const fs = require('fs');
+        const grand = spawn(process.execPath, ['-e', \${JSON.stringify(grandScript)}], { stdio: 'ignore' });
+        fs.writeFileSync(${JSON.stringify(pidsFile)}, JSON.stringify({ childPid: process.pid, grandPid: grand.pid }));
+        process.on('SIGTERM', () => {});
+        setInterval(() => {}, 1000);
+      \`;
+
+      proveBatch(
+        ${JSON.stringify(SAMPLE_INPUT)},
+        {
+          tmpBaseDir: ${JSON.stringify(tmpBaseDir)},
+          timeoutMs: 30_000,
+          spawnImpl: ((_cmd: string, _args: readonly string[], options: any) => {
+            return spawn(process.execPath, ['-e', childScript], {
+              detached: options?.detached,
+              stdio: 'ignore',
+            });
+          }) as any,
+        }
+      ).catch(() => {});
+
+      const poll = setInterval(() => {
+        if (fs.existsSync(${JSON.stringify(pidsFile)})) {
+          clearInterval(poll);
+          process.exit(0);
+        }
+      }, 25);
+    `
+
+    const driverPath = path.join(tmpBaseDir, 'driver-exit.ts')
+    fs.writeFileSync(driverPath, driverScript)
+
+    const parent = realSpawn(process.execPath, ['--import=tsx', driverPath], {
+      cwd: path.resolve(__dirname, '../../..'),
+      stdio: 'ignore',
+    })
+
+    const exitPromise = new Promise<{ code: number | null; signal: NodeJS.Signals | null }>((resolve) => {
+      parent.once('exit', (code, signal) => resolve({ code, signal }))
+    })
+
+    const parentResult = await exitPromise
+    expect(parentResult.code).to.equal(0)
+
+    const rawPids = await waitForFile(pidsFile)
+    const { childPid, grandPid } = JSON.parse(rawPids) as { childPid: number; grandPid: number }
+    expect(childPid).to.be.greaterThan(0)
+    expect(grandPid).to.be.greaterThan(0)
+
+    expect(await waitProcessDead(childPid)).to.equal(true)
+    expect(await waitProcessDead(grandPid)).to.equal(true)
+    expect(await listRemainingTempDirs(tmpBaseDir)).to.deep.equal([])
   })
 })

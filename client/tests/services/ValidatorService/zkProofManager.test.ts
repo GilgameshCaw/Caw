@@ -33,11 +33,13 @@ function makeProof(overrides: Partial<StagedZkProof & { vkey: string }> = {}): S
 
 function silentLogger() {
   const errors: string[] = []
+  const warns: string[] = []
   return {
     errors,
+    warns,
     logger: {
       error: (...args: any[]) => { errors.push(args.map(String).join(' ')) },
-      warn: () => {},
+      warn: (...args: any[]) => { warns.push(args.map(String).join(' ')) },
     },
   }
 }
@@ -312,5 +314,44 @@ describe('ValidatorService zkProofManager (ZK-4)', () => {
     // Advance 6s (total 18s > refreshed 17s TTL) -> expired
     clock += 6_000
     expect(mgr.peekZkProof(p.packedActions, p.packedSigs)).to.equal(null)
+  })
+
+  it('(g) malformed signers or non-string signersHash fails closed (returns false, never throws)', () => {
+    const { logger, warns } = silentLogger()
+    const mgr = createZkProofManager({ logger })
+    mgr.setPreflightConstants({ expectedDomainHash: DOMAIN_LOWER, expectedZkVkey: VKEY_LOWER })
+
+    const invalidArraySigners = makeProof({
+      signers: ['not-an-address'] as any,
+      signersHash: '0x' + '11'.repeat(32),
+    })
+    expect(() => mgr.stageZkProof(invalidArraySigners)).to.not.throw()
+    expect(mgr.stageZkProof(invalidArraySigners)).to.equal(false)
+
+    const invalidHexSigners = makeProof({
+      signers: 'not-valid-hex',
+      signersHash: '0x' + '11'.repeat(32),
+    })
+    expect(mgr.stageZkProof(invalidHexSigners)).to.equal(false)
+
+    const invalidSignersHashType = makeProof({
+      signersHash: 12345 as any,
+    })
+    expect(mgr.stageZkProof(invalidSignersHashType)).to.equal(false)
+
+    expect(mgr.size()).to.equal(0)
+    expect(warns.length).to.be.greaterThan(0)
+  })
+
+  it('(h) maxEntries: 0 acts as a zero-capacity cache and never stores entries', () => {
+    const { logger } = silentLogger()
+    const mgr = createZkProofManager({ maxEntries: 0, logger })
+    mgr.setPreflightConstants({ expectedDomainHash: DOMAIN_LOWER, expectedZkVkey: VKEY_LOWER })
+
+    const p = makeProof()
+    expect(mgr.stageZkProof(p)).to.equal(false)
+    expect(mgr.size()).to.equal(0)
+    expect(mgr.peekZkProof(p.packedActions, p.packedSigs)).to.equal(null)
+    expect(mgr.consumeZkProof(p.packedActions, p.packedSigs)).to.equal(null)
   })
 })
