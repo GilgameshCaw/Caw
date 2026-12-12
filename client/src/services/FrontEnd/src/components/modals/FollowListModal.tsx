@@ -1,6 +1,6 @@
 import { UserAvatar } from "~/components/Avatar"
 // src/components/modals/FollowListModal.tsx
-import React, { useState, useEffect } from 'react'
+import React, { useState, useEffect, useRef } from 'react'
 import { useNavigate } from '~/utils/localizedRouter'
 import { useModalStore } from '~/store/modalStore'
 import { useTheme } from '~/hooks/useTheme'
@@ -42,6 +42,7 @@ const FollowListModal: React.FC<Props> = ({ type }) => {
   const [nextCursor, setNextCursor] = useState<string | number | undefined>(undefined)
   const [hasMore, setHasMore] = useState(true)
   const [followingStates, setFollowingStates] = useState<Record<number, boolean>>({})
+  const listRequest = useRef<{ loadingMore: boolean } | null>(null)
 
   const isOpen = type === 'notificationActors'
     ? modal === 'notificationActors'
@@ -96,6 +97,9 @@ const FollowListModal: React.FC<Props> = ({ type }) => {
     if (type === 'notificationActors' && !groupKey && !groupId) return
     if (type !== 'notificationActors' && !username) return
 
+    const request = { loadingMore: false }
+    listRequest.current = request
+
     const fetchUsers = async () => {
       setLoading(true)
       setError(null)
@@ -110,6 +114,7 @@ const FollowListModal: React.FC<Props> = ({ type }) => {
           actors?: UserItem[]
           nextCursor?: string | number
         }>(endpoint)
+        if (listRequest.current !== request) return
 
         const items = response.items ?? response.actors ?? []
         setUsers(items)
@@ -123,20 +128,24 @@ const FollowListModal: React.FC<Props> = ({ type }) => {
         }
         setFollowingStates(states)
       } catch (err) {
+        if (listRequest.current !== request) return
         console.error('Failed to fetch users:', err)
         setError(t('follow_list.error'))
       } finally {
-        setLoading(false)
+        if (listRequest.current === request) setLoading(false)
       }
     }
 
     fetchUsers()
+    return () => { listRequest.current = null }
   // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [isOpen, username, groupKey, groupId, notificationType, type, activeToken?.tokenId])
+  }, [isOpen, username, groupKey, groupId, notificationUserId, notificationType, type, activeToken?.tokenId])
 
   // Load more users
   const loadMore = async () => {
-    if (!hasMore || nextCursor == null) return
+    const request = listRequest.current
+    if (!request || request.loadingMore || !hasMore || nextCursor == null) return
+    request.loadingMore = true
 
     try {
       const endpoint = buildEndpoint(nextCursor)
@@ -145,6 +154,7 @@ const FollowListModal: React.FC<Props> = ({ type }) => {
         actors?: UserItem[]
         nextCursor?: string | number
       }>(endpoint)
+      if (listRequest.current !== request) return
 
       const items = response.items ?? response.actors ?? []
       setUsers(prev => [...prev, ...items])
@@ -152,13 +162,15 @@ const FollowListModal: React.FC<Props> = ({ type }) => {
       setHasMore(response.nextCursor != null)
 
       // Update following states for new users from API data
-      const states = { ...followingStates }
+      const states: Record<number, boolean> = {}
       for (const user of items) {
         states[user.tokenId] = user.isFollowing || false
       }
-      setFollowingStates(states)
+      setFollowingStates(prev => ({ ...prev, ...states }))
     } catch (err) {
-      console.error('Failed to load more users:', err)
+      if (listRequest.current === request) console.error('Failed to load more users:', err)
+    } finally {
+      request.loadingMore = false
     }
   }
 
