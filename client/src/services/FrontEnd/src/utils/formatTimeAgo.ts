@@ -1,4 +1,4 @@
-export function formatTimeAgo(timestamp: string): string {
+export function formatTimeAgo(timestamp: string, locale = 'en-US'): string {
   const now = new Date()
   const time = new Date(timestamp)
   const diffInMs = now.getTime() - time.getTime()
@@ -10,5 +10,5 @@ export function formatTimeAgo(timestamp: string): string {
   if (diffInMinutes < 60) return `${diffInMinutes}m`
   if (diffInHours < 24) return `${diffInHours}h`
   if (diffInDays < 7) return `${diffInDays}d`
-  return time.toLocaleDateString('en-US', { month: 'short', day: 'numeric' })
+  return time.toLocaleDateString(locale, { month: 'short', day: 'numeric' })
 }

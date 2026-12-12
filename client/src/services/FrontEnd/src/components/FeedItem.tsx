@@ -40,7 +40,7 @@ import { translateTextDetailed, detectScript } from '~/utils/translate'
 import { useViewerLanguage } from '~/hooks/useViewerLanguage'
 import { useMyRole } from '~/hooks/useMyRole'
 import { languageName } from '~/constants/languages'
-import { useT } from '~/i18n/I18nProvider'
+import { useLocale, useT } from '~/i18n/I18nProvider'
 import { cawUrl } from '~/utils/cawUrl'
 import { useBlockedUsersStore } from '~/store/blockedUsersStore'
 import { ShareModal } from './ShareModal'
@@ -225,6 +225,7 @@ const FeedItem: React.FC<{ item: CawItem; isMainPost?: boolean; isReply?: boolea
   const [knownSourceLanguage, setKnownSourceLanguage] = useState<string | null>(null)
   const viewerLang = useViewerLanguage()
   const t = useT()
+  const locale = useLocale()
   const [isRetrying, setIsRetrying] = useState(false)
   const [showMuteWordsModal, setShowMuteWordsModal] = useState(false)
   const [showMuteConfirmModal, setShowMuteConfirmModal] = useState(false)
@@ -259,7 +260,7 @@ const FeedItem: React.FC<{ item: CawItem; isMainPost?: boolean; isReply?: boolea
       ? t('post.recawed_by_you')
       : t('post.recawed_by', { name: item.user.displayName || item.user.username });
     headline = item.timestamp
-      ? `${recawWho} · ${formatTimeAgo(item.timestamp)}`
+      ? `${recawWho} · ${formatTimeAgo(item.timestamp, locale)}`
       : recawWho;
     useItem = item.parent;
     isRecaw = true;
@@ -1364,7 +1365,7 @@ const FeedItem: React.FC<{ item: CawItem; isMainPost?: boolean; isReply?: boolea
                     <span className={`text-sm transition-colors duration-300 ${
                       isDark ? 'text-gray-500' : 'text-gray-500'
                     }`}>
-                      · {formatTimeAgo(useItem.timestamp)}
+                      · {formatTimeAgo(useItem.timestamp, locale)}
                     </span>
                     {item.status === 'FAILED' && (
                       <div className="flex flex-wrap items-center gap-1">
