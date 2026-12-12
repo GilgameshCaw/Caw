@@ -1,4 +1,4 @@
-import React, { useState, useRef } from 'react'
+import React, { useState, useRef, useEffect, useCallback } from 'react'
 import ModalWrapper from './ModalWrapper'
 import ModalHeader from './ModalHeader'
 import { useTheme } from '~/hooks/useTheme'
@@ -25,6 +25,14 @@ const BugReportModal: React.FC<BugReportModalProps> = ({ isOpen, onClose }) => {
   const [description, setDescription] = useState('')
   const [images, setImages] = useState<File[]>([])
   const [previews, setPreviews] = useState<string[]>([])
+  const previewUrls = useRef(new Set<string>())
+
+  const clearPreviews = useCallback(() => {
+    previewUrls.current.forEach(url => URL.revokeObjectURL(url))
+    previewUrls.current.clear()
+  }, [])
+
+  useEffect(() => clearPreviews, [clearPreviews])
   const { isSubmitting, submitted, error, setError, handleSubmit: formSubmit, reset: resetForm } = useFormSubmit()
   const fileInputRef = useRef<HTMLInputElement>(null)
   const [isDragging, setIsDragging] = useState(false)
@@ -38,7 +46,9 @@ const BugReportModal: React.FC<BugReportModalProps> = ({ isOpen, onClose }) => {
     }
     const newImages = [...images, ...imageFiles].slice(0, 3)
     setImages(newImages)
-    setPreviews(newImages.map(f => URL.createObjectURL(f)))
+    const added = imageFiles.map(file => URL.createObjectURL(file))
+    added.forEach(url => previewUrls.current.add(url))
+    setPreviews(prev => [...prev, ...added])
     setError('')
   }
 
@@ -66,7 +76,8 @@ const BugReportModal: React.FC<BugReportModalProps> = ({ isOpen, onClose }) => {
   }
 
   const removeImage = (index: number) => {
-    URL.revokeObjectURL(previews[index])
+    const url = previews[index]
+    if (previewUrls.current.delete(url)) URL.revokeObjectURL(url)
     setImages(prev => prev.filter((_, i) => i !== index))
     setPreviews(prev => prev.filter((_, i) => i !== index))
   }
@@ -97,7 +108,7 @@ const BugReportModal: React.FC<BugReportModalProps> = ({ isOpen, onClose }) => {
   }
 
   const handleClose = () => {
-    previews.forEach(p => URL.revokeObjectURL(p))
+    clearPreviews()
     setFeedbackType('bug')
     setDescription('')
     setImages([])
