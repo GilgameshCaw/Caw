@@ -60,33 +60,18 @@ const packedIface = new Interface(PACKED_ABI)
 // — proofs commit to specific packedActions bytes, and the validator rebuilds
 // those every batch. If the process restarts, in-flight proofs are lost; that's
 // fine, the next sig-path submit is the recovery.
-interface StagedZkProof {
-  packedActions: string
-  packedSigs: string
-  signers: string         // packed 20-byte addresses, 0x-prefixed hex
-  proof: string           // Groth16 proof bytes, 0x-prefixed hex
-  domainSeparator: string // sanity-check field; mismatch here is a bug
-}
-const zkProofCache = new Map<string, StagedZkProof>()
+import {
+  createZkPreflightRefresher,
+  createZkProofManager,
+  parseZkBreakevenThreshold,
+  type StagedZkProof,
+} from './zkProofManager'
 
-/** Cache key for a (packedActions, packedSigs) tuple. */
-function zkCacheKey(packedActions: string, packedSigs: string): string {
-  return keccak256(solidityPacked(['bytes', 'bytes'], [packedActions, packedSigs]))
-}
-
-/** Non-mutating: returns the staged proof if any. */
-function peekZkProof(packedActions: string, packedSigs: string): StagedZkProof | null {
-  return zkProofCache.get(zkCacheKey(packedActions, packedSigs)) ?? null
-}
-
-/** Single-use: reads + deletes. Caller must be the one actually submitting. */
-function consumeZkProof(packedActions: string, packedSigs: string): StagedZkProof | null {
-  const key = zkCacheKey(packedActions, packedSigs)
-  const p = zkProofCache.get(key)
-  if (!p) return null
-  zkProofCache.delete(key)
-  return p
-}
+const zkProofManager = createZkProofManager()
+const zkPreflightRefresher = createZkPreflightRefresher<{ call: (tx: { to: string; data: string }) => Promise<string> }>({
+  isReady: () => zkProofManager.hasPreflightConstants(),
+  refresh: (provider) => initZkPreflightConstants(provider),
+})
 
 function isZkProverEnabled(): boolean {
   return process.env.ZK_PROVER_ENABLED === '1'
@@ -95,14 +80,7 @@ function isZkProverEnabled(): boolean {
 // Break-even threshold: ZK path costs ~265K gas for verifier + ~7.4K per action
 // saved vs ecrecover. Sig path costs ~8.6K per action. Cross-over is n≈70.
 // Configurable so operators can tune for their gas price environment.
-const ZK_BREAKEVEN_THRESHOLD = Number(process.env.ZK_BREAKEVEN_THRESHOLD ?? 70)
-
-// Pre-flight constants fetched once at validator startup (M-1, M-2).
-// Populated by initZkPreflightConstants() which is called after initializeConnection().
-// null = not yet fetched; mismatched proofs are rejected before encodeProcessActionsCalldata
-// is reached.
-let EXPECTED_DOMAIN_HASH: string | null = null
-let EXPECTED_ZK_VKEY: string | null = null
+const ZK_BREAKEVEN_THRESHOLD = parseZkBreakevenThreshold(process.env.ZK_BREAKEVEN_THRESHOLD, 70)
 
 // Minimal ABI entries for zkProgramVKey — not in the generated ABI because it
 // was added after the last codegen run.
@@ -114,30 +92,36 @@ const zkViewIface = new Interface(ZK_VIEW_ABI)
 /**
  * Fetch eip712DomainHash and zkProgramVKey from the deployed CawActions contract
  * once at startup. Safe to re-call on reconnect — values are immutable on-chain.
- * Failures are non-fatal: constants remain null and the ZK checks below become
- * no-ops (i.e. a misconfigured validator still submits; it just wastes gas rather
- * than crashing). A CRITICAL log on startup makes the failure visible.
+ * Failures are non-fatal: constants remain null and ZK submission stays fail-closed
+ * (falling back to the sig path) until both constants are populated.
  */
 export async function initZkPreflightConstants(provider: { call: (tx: { to: string; data: string }) => Promise<string> }): Promise<void> {
-  try {
-    // eip712DomainHash() is in the generated cawActionsAbi
-    const domainIface = new Interface([
-      'function eip712DomainHash() view returns (bytes32)',
-    ])
-    const domainData = domainIface.encodeFunctionData('eip712DomainHash', [])
-    const domainResult = await provider.call({ to: CAW_ACTIONS_ADDRESS, data: domainData })
-    EXPECTED_DOMAIN_HASH = domainIface.decodeFunctionResult('eip712DomainHash', domainResult)[0] as string
-    console.log(`[Validator/ZK] Cached eip712DomainHash: ${EXPECTED_DOMAIN_HASH}`)
-  } catch (err: any) {
-    console.error(`[Validator/ZK] CRITICAL: Failed to fetch eip712DomainHash — domainSeparator pre-flight disabled: ${err.message}`)
+  const current = zkProofManager.getPreflightConstants()
+  if (current.expectedDomainHash === null) {
+    try {
+      // eip712DomainHash() is in the generated cawActionsAbi
+      const domainIface = new Interface([
+        'function eip712DomainHash() view returns (bytes32)',
+      ])
+      const domainData = domainIface.encodeFunctionData('eip712DomainHash', [])
+      const domainResult = await provider.call({ to: CAW_ACTIONS_ADDRESS, data: domainData })
+      const expectedDomainHash = domainIface.decodeFunctionResult('eip712DomainHash', domainResult)[0] as string
+      zkProofManager.setPreflightConstants({ expectedDomainHash })
+      console.log(`[Validator/ZK] Cached eip712DomainHash: ${expectedDomainHash}`)
+    } catch (err: any) {
+      console.error(`[Validator/ZK] CRITICAL: Failed to fetch eip712DomainHash — ZK path fail-closed: ${err.message}`)
+    }
   }
-  try {
-    const vkeyData = zkViewIface.encodeFunctionData('zkProgramVKey', [])
-    const vkeyResult = await provider.call({ to: CAW_ACTIONS_ADDRESS, data: vkeyData })
-    EXPECTED_ZK_VKEY = zkViewIface.decodeFunctionResult('zkProgramVKey', vkeyResult)[0] as string
-    console.log(`[Validator/ZK] Cached zkProgramVKey: ${EXPECTED_ZK_VKEY}`)
-  } catch (err: any) {
-    console.error(`[Validator/ZK] CRITICAL: Failed to fetch zkProgramVKey — vkey pre-flight disabled: ${err.message}`)
+  if (current.expectedZkVkey === null) {
+    try {
+      const vkeyData = zkViewIface.encodeFunctionData('zkProgramVKey', [])
+      const vkeyResult = await provider.call({ to: CAW_ACTIONS_ADDRESS, data: vkeyData })
+      const expectedZkVkey = zkViewIface.decodeFunctionResult('zkProgramVKey', vkeyResult)[0] as string
+      zkProofManager.setPreflightConstants({ expectedZkVkey })
+      console.log(`[Validator/ZK] Cached zkProgramVKey: ${expectedZkVkey}`)
+    } catch (err: any) {
+      console.error(`[Validator/ZK] CRITICAL: Failed to fetch zkProgramVKey — ZK path fail-closed: ${err.message}`)
+    }
   }
 }
 
@@ -145,30 +129,20 @@ export async function initZkPreflightConstants(provider: { call: (tx: { to: stri
  * Stage a proof for a batch the validator will submit later. Producer side
  * of the cache. Called from the (still dormant) background prover.
  *
- * Rejects the proof immediately if its vkey doesn't match the deployed
- * zkProgramVKey immutable (M-2). A mismatch means the prover binary is stale
- * relative to the on-chain deployment.
+ * Rejects the proof immediately (fail-closed) if pre-flight constants are not
+ * initialized or if vkey / domainSeparator / signersHash do not match.
  */
-export function stageZkProof(p: StagedZkProof & { vkey: string }): void {
-  if (EXPECTED_ZK_VKEY !== null && p.vkey !== EXPECTED_ZK_VKEY) {
-    console.error(
-      `[Validator/ZK] CRITICAL: stageZkProof rejected — vkey mismatch. ` +
-      `Prover returned ${p.vkey}, deployed contract expects ${EXPECTED_ZK_VKEY}. ` +
-      `Falling back to sig path. Update the prover binary.`
-    )
-    return
-  }
-  zkProofCache.set(zkCacheKey(p.packedActions, p.packedSigs), p)
+export function stageZkProof(p: StagedZkProof & { vkey: string }): boolean {
+  return zkProofManager.stageZkProof(p)
 }
 
 /**
  * Pick the right CawActions calldata for this batch.
  *
- * Returns ZK-path calldata if (a) the env flag is on AND (b) a matching
- * proof is staged in the cache AND (c) batch size meets the break-even
- * threshold AND (d) the staged proof's domainSeparator matches the deployed
- * contract. Otherwise returns the sig-path calldata. Callers don't branch
- * on the result — they just send the bytes.
+ * Returns ZK-path calldata if (a) the env flag is on AND (b) pre-flight constants
+ * are populated AND (c) a matching non-expired proof is staged in the cache AND
+ * (d) batch size meets the break-even threshold. Otherwise returns the sig-path
+ * calldata. Callers don't branch on the result — they just send the bytes.
  */
 function encodeProcessActionsCalldata(
   validatorId: number,
@@ -176,43 +150,32 @@ function encodeProcessActionsCalldata(
   quote: { withdrawFee: bigint; withdrawLzTokenAmount: bigint },
   opts: { consume: boolean },
 ): { calldata: string; isZk: boolean } {
-  if (isZkProverEnabled()) {
-    // L-1: Below break-even, sig path is cheaper (~25% less gas at n<70).
-    if (multiData.actions.length >= ZK_BREAKEVEN_THRESHOLD) {
-      const staged = opts.consume
-        ? consumeZkProof(multiData.packedActions, multiData.packedSigs)
-        : peekZkProof(multiData.packedActions, multiData.packedSigs)
-      if (staged) {
-        // M-1: Reject proof if domainSeparator doesn't match deployed contract.
-        if (EXPECTED_DOMAIN_HASH !== null && staged.domainSeparator !== EXPECTED_DOMAIN_HASH) {
-          console.error(
-            `[Validator/ZK] CRITICAL: Proof domainSeparator mismatch — dropping staged proof, falling back to sig path. ` +
-            `Staged: ${staged.domainSeparator}, expected: ${EXPECTED_DOMAIN_HASH}`
-          )
-          // Proof is already consumed from cache if consume=true; don't re-stage it.
-        } else {
-          const calldata = packedIface.encodeFunctionData('processActionsWithZkSigs', [
-            validatorId,
-            multiData.packedActions,
-            multiData.packedSigs,
-            staged.signers,
-            staged.proof,
-            quote.withdrawFee,
-            quote.withdrawLzTokenAmount,
-          ])
-          return { calldata, isZk: true }
-        }
-      }
-    }
-  }
-  const calldata = packedIface.encodeFunctionData('processActions', [
-    validatorId,
-    multiData.packedActions,
-    multiData.packedSigs,
-    quote.withdrawFee,
-    quote.withdrawLzTokenAmount,
-  ])
-  return { calldata, isZk: false }
+  return zkProofManager.selectProcessActionsCalldata({
+    isZkEnabled: isZkProverEnabled(),
+    actionsCount: multiData.actions.length,
+    breakevenThreshold: ZK_BREAKEVEN_THRESHOLD,
+    packedActions: multiData.packedActions,
+    packedSigs: multiData.packedSigs,
+    consume: opts.consume,
+    encodeZk: (staged) =>
+      packedIface.encodeFunctionData('processActionsWithZkSigs', [
+        validatorId,
+        multiData.packedActions,
+        multiData.packedSigs,
+        staged.signers,
+        staged.proof,
+        quote.withdrawFee,
+        quote.withdrawLzTokenAmount,
+      ]),
+    encodeSig: () =>
+      packedIface.encodeFunctionData('processActions', [
+        validatorId,
+        multiData.packedActions,
+        multiData.packedSigs,
+        quote.withdrawFee,
+        quote.withdrawLzTokenAmount,
+      ]),
+  })
 }
 
 // Thin wrapper so this service's existing callers don't need to pass prisma
@@ -1242,6 +1205,9 @@ export const validatorService: Service = {
 
     /** natstat: load all pending queue entries */
     async function fetchPendingQueue() {
+      if (isZkProverEnabled() && !zkProofManager.hasPreflightConstants()) {
+        void zkPreflightRefresher.maybeRefresh(httpProvider).catch(() => {})
+      }
       // Reset any 'processing' entries older than 30 seconds (likely stale from timeout/crash)
       const thirtySecondsAgo = new Date(Date.now() - 30 * 1000)
       const resetCount = await prisma.txQueue.updateMany({
