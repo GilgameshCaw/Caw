@@ -2,6 +2,7 @@ import React, { useState, useEffect, useRef, useCallback } from 'react'
 import { useTheme } from '~/hooks/useTheme'
 import { apiFetch } from '~/api/client'
 import { Link } from '~/utils/localizedRouter'
+import { parseSafeBugReportImageUrls } from '~/utils/bugReportImageUrls'
 const PAGE_SIZE = 50
 
 interface BugReport {
@@ -199,15 +200,19 @@ const BugReportsAdmin: React.FC = () => {
                 )}
 
                 {/* Images */}
-                {report.imageUrls && (
-                  <div className="flex gap-2 mt-3">
-                    {report.imageUrls.split('|||').map((url, i) => (
-                      <a key={i} href={url} target="_blank" rel="noopener noreferrer">
-                        <img src={url} className="w-24 h-24 object-cover rounded-lg border border-white/10" />
-                      </a>
-                    ))}
-                  </div>
-                )}
+                {(() => {
+                  const safeImages = parseSafeBugReportImageUrls(report.imageUrls)
+                  if (safeImages.length === 0) return null
+                  return (
+                    <div className="flex gap-2 mt-3">
+                      {safeImages.map((url, i) => (
+                        <a key={i} href={url} target="_blank" rel="noopener noreferrer">
+                          <img src={url} referrerPolicy="no-referrer" className="w-24 h-24 object-cover rounded-lg border border-white/10" />
+                        </a>
+                      ))}
+                    </div>
+                  )
+                })()}
 
                 {/* Actions */}
                 <div className="flex gap-2 mt-3 flex-wrap">

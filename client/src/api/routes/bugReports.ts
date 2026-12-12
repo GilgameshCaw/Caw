@@ -4,6 +4,7 @@ import {
   requireModerator,
   extractSession,
 } from '../middleware/auth'
+import { sanitizeBugReportImageUrls } from '../../utils/bugReportImageUrls'
 import Redis from 'ioredis'
 
 const router = Router()
@@ -72,7 +73,7 @@ router.post('/', async (req, res): Promise<void> => {
         username,
         stakedAmount: typeof stakedAmount === 'string' ? stakedAmount : null,
         description: trimmedDescription,
-        imageUrls: typeof imageUrls === 'string' ? imageUrls : null,
+        imageUrls: sanitizeBugReportImageUrls(imageUrls),
         page: typeof page === 'string' ? page.slice(0, 500) : null,
         userAgent: typeof userAgent === 'string' ? userAgent.slice(0, 500) : null
       }
