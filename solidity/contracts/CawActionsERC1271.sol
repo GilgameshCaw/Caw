@@ -99,7 +99,10 @@ contract CawActionsERC1271 {
     require(ctx.pos == packedActions.length, "Trailing bytes");
 
     if (ctx.withdrawCount > 0) {
+      require(msg.value == withdrawFee, "msg.value != withdrawFee");
       _executeWithdrawals(ctx, withdrawFee, withdrawLzTokenAmount);
+    } else {
+      require(msg.value == 0, "Unexpected ETH");
     }
   }
 
@@ -129,10 +132,12 @@ contract CawActionsERC1271 {
     uint256 pos = ctx.pos;
 
     // 2-byte groupSize header.
+    require(pos + 2 <= packedActions.length, "Truncated group header");
     uint256 groupSize;
     assembly { groupSize := shr(240, calldataload(add(packedActions.offset, pos))) }
     pos += 2;
     require(groupSize > 0, "Empty group");
+    require(pos + 23 <= packedActions.length, "Truncated action header");
 
     uint256 groupStart = pos;
 
@@ -200,16 +205,19 @@ contract CawActionsERC1271 {
   ) internal pure returns (uint256 endPos, bytes32 actionsHash) {
     bytes32[] memory hashes = new bytes32[](groupSize);
     for (uint256 i = 0; i < groupSize; ) {
+      require(pos + 23 <= packed.length, "Truncated action header");
       uint256 sliceStart = pos;
       uint256 w;
       assembly { w := calldataload(add(packed.offset, pos)) }
       uint8   at_i = uint8(w >> 248);
       uint256 rc_i = (w >> 80) & 0xFF;
+      uint256 ac_i = (w >> 72) & 0xFF;
 
       pos = _skipAction(packed, pos);
       hashes[i] = keccak256(packed[sliceStart:pos]);
 
       if (i > 0 && at_i == ACTION_WITHDRAW) {
+        require(ac_i > 0, "Missing withdraw amount");
         uint256 firstAmt = _readFirstAmountAt(packed, sliceStart + 23 + rc_i * 4);
         uint32 sid_i;
         assembly { sid_i := and(shr(216, calldataload(add(packed.offset, sliceStart))), 0xFFFFFFFF) }
@@ -340,7 +348,11 @@ contract CawActionsERC1271 {
     assembly { w := calldataload(add(packed.offset, pos)) }
     if (uint8(w >> 248) == ACTION_WITHDRAW) {
       uint256 rc = (w >> 80) & 0xFF;
-      uint256 firstAmt = _readFirstAmountAt(packed, pos + 23 + rc * 4);
+      uint256 ac = (w >> 72) & 0xFF;
+      require(ac > 0, "Missing withdraw amount");
+      uint256 amtOff = pos + 23 + rc * 4;
+      require(amtOff + 8 <= packed.length, "Truncated withdraw amount");
+      uint256 firstAmt = _readFirstAmountAt(packed, amtOff);
       _recordWithdraw(ctx, uint32((w >> 216) & 0xFFFFFFFF), firstAmt * 10**18);
     }
   }
@@ -354,6 +366,7 @@ contract CawActionsERC1271 {
   }
 
   function _skipAction(bytes calldata packed, uint256 pos) internal pure returns (uint256) {
+    require(pos + 23 <= packed.length, "Truncated action header");
     uint256 rc; uint256 ac;
     {
       uint256 w;
@@ -362,9 +375,12 @@ contract CawActionsERC1271 {
       ac = (w >> 72) & 0xFF;
     }
     uint256 amtEnd = pos + 23 + rc * 4 + ac * 8;
+    require(amtEnd + 2 <= packed.length, "Truncated action body");
     uint256 tl;
     assembly { tl := shr(240, calldataload(add(packed.offset, amtEnd))) }
-    return amtEnd + 2 + tl;
+    uint256 end = amtEnd + 2 + tl;
+    require(end <= packed.length, "Truncated action text");
+    return end;
   }
 
   function _readFirstAmountAt(bytes calldata packed, uint256 amtOff) internal pure returns (uint256 v) {
