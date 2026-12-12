@@ -86,9 +86,18 @@ export async function compressImage(file: File, preset: CompressionPreset = 'fee
 
   try {
     const compressed = await imageCompression(file, options)
-    // Sanity check: if compression somehow produced a LARGER file (rare,
-    // happens with already-optimized small JPEGs), use the original.
-    if (compressed.size >= file.size) return file
+    if (compressed.size >= file.size) {
+      const url = URL.createObjectURL(file)
+      try {
+        const image = new Image()
+        image.src = url
+        await image.decode()
+        if (Math.max(image.naturalWidth, image.naturalHeight) <= options.maxWidthOrHeight) return file
+      } finally {
+        URL.revokeObjectURL(url)
+      }
+    }
+
     console.log(
       `[compressImage] ${preset}: ${(file.size / 1024).toFixed(0)}KB → ` +
       `${(compressed.size / 1024).toFixed(0)}KB (${Math.round((1 - compressed.size / file.size) * 100)}% smaller)`,
