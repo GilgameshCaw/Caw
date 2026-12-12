@@ -282,6 +282,7 @@ contract CawProfileMarketplace is ReentrancyGuard {
         // blocklisted seller can no longer make the listing permanently unsellable.
         IERC20(listing.paymentToken).safeTransferFrom(msg.sender, address(this), price);
         pendingTokenPayouts[listing.seller][listing.paymentToken] += price;
+        emit TokenPayoutQueued(listing.seller, listing.paymentToken, price);
 
         // Transfer NFT to buyer and sync L2 (msg.value covers LZ fee)
         cawProfile.transferAndSync{value: msg.value}(
