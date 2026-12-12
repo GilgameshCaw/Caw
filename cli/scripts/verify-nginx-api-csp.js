@@ -1,5 +1,5 @@
 // Standalone verification of nginx /api/ CSP header isolation. Run: node cli/scripts/verify-nginx-api-csp.js
-import { CSP_POLICY, renderNginxConf } from '../src/steps/nginx.js'
+import { applyNginxPatches, CSP_POLICY, renderNginxConf } from '../src/steps/nginx.js'
 
 let failures = 0
 let count = 0
@@ -66,6 +66,39 @@ check('location / still emits static Content-Security-Policy', Boolean(spaBlock 
 // Count occurrences of the static CSP directive: once at TLS server level, once in location /
 const cspMatches = conf.split(cspDirective).length - 1
 check('server block and location / both emit static Content-Security-Policy', cspMatches, 2)
+
+// applyNginxPatches tests
+const expectedPatchName = 'explicitly set non-CSP security headers on /api/ so Express owns API CSP'
+
+// 1) Fresh renderNginxConf output is a no-op
+const freshResult = applyNginxPatches(conf)
+check('applyNginxPatches on fresh renderNginxConf is a no-op', freshResult.applied, [])
+check('applyNginxPatches on fresh renderNginxConf leaves text unchanged', freshResult.patched === conf, true)
+
+// 2) Legacy config (location /api/ without add_header directives) gets patched
+const legacyConf = conf.replace(
+  /location \/api\/ \{([^}]*)\}/,
+  (_, body) => `location /api/ {${body.replace(/^\s*add_header\b.*$/gm, '')}}`,
+)
+const legacyApiBefore = extractBlock(legacyConf, /location\s+\/api\/\s*\{/)
+check('legacy location /api/ initially has no add_header', Boolean(legacyApiBefore && legacyApiBefore.includes('add_header ')), false)
+
+const patchedResult = applyNginxPatches(legacyConf)
+check('applyNginxPatches reports the /api/ security header patch in applied', patchedResult.applied, [expectedPatchName])
+const patchedApiBlock = extractBlock(patchedResult.patched, /location\s+\/api\/\s*\{/)
+for (const header of requiredHeaders) {
+  check(`patched location /api/ contains ${header.split(' ')[1]}`, Boolean(patchedApiBlock && patchedApiBlock.includes(header)), true)
+}
+check(
+  'patched location /api/ does not emit add_header Content-Security-Policy',
+  Boolean(patchedApiBlock && /add_header\s+Content-Security-Policy\b/.test(patchedApiBlock)),
+  false,
+)
+
+// 3) Idempotency: running applyNginxPatches a second time is a no-op
+const secondPass = applyNginxPatches(patchedResult.patched)
+check('applyNginxPatches second pass is idempotent (applied: [])', secondPass.applied, [])
+check('applyNginxPatches second pass leaves text unchanged', secondPass.patched === patchedResult.patched, true)
 
 console.log(`\n${count - failures}/${count} passed`)
 process.exit(failures > 0 ? 1 : 0)
