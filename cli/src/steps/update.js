@@ -6,6 +6,7 @@
 import { execSync, execFileSync } from 'child_process'
 import fs from 'fs'
 import path from 'path'
+import { parseEnv } from 'node:util'
 import inquirer from 'inquirer'
 import ora from 'ora'
 import { section, success, dim, brand, warn, err } from '../utils/ui.js'
@@ -360,13 +361,8 @@ export async function planMigrations(installDir) {
 export function readDatabaseUrl(installDir) {
   const envPath = path.join(installDir, 'client', '.env')
   if (!fs.existsSync(envPath)) return null
-  const txt = fs.readFileSync(envPath, 'utf8')
-  const m = /^DATABASE_URL=(.+)$/m.exec(txt)
-  if (!m) return null
-  // Strip wrapping quotes (operators sometimes quote the value because
-  // the URL contains `&`, which would otherwise be treated as a shell
-  // operator if .env is sourced via `set -a; source .env`).
-  let url = m[1].replace(/^["']|["']$/g, '')
+  let url = parseEnv(fs.readFileSync(envPath, 'utf8')).DATABASE_URL
+  if (!url) return null
   // Strip Prisma-only query params before handing to psql. Prisma
   // understands connection_limit / pool_timeout / schema etc, but
   // psql rejects them with "invalid URI query parameter". We use psql
