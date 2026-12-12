@@ -95,10 +95,9 @@ const FaucetPage: React.FC = () => {
   }
 
   const isValidAmount = (amount: string) => {
-    if (!amount) return false
-    // Check if it's a valid number (allows decimals)
-    const num = parseFloat(amount)
-    return !isNaN(num) && num > 0
+    if (!/^(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)$/.test(amount)) return false
+    const value = Number(amount)
+    return Number.isFinite(value) && value > 0
   }
 
   const getDisplayAmount = () => {
