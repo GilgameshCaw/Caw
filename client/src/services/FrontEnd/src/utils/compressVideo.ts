@@ -90,6 +90,10 @@ export async function compressVideo(file: File, preset: VideoPreset = 'feed'): P
   video.playsInline = true
   video.preload = 'auto'
 
+  const tracks = new Set<MediaStreamTrack>()
+  let recorder: MediaRecorder | undefined
+  let playbackTimer: ReturnType<typeof setTimeout> | undefined
+  let cancelDraw: (() => void) | undefined
   try {
     await waitForMetadata(video)
 
@@ -112,6 +116,8 @@ export async function compressVideo(file: File, preset: VideoPreset = 'feed'): P
       ? (canvas as any).captureStream(30)
       : (canvas as any).mozCaptureStream?.(30)
     if (!canvasStream) throw new Error('Canvas captureStream not supported.')
+    const canvasTracks: MediaStreamTrack[] = canvasStream.getTracks()
+    canvasTracks.forEach(track => tracks.add(track))
 
     // Pull audio off the source video. Some browsers gate this behind
     // CORS / EME flags, in which case we record video-only.
@@ -121,6 +127,8 @@ export async function compressVideo(file: File, preset: VideoPreset = 'feed'): P
         ? (video as any).captureStream()
         : (video as any).mozCaptureStream?.()
       const audioTracks = sourceStream?.getAudioTracks?.() ?? []
+      const sourceTracks: MediaStreamTrack[] = sourceStream?.getTracks?.() ?? []
+      sourceTracks.forEach(track => tracks.add(track))
       if (audioTracks.length > 0) {
         audioStream = new MediaStream([audioTracks[0]])
       }
@@ -133,21 +141,22 @@ export async function compressVideo(file: File, preset: VideoPreset = 'feed'): P
     if (audioStream) combinedTracks.push(...audioStream.getAudioTracks())
     const combined = new MediaStream(combinedTracks)
 
-    const recorder = new MediaRecorder(combined, {
+    const activeRecorder = recorder = new MediaRecorder(combined, {
       mimeType: recorderMime,
       videoBitsPerSecond: cfg.videoBitsPerSecond,
       audioBitsPerSecond: cfg.audioBitsPerSecond,
     })
 
     const chunks: Blob[] = []
-    recorder.ondataavailable = e => { if (e.data.size > 0) chunks.push(e.data) }
+    activeRecorder.ondataavailable = e => { if (e.data.size > 0) chunks.push(e.data) }
 
     const recordingDone = new Promise<Blob>((resolve, reject) => {
-      recorder.onstop = () => resolve(new Blob(chunks, { type: recorderMime }))
-      recorder.onerror = (e: any) => reject(e?.error || new Error('MediaRecorder error'))
+      activeRecorder.onstop = () => resolve(new Blob(chunks, { type: recorderMime }))
+      activeRecorder.onerror = (e: any) => reject(e?.error || new Error('MediaRecorder error'))
     })
 
-    recorder.start(1000) // 1s timeslices — a few chunks for a 30s clip
+    void recordingDone.catch(() => {})
+    activeRecorder.start(1000) // 1s timeslices — a few chunks for a 30s clip
 
     // Render frames onto the canvas as the video plays. requestVideoFrameCallback
     // is the modern, drift-free way to do this; fall back to rAF for older
@@ -156,9 +165,11 @@ export async function compressVideo(file: File, preset: VideoPreset = 'feed'): P
       if (video.paused || video.ended) return
       ctx.drawImage(video, 0, 0, width, height)
       if ('requestVideoFrameCallback' in video) {
-        (video as any).requestVideoFrameCallback(drawLoop)
+        const frame = video.requestVideoFrameCallback(drawLoop)
+        cancelDraw = () => video.cancelVideoFrameCallback(frame)
       } else {
-        requestAnimationFrame(drawLoop)
+        const frame = requestAnimationFrame(drawLoop)
+        cancelDraw = () => cancelAnimationFrame(frame)
       }
     }
 
@@ -166,14 +177,14 @@ export async function compressVideo(file: File, preset: VideoPreset = 'feed'): P
     drawLoop()
 
     // Wait for the source to finish playing, then stop the recorder.
-    await new Promise<void>((resolve) => {
+    await Promise.race([recordingDone, new Promise<void>((resolve) => {
       video.onended = () => resolve()
       // Safety: if the source video has no duration metadata or the
       // 'ended' event somehow doesn't fire, bail after duration + 2s.
       const safety = (video.duration || 60) * 1000 + 2000
-      setTimeout(resolve, safety)
-    })
-    recorder.stop()
+      playbackTimer = setTimeout(resolve, safety)
+    })])
+    if (activeRecorder.state !== 'inactive') activeRecorder.stop()
 
     const blob = await recordingDone
     const ext = recorderMime.includes('mp4') ? '.mp4' : '.webm'
@@ -194,6 +205,11 @@ export async function compressVideo(file: File, preset: VideoPreset = 'feed'): P
     )
     return { file: out, transcoded: true }
   } finally {
+    clearTimeout(playbackTimer)
+    cancelDraw?.()
+    video.onended = null
+    if (recorder && recorder.state !== 'inactive') recorder.stop()
+    tracks.forEach(track => track.stop())
     URL.revokeObjectURL(sourceUrl)
     video.src = ''
     video.load()
@@ -203,17 +219,22 @@ export async function compressVideo(file: File, preset: VideoPreset = 'feed'): P
 function waitForMetadata(video: HTMLVideoElement): Promise<void> {
   return new Promise((resolve, reject) => {
     if (video.readyState >= 1 && video.videoWidth > 0) return resolve()
-    video.onloadedmetadata = () => resolve()
-    video.onerror = () => reject(new Error('Failed to load video metadata.'))
-    // Hard timeout — a corrupt or unsupported source shouldn't hang the
-    // composer forever.
-    setTimeout(() => reject(new Error('Video metadata load timed out.')), 15000)
+    const finish = (error?: Error) => {
+      clearTimeout(timer)
+      video.onloadedmetadata = null
+      video.onerror = null
+      if (error) reject(error)
+      else resolve()
+    }
+    const timer = setTimeout(() => finish(new Error('Video metadata load timed out.')), 15000)
+    video.onloadedmetadata = () => finish()
+    video.onerror = () => finish(new Error('Failed to load video metadata.'))
   })
 }
 
 function fitWithin(srcW: number, srcH: number, maxDim: number): { width: number; height: number } {
   if (srcW <= maxDim && srcH <= maxDim) return { width: srcW, height: srcH }
   const ratio = srcW / srcH
-  if (srcW >= srcH) return { width: maxDim, height: Math.round(maxDim / ratio) }
-  return { width: Math.round(maxDim * ratio), height: maxDim }
+  if (srcW >= srcH) return { width: maxDim, height: Math.max(1, Math.round(maxDim / ratio)) }
+  return { width: Math.max(1, Math.round(maxDim * ratio)), height: maxDim }
 }
