@@ -4,6 +4,7 @@ import {
   handleSessionRevoked,
   handleAuthenticated,
   processL2EventBatch,
+  MAX_PG_BIGINT,
   type L2EventHandlerDeps,
   type L2EventItem,
 } from '../../../src/services/ChainSyncService/l2EventHandlers'
@@ -390,5 +391,81 @@ describe('ChainSyncService L2 event handlers & cursor hold (M6-1)', () => {
 
     expect(txQueueRows[0].pendingQuickSignTxHash).to.equal(null)
     expect(txQueueRows[0].status).to.equal('pending')
+  })
+
+  it('(8) clamps uint64 expiry > MAX_PG_BIGINT to MAX_PG_BIGINT and preserves revokedAt/spent on replay', async () => {
+    const store = new Map<string, any>()
+    const deps = makeDeps({
+      sessionKeyFindUnique: async (args: any) => {
+        const { ownerAddress, sessionAddress } = args.where.ownerAddress_sessionAddress
+        return store.get(`${ownerAddress}:${sessionAddress}`) ?? null
+      },
+      sessionKeyUpsert: async (args: any) => {
+        const { ownerAddress, sessionAddress } = args.where.ownerAddress_sessionAddress
+        const key = `${ownerAddress}:${sessionAddress}`
+        const existing = store.get(key)
+        if (existing) {
+          store.set(key, { ...existing, ...args.update })
+        } else {
+          store.set(key, {
+            ...args.create,
+            revokedAt: null,
+            spent: '0',
+          })
+        }
+        return store.get(key)
+      },
+    })
+
+    const hugeExpiryArgs = { ...sampleCreatedArgs, expiry: 1n << 63n } // 2^63 (exceeds INT8 max)
+
+    // 1st run: clamped to MAX_PG_BIGINT and returns true (cursor advances)
+    const ok1 = await processL2EventBatch([{ kind: 'created', ev: { args: hugeExpiryArgs } }], deps)
+    expect(ok1).to.equal(true)
+
+    const key = `${OWNER.toLowerCase()}:${SESSION.toLowerCase()}`
+    const row = store.get(key)
+    expect(row.expiry).to.equal(MAX_PG_BIGINT)
+
+    // Simulate revocation + spend before replay
+    row.revokedAt = new Date('2026-12-12T00:00:00Z')
+    row.spent = '777'
+
+    // 2nd run (replay of same huge-expiry event): matches clamped expiry, preserves revokedAt & spent
+    const ok2 = await processL2EventBatch([{ kind: 'created', ev: { args: hugeExpiryArgs } }], deps)
+    expect(ok2).to.equal(true)
+    expect(store.get(key).expiry).to.equal(MAX_PG_BIGINT)
+    expect(store.get(key).revokedAt).to.not.equal(null)
+    expect(store.get(key).spent).to.equal('777')
+  })
+
+  it('(9) skips permanent data errors (P2020) so cursor advances, while still holding cursor on transient DB errors (P1001 / Error)', async () => {
+    const p2020 = Object.assign(new Error('Value out of range for the type'), { code: 'P2020' })
+    const p1001 = Object.assign(new Error('Can not reach database server'), { code: 'P1001' })
+
+    // Permanent data error (P2020) -> skipped, returns true so cursor advances
+    const depsPermanent = makeDeps({
+      sessionKeyUpsert: async () => { throw p2020 },
+      sessionKeyUpdateMany: async () => { throw p2020 },
+      networkAuthUpsert: async () => { throw p2020 },
+    })
+    const batch: L2EventItem[] = [
+      { kind: 'created', ev: { args: sampleCreatedArgs } },
+      { kind: 'revoked', ev: { args: sampleRevokedArgs } },
+      { kind: 'authed', ev: { args: sampleAuthedArgs } },
+    ]
+    expect(await processL2EventBatch(batch, depsPermanent)).to.equal(true)
+
+    // Transient DB error (P1001) -> held, returns false
+    const depsTransientP1001 = makeDeps({
+      sessionKeyUpsert: async () => { throw p1001 },
+    })
+    expect(await processL2EventBatch([{ kind: 'created', ev: { args: sampleCreatedArgs } }], depsTransientP1001)).to.equal(false)
+
+    // Generic Error -> held, returns false
+    const depsGeneric = makeDeps({
+      networkAuthUpsert: async () => { throw new Error('unexpected DB error') },
+    })
+    expect(await processL2EventBatch([{ kind: 'authed', ev: { args: sampleAuthedArgs } }], depsGeneric)).to.equal(false)
   })
 })
