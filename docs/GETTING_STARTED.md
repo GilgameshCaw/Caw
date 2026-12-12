@@ -12,8 +12,8 @@
 
 ### 1. Clone the Repository
 ```bash
-git clone https://github.com/your-org/CAW-nfts.git
-cd CAW-nfts
+git clone https://github.com/GilgameshCaw/Caw.git
+cd Caw
 ```
 
 ### 2. Install Dependencies
