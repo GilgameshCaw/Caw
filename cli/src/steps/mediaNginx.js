@@ -249,6 +249,23 @@ export async function configureMediaNginx(installDir) {
   const sitesAvailable = `/etc/nginx/sites-available/${mediaHost}`
   const sitesEnabled = `/etc/nginx/sites-enabled/${mediaHost}`
 
+  const entry = fs.lstatSync(sitesEnabled, { throwIfNoEntry: false })
+  const symlinkPresent = entry !== undefined
+  if (entry) {
+    let pointsToAvailable = false
+    if (entry.isSymbolicLink()) {
+      const target = path.resolve(path.dirname(sitesEnabled), fs.readlinkSync(sitesEnabled))
+      pointsToAvailable = target === sitesAvailable
+      if (!pointsToAvailable && fs.existsSync(sitesEnabled) && fs.existsSync(sitesAvailable)) {
+        pointsToAvailable = fs.realpathSync(sitesEnabled) === fs.realpathSync(sitesAvailable)
+      }
+    }
+    if (!pointsToAvailable) {
+      console.log(warn('  Unexpected nginx site link: ' + sitesEnabled + ' (expected target ' + sitesAvailable + ')'))
+      return { status: 'foreign-link', mediaHost }
+    }
+  }
+
   // proxy_cache_path needs the parent directory to exist before nginx -t
   // will succeed. nginx workers (www-data) need to be able to write under
   // it. A fresh Ubuntu install has no /var/cache/nginx at all, so create
@@ -276,7 +293,6 @@ export async function configureMediaNginx(installDir) {
   // that matched but no symlink left the vhost inactive forever. The
   // nginx-test belt-and-braces is cheap and surfaces problems like a
   // missing /var/cache/nginx that earlier attempts left behind.
-  const symlinkPresent = fs.existsSync(sitesEnabled)
   if (existing === conf && symlinkPresent) {
     try {
       execSync('nginx -t', { stdio: 'pipe' })
@@ -295,7 +311,7 @@ export async function configureMediaNginx(installDir) {
   const spinner = ora('Writing media-host server block...').start()
   try {
     fs.writeFileSync(sitesAvailable, conf)
-    if (!fs.existsSync(sitesEnabled)) fs.symlinkSync(sitesAvailable, sitesEnabled)
+    if (!symlinkPresent) fs.symlinkSync(sitesAvailable, sitesEnabled)
     spinner.succeed(`Wrote ${sitesAvailable}`)
   } catch (e) {
     spinner.fail('Failed to write media nginx config')
