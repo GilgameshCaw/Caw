@@ -1,7 +1,5 @@
 import React, { useState, useRef, useEffect } from 'react'
-import { createPortal } from 'react-dom'
 import {
-  HiOutlineX,
   HiOutlinePlay,
   HiOutlinePause,
   HiOutlineVolumeUp,
@@ -35,7 +33,7 @@ let userWantsAudio = false
 
 /** Video player for posts. Mobile = native browser controls (familiar UX,
  * accessibility, buffering indicator). Desktop = custom hover overlay
- * (no browser chrome, cleaner look, fullscreen modal). */
+ * (no browser chrome, cleaner look, native fullscreen). */
 const PostVideo: React.FC<{ url: string; onError?: () => void }> = ({ url, onError }) => {
   const [isDesktop, setIsDesktop] = useState(false)
   useEffect(() => {
@@ -51,14 +49,13 @@ const PostVideo: React.FC<{ url: string; onError?: () => void }> = ({ url, onErr
   const [currentTime, setCurrentTime] = useState(0)
   const [duration, setDuration] = useState(0)
   const [isMuted, setIsMuted] = useState(true)
-  const [showFullscreen, setShowFullscreen] = useState(false)
+  const [isFullscreen, setIsFullscreen] = useState(false)
 
   useEffect(() => {
-    if (!showFullscreen) return
-    const onKey = (e: KeyboardEvent) => { if (e.key === 'Escape') setShowFullscreen(false) }
-    window.addEventListener('keydown', onKey)
-    return () => window.removeEventListener('keydown', onKey)
-  }, [showFullscreen])
+    const syncFullscreen = () => setIsFullscreen(document.fullscreenElement === videoRef.current)
+    document.addEventListener('fullscreenchange', syncFullscreen)
+    return () => document.removeEventListener('fullscreenchange', syncFullscreen)
+  }, [])
 
   // Track explicit user-initiated pauses so the IntersectionObserver
   // below doesn't auto-resume a video the user deliberately stopped.
@@ -239,6 +236,7 @@ const PostVideo: React.FC<{ url: string; onError?: () => void }> = ({ url, onErr
           preload="metadata"
           className="w-full h-auto max-h-[32rem] block outline-none cursor-pointer"
           onClick={togglePlay}
+          controls={isFullscreen}
           onPlay={() => { setIsPlaying(true); videoUserPausedRef.current = false }}
           onPause={(e) => {
             setIsPlaying(false)
@@ -277,38 +275,19 @@ const PostVideo: React.FC<{ url: string; onError?: () => void }> = ({ url, onErr
             />
             <span className="text-[11px] text-white tabular-nums shrink-0">{fmt(currentTime)} / {fmt(duration)}</span>
             <button
-              onClick={(e) => { e.stopPropagation(); setShowFullscreen(true) }}
+              onClick={(e) => {
+                e.stopPropagation()
+                void videoRef.current?.requestFullscreen().catch(() => {})
+              }}
               className="text-white hover:opacity-80 shrink-0 cursor-pointer"
               title="Fullscreen"
+              disabled={!document.fullscreenEnabled}
             >
               <HiOutlineArrowsExpand className="w-5 h-5" />
             </button>
           </div>
         </div>
       </div>
-      {showFullscreen && createPortal(
-        <div
-          className="fixed inset-0 z-[10000] bg-black/95 flex items-center justify-center p-4"
-          onClick={() => setShowFullscreen(false)}
-        >
-          <button
-            onClick={(e) => { e.stopPropagation(); setShowFullscreen(false) }}
-            className="absolute top-4 right-4 z-10 p-2 rounded-full bg-black/70 hover:bg-black/90 cursor-pointer"
-            title="Close"
-          >
-            <HiOutlineX className="w-6 h-6 text-white" />
-          </button>
-          <video
-            src={url}
-            controls
-            autoPlay
-            playsInline
-            className="max-w-full max-h-full"
-            onClick={(e) => e.stopPropagation()}
-          />
-        </div>,
-        document.body
-      )}
     </>
   )
 }
