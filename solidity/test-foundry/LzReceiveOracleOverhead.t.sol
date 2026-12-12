@@ -80,8 +80,8 @@ contract LzReceiveOracleOverheadTest is Test {
         CawCapOracle oracle = new CawCapOracle(writer, address(mockTarget));
 
         uint256 now_ = block.timestamp;
-        uint32 t0 = uint32(now_ - MIN_WINDOW_SECS - 60);
-        uint32 t1 = uint32(now_ - 30);
+        uint32 t0 = uint32(now_ - MIN_WINDOW_SECS - 15 minutes - 60);
+        uint32 t1 = uint32(now_ - 15 minutes);
         uint256 uq = _uq(PRICE_BINDING_WEI_PER_CAW);
 
         vm.prank(writer);
@@ -95,6 +95,7 @@ contract LzReceiveOracleOverheadTest is Test {
         uint256 before = gasleft();
         oracle.recordSample(uq * (t2 - t0), t2);
         uint256 used = before - gasleft();
+        assertEq(oracle.samplesWritten(), 3, "expected 3rd sample to be recorded");
 
         console.log("=== _lzReceive per-message oracle overhead (common: warm, no push) ===");
         console.log("recordSample common-case gas:", used);

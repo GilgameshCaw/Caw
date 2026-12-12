@@ -49,6 +49,13 @@ contract CawCapOracle {
   ///         period before kicking in.
   uint256 public constant MIN_WINDOW = 1 days;
 
+  /// @notice Minimum interval between recorded samples. At the maximum
+  ///         ingestion rate, the 1,024-slot ring buffer spans at least ~10.66 days
+  ///         (1,023 * 15 minutes), preventing burst L1->L2 message traffic from
+  ///         evicting the 7-day TWAP_WINDOW (at most 672 samples) or 1-day
+  ///         MIN_WINDOW and forcing the oracle dormant.
+  uint256 public constant MIN_SAMPLE_INTERVAL = 15 minutes;
+
   /// @notice Ring buffer size. Power of 2 for cheap modular indexing.
   ///         Sized for ~700 samples in a 7-day window (≈100 L1→L2 msgs/day);
   ///         oversized 1024 gives headroom without paying for empty slots.
@@ -152,10 +159,12 @@ contract CawCapOracle {
   /// @notice Record a price sample. Called by CawProfileLedger from each
   ///         L1→L2 message handler before dispatching the message's
   ///         primary effect.
-  /// @dev    Silently no-ops on non-monotonic timestamps. LayerZero doesn't
-  ///         guarantee ordering across messages from different L1 txs, so
-  ///         out-of-order delivery is possible. The TWAP just skips
-  ///         out-of-order samples rather than corrupting state.
+  /// @dev    Silently no-ops on non-monotonic timestamps and on bursts arriving
+  ///         sooner than `MIN_SAMPLE_INTERVAL` after the last recorded sample.
+  ///         LayerZero doesn't guarantee ordering across messages from
+  ///         different L1 txs, so out-of-order delivery is possible; throttling
+  ///         short bursts also prevents ring-buffer eviction from collapsing
+  ///         the TWAP window.
   function recordSample(uint256 cumulative, uint32 timestamp) external {
     if (msg.sender != l2Writer) revert UnauthorizedWriter();
 
@@ -165,6 +174,7 @@ contract CawCapOracle {
     if (nextIdx > 0) {
       Sample memory prev = buf[(nextIdx - 1) & BUFFER_MASK];
       if (timestamp <= prev.timestamp) return; // silent skip
+      if (uint256(timestamp - prev.timestamp) < MIN_SAMPLE_INTERVAL) return; // throttle bursts
     }
 
     // Truncate cumulative to 224 bits. UQ112.112 over 7 days at any plausible
