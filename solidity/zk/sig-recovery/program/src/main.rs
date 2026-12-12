@@ -25,8 +25,8 @@ use alloy_sol_types::SolType;
 use k256::ecdsa::{RecoveryId, Signature, VerifyingKey};
 use sig_recovery_lib::{
     action_batch_struct_hash, action_data_struct_hash, checked_batch_cawonce, eip712_digest,
-    parse_num_groups, unpack_action, unpack_sig_group, validate_action_count, CircuitInputs,
-    Keccak, PublicValuesStruct,
+    unpack_action, unpack_sig_group, validate_action_count, validate_consumed_all,
+    validate_sigs_header, CircuitInputs, Keccak, PublicValuesStruct,
 };
 use tiny_keccak::{Hasher, Keccak as TinyKeccak};
 
@@ -82,8 +82,7 @@ pub fn main() {
 
     let k = ZkKeccak;
     let action_count = validate_action_count(&packed_actions).expect("invalid action count");
-    let num_groups = parse_num_groups(&packed_sigs) as usize;
-    assert!(num_groups > 0 && num_groups <= action_count, "Bad sig group count");
+    let num_groups = validate_sigs_header(&packed_sigs, action_count).expect("invalid packed_sigs");
 
     // Walk groups. For each group: figure out which action range it covers,
     // compute the group's digest (single-action vs ActionBatch), recover the
@@ -159,6 +158,10 @@ pub fn main() {
     }
 
     assert_eq!(actions_seen, action_count, "Sigs don't cover all actions");
+    validate_consumed_all(action_pos, packed_actions.len(), "packed_actions")
+        .expect("trailing bytes in packed_actions");
+    validate_consumed_all(sig_pos, packed_sigs.len(), "packed_sigs")
+        .expect("trailing bytes in packed_sigs");
 
     // Compute the four public-input hashes.
     let packed_actions_hash = k.keccak256(&packed_actions);

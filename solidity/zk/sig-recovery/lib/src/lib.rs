@@ -193,8 +193,32 @@ pub struct SigGroup {
     pub s: [u8; 32],
 }
 
+pub const SIG_GROUP_BYTES: usize = 67;
+
 pub fn parse_num_groups(sigs: &[u8]) -> u16 {
     u16::from_be_bytes([sigs[0], sigs[1]])
+}
+
+pub fn validate_sigs_header(sigs: &[u8], action_count: usize) -> Result<usize, &'static str> {
+    if sigs.len() < 2 {
+        return Err("packed_sigs shorter than 2-byte header");
+    }
+    let num_groups = u16::from_be_bytes([sigs[0], sigs[1]]) as usize;
+    if num_groups == 0 || num_groups > action_count {
+        return Err("Bad sig group count");
+    }
+    let expected_len = 2 + num_groups * SIG_GROUP_BYTES;
+    if sigs.len() != expected_len {
+        return Err("packed_sigs length mismatch");
+    }
+    Ok(num_groups)
+}
+
+pub fn validate_consumed_all(pos: usize, len: usize, label: &'static str) -> Result<(), &'static str> {
+    if pos != len {
+        return Err(label);
+    }
+    Ok(())
 }
 
 pub fn unpack_sig_group(sigs: &[u8], pos: usize) -> (SigGroup, usize) {
