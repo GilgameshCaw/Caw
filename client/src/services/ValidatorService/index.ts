@@ -61,12 +61,17 @@ const packedIface = new Interface(PACKED_ABI)
 // those every batch. If the process restarts, in-flight proofs are lost; that's
 // fine, the next sig-path submit is the recovery.
 import {
+  createZkPreflightRefresher,
   createZkProofManager,
   parseZkBreakevenThreshold,
   type StagedZkProof,
 } from './zkProofManager'
 
 const zkProofManager = createZkProofManager()
+const zkPreflightRefresher = createZkPreflightRefresher<{ call: (tx: { to: string; data: string }) => Promise<string> }>({
+  isReady: () => zkProofManager.hasPreflightConstants(),
+  refresh: (provider) => initZkPreflightConstants(provider),
+})
 
 function isZkProverEnabled(): boolean {
   return process.env.ZK_PROVER_ENABLED === '1'
@@ -91,27 +96,32 @@ const zkViewIface = new Interface(ZK_VIEW_ABI)
  * (falling back to the sig path) until both constants are populated.
  */
 export async function initZkPreflightConstants(provider: { call: (tx: { to: string; data: string }) => Promise<string> }): Promise<void> {
-  try {
-    // eip712DomainHash() is in the generated cawActionsAbi
-    const domainIface = new Interface([
-      'function eip712DomainHash() view returns (bytes32)',
-    ])
-    const domainData = domainIface.encodeFunctionData('eip712DomainHash', [])
-    const domainResult = await provider.call({ to: CAW_ACTIONS_ADDRESS, data: domainData })
-    const expectedDomainHash = domainIface.decodeFunctionResult('eip712DomainHash', domainResult)[0] as string
-    zkProofManager.setPreflightConstants({ expectedDomainHash })
-    console.log(`[Validator/ZK] Cached eip712DomainHash: ${expectedDomainHash}`)
-  } catch (err: any) {
-    console.error(`[Validator/ZK] CRITICAL: Failed to fetch eip712DomainHash — ZK path fail-closed: ${err.message}`)
+  const current = zkProofManager.getPreflightConstants()
+  if (current.expectedDomainHash === null) {
+    try {
+      // eip712DomainHash() is in the generated cawActionsAbi
+      const domainIface = new Interface([
+        'function eip712DomainHash() view returns (bytes32)',
+      ])
+      const domainData = domainIface.encodeFunctionData('eip712DomainHash', [])
+      const domainResult = await provider.call({ to: CAW_ACTIONS_ADDRESS, data: domainData })
+      const expectedDomainHash = domainIface.decodeFunctionResult('eip712DomainHash', domainResult)[0] as string
+      zkProofManager.setPreflightConstants({ expectedDomainHash })
+      console.log(`[Validator/ZK] Cached eip712DomainHash: ${expectedDomainHash}`)
+    } catch (err: any) {
+      console.error(`[Validator/ZK] CRITICAL: Failed to fetch eip712DomainHash — ZK path fail-closed: ${err.message}`)
+    }
   }
-  try {
-    const vkeyData = zkViewIface.encodeFunctionData('zkProgramVKey', [])
-    const vkeyResult = await provider.call({ to: CAW_ACTIONS_ADDRESS, data: vkeyData })
-    const expectedZkVkey = zkViewIface.decodeFunctionResult('zkProgramVKey', vkeyResult)[0] as string
-    zkProofManager.setPreflightConstants({ expectedZkVkey })
-    console.log(`[Validator/ZK] Cached zkProgramVKey: ${expectedZkVkey}`)
-  } catch (err: any) {
-    console.error(`[Validator/ZK] CRITICAL: Failed to fetch zkProgramVKey — ZK path fail-closed: ${err.message}`)
+  if (current.expectedZkVkey === null) {
+    try {
+      const vkeyData = zkViewIface.encodeFunctionData('zkProgramVKey', [])
+      const vkeyResult = await provider.call({ to: CAW_ACTIONS_ADDRESS, data: vkeyData })
+      const expectedZkVkey = zkViewIface.decodeFunctionResult('zkProgramVKey', vkeyResult)[0] as string
+      zkProofManager.setPreflightConstants({ expectedZkVkey })
+      console.log(`[Validator/ZK] Cached zkProgramVKey: ${expectedZkVkey}`)
+    } catch (err: any) {
+      console.error(`[Validator/ZK] CRITICAL: Failed to fetch zkProgramVKey — ZK path fail-closed: ${err.message}`)
+    }
   }
 }
 
@@ -1195,6 +1205,9 @@ export const validatorService: Service = {
 
     /** natstat: load all pending queue entries */
     async function fetchPendingQueue() {
+      if (isZkProverEnabled() && !zkProofManager.hasPreflightConstants()) {
+        void zkPreflightRefresher.maybeRefresh(httpProvider).catch(() => {})
+      }
       // Reset any 'processing' entries older than 30 seconds (likely stale from timeout/crash)
       const thirtySecondsAgo = new Date(Date.now() - 30 * 1000)
       const resetCount = await prisma.txQueue.updateMany({

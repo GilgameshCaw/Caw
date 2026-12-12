@@ -116,6 +116,10 @@ export class ZkProofManager {
     }
   }
 
+  hasPreflightConstants(): boolean {
+    return this.expectedDomainHash !== null && this.expectedZkVkey !== null
+  }
+
   size(): number {
     this.pruneExpired()
     return this.cache.size
@@ -229,4 +233,49 @@ export class ZkProofManager {
 
 export function createZkProofManager(opts?: ZkProofManagerOptions): ZkProofManager {
   return new ZkProofManager(opts)
+}
+
+export interface ZkPreflightRefresherOptions<TProvider> {
+  isReady: () => boolean
+  refresh: (provider: TProvider) => Promise<void>
+  cooldownMs?: number
+  now?: () => number
+}
+
+export interface ZkPreflightRefresher<TProvider> {
+  maybeRefresh: (provider: TProvider) => Promise<void>
+}
+
+export const DEFAULT_ZK_PREFLIGHT_REFRESH_COOLDOWN_MS = 60_000
+
+/**
+ * Coalesced, cooldown-gated refresher for on-chain ZK pre-flight constants.
+ * Does not use setInterval — callers invoke maybeRefresh(provider) opportunistically
+ * on the hot path only when constants are missing.
+ */
+export function createZkPreflightRefresher<TProvider>(
+  opts: ZkPreflightRefresherOptions<TProvider>,
+): ZkPreflightRefresher<TProvider> {
+  const cooldownMs = opts.cooldownMs ?? DEFAULT_ZK_PREFLIGHT_REFRESH_COOLDOWN_MS
+  const now = opts.now ?? (() => Date.now())
+  let inFlight: Promise<void> | null = null
+  let lastAttemptAt: number | null = null
+
+  return {
+    maybeRefresh(provider: TProvider): Promise<void> {
+      if (opts.isReady()) return Promise.resolve()
+      if (inFlight !== null) return inFlight
+      const current = now()
+      if (lastAttemptAt !== null && current - lastAttemptAt < cooldownMs) {
+        return Promise.resolve()
+      }
+      lastAttemptAt = current
+      inFlight = Promise.resolve()
+        .then(() => opts.refresh(provider))
+        .finally(() => {
+          inFlight = null
+        })
+      return inFlight
+    },
+  }
 }

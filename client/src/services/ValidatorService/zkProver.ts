@@ -24,7 +24,7 @@
  *     submitting on-chain (this catches accidental address-formatting bugs
  *     between Rust and TS — should never trigger in practice)
  */
-import { spawn } from 'child_process'
+import { spawn, type ChildProcess } from 'child_process'
 import * as fs from 'fs'
 import * as path from 'path'
 import * as os from 'os'
@@ -66,6 +66,7 @@ function zkDir(): string {
 }
 
 export const DEFAULT_ZK_PROVER_TIMEOUT_MS = 20 * 60 * 1000
+export const DEFAULT_ZK_PROVER_KILL_GRACE_MS = 5000
 
 /**
  * Parse ZK_PROVER_TIMEOUT_MS safely.
@@ -85,8 +86,33 @@ export function parseZkProverTimeoutMs(
 
 export interface ProveBatchOptions {
   timeoutMs?: number
+  killGraceMs?: number
   spawnImpl?: typeof spawn
   tmpBaseDir?: string
+}
+
+/**
+ * Send a signal to the spawned child's entire process group on POSIX (so cargo
+ * and any descendant prove-batch/grandchild processes are terminated together),
+ * falling back to child.kill(signal) on Windows, mock children, or non-ESRCH errors.
+ */
+export function terminateProcessTree(child: Pick<ChildProcess, 'pid' | 'kill'>, signal: NodeJS.Signals): void {
+  if (process.platform !== 'win32' && typeof child.pid === 'number' && child.pid > 0) {
+    try {
+      process.kill(-child.pid, signal)
+      return
+    } catch (err: any) {
+      if (err?.code === 'ESRCH') {
+        return
+      }
+      // Fall through to child.kill(signal) for EPERM / mock / non-group-leader
+    }
+  }
+  try {
+    child.kill(signal)
+  } catch {
+    // best effort
+  }
 }
 
 /**
@@ -94,7 +120,7 @@ export interface ProveBatchOptions {
  *
  * The Rust binary writes the output to a file (so partial writes can't corrupt
  * stdout parsing) and we read it back. The temporary directory is always removed
- * in a finally block regardless of exit code, spawn error, timeout, or JSON error.
+ * in a finally block after the child process has exited (or been terminated).
  */
 export async function proveBatch(
   input: ProveBatchInput,
@@ -106,6 +132,10 @@ export async function proveBatch(
     opts.timeoutMs !== undefined && Number.isFinite(opts.timeoutMs) && opts.timeoutMs > 0
       ? opts.timeoutMs
       : parseZkProverTimeoutMs(process.env.ZK_PROVER_TIMEOUT_MS)
+  const killGraceMs =
+    opts.killGraceMs !== undefined && Number.isFinite(opts.killGraceMs) && opts.killGraceMs > 0
+      ? opts.killGraceMs
+      : DEFAULT_ZK_PROVER_KILL_GRACE_MS
 
   const tmp = await fs.promises.mkdtemp(path.join(baseDir, 'caw-zk-'))
   const inputPath = path.join(tmp, 'inputs.json')
@@ -116,11 +146,16 @@ export async function proveBatch(
 
     await new Promise<void>((resolve, reject) => {
       let settled = false
+      let timedOut = false
+      let killGraceTimer: ReturnType<typeof setTimeout> | undefined
+      let finalSettleTimer: ReturnType<typeof setTimeout> | undefined
+
       const child = spawnFn(
         'cargo',
         ['run', '--release', '--bin', 'prove-batch', '--', '--input', inputPath, '--output', outputPath],
         {
           cwd: zkDir(),
+          detached: process.platform !== 'win32',
           env: {
             ...process.env,
             // sp1 needs these on macOS arm64 — same flags as evm.rs setup.
@@ -132,29 +167,51 @@ export async function proveBatch(
         },
       )
 
-      const timer = setTimeout(() => {
-        if (settled) return
-        settled = true
-        try {
-          child.kill('SIGTERM')
-        } catch {
-          // best effort
+      const clearAllTimers = () => {
+        clearTimeout(timeoutTimer)
+        if (killGraceTimer !== undefined) {
+          clearTimeout(killGraceTimer)
+          killGraceTimer = undefined
         }
-        reject(new Error(`prove-batch timed out after ${timeoutMs}ms`))
-      }, timeoutMs)
+        if (finalSettleTimer !== undefined) {
+          clearTimeout(finalSettleTimer)
+          finalSettleTimer = undefined
+        }
+      }
 
       const finish = (err?: Error) => {
         if (settled) return
         settled = true
-        clearTimeout(timer)
+        clearAllTimers()
         if (err) reject(err)
         else resolve()
       }
 
+      const timeoutTimer = setTimeout(() => {
+        if (settled) return
+        timedOut = true
+        terminateProcessTree(child, 'SIGTERM')
+
+        killGraceTimer = setTimeout(() => {
+          if (settled) return
+          terminateProcessTree(child, 'SIGKILL')
+
+          const finalWaitMs = Math.min(killGraceMs, 200)
+          finalSettleTimer = setTimeout(() => {
+            finish(new Error(`prove-batch timed out after ${timeoutMs}ms`))
+          }, finalWaitMs)
+        }, killGraceMs)
+      }, timeoutMs)
+
       child.on('error', (err) => finish(err))
       child.on('exit', (code, signal) => {
-        if (code === 0) finish()
-        else finish(new Error(`prove-batch exited with code ${code}${signal ? ` (signal ${signal})` : ''}`))
+        if (timedOut) {
+          finish(new Error(`prove-batch timed out after ${timeoutMs}ms`))
+        } else if (code === 0) {
+          finish()
+        } else {
+          finish(new Error(`prove-batch exited with code ${code}${signal ? ` (signal ${signal})` : ''}`))
+        }
       })
     })
 

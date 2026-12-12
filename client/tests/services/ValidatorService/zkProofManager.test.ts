@@ -1,6 +1,7 @@
 import { expect } from 'chai'
 import { keccak256 } from 'ethers'
 import {
+  createZkPreflightRefresher,
   createZkProofManager,
   parseZkBreakevenThreshold,
   zkCacheKey,
@@ -216,5 +217,100 @@ describe('ValidatorService zkProofManager (ZK-4)', () => {
     expect(selOk).to.deep.equal({ calldata: '0xzk:0xdeadbeef', isZk: true })
     // Consumed -> cache now empty
     expect(mgr.size()).to.equal(0)
+  })
+
+  it('(e) preflight refresher skips during cooldown, retries after cooldown, and restores ZK path on RPC recovery', async () => {
+    let clock = 1_000_000
+    let rpcUp = false
+    let refreshCalls = 0
+    const { logger } = silentLogger()
+    const mgr = createZkProofManager({ now: () => clock, logger })
+
+    const refresher = createZkPreflightRefresher<{ id: string }>({
+      isReady: () => mgr.hasPreflightConstants(),
+      cooldownMs: 60_000,
+      now: () => clock,
+      refresh: async () => {
+        refreshCalls++
+        if (!rpcUp) {
+          throw new Error('RPC unavailable')
+        }
+        mgr.setPreflightConstants({
+          expectedDomainHash: DOMAIN_LOWER,
+          expectedZkVkey: VKEY_LOWER,
+        })
+      },
+    })
+
+    // Initial startup RPC failure -> fail-closed
+    try {
+      await refresher.maybeRefresh({ id: 'p1' })
+    } catch {
+      // expected
+    }
+    expect(refreshCalls).to.equal(1)
+    expect(mgr.hasPreflightConstants()).to.equal(false)
+    expect(mgr.stageZkProof(makeProof())).to.equal(false)
+
+    // Within cooldown -> skipped even if RPC comes back
+    rpcUp = true
+    clock += 30_000
+    await refresher.maybeRefresh({ id: 'p1' })
+    expect(refreshCalls).to.equal(1)
+    expect(mgr.hasPreflightConstants()).to.equal(false)
+
+    // After cooldown -> retries and succeeds
+    clock += 30_000
+    await refresher.maybeRefresh({ id: 'p1' })
+    expect(refreshCalls).to.equal(2)
+    expect(mgr.hasPreflightConstants()).to.equal(true)
+    expect(mgr.getPreflightConstants()).to.deep.equal({
+      expectedDomainHash: DOMAIN_LOWER,
+      expectedZkVkey: VKEY_LOWER,
+    })
+
+    // Once ready -> further maybeRefresh calls are no-ops
+    clock += 120_000
+    await refresher.maybeRefresh({ id: 'p1' })
+    expect(refreshCalls).to.equal(2)
+
+    // ZK path now works end-to-end
+    const p = makeProof()
+    expect(mgr.stageZkProof(p)).to.equal(true)
+    const sel = mgr.selectProcessActionsCalldata({
+      isZkEnabled: true,
+      actionsCount: 80,
+      breakevenThreshold: 70,
+      packedActions: p.packedActions,
+      packedSigs: p.packedSigs,
+      consume: true,
+      encodeZk: (s) => `0xzk:${s.proof}`,
+      encodeSig: () => '0xsig',
+    })
+    expect(sel).to.deep.equal({ calldata: '0xzk:0xdeadbeef', isZk: true })
+  })
+
+  it('(f) re-staging the same cache key refreshes its TTL', () => {
+    let clock = 1_000_000
+    const { logger } = silentLogger()
+    const mgr = createZkProofManager({ ttlMs: 10_000, now: () => clock, logger })
+    mgr.setPreflightConstants({ expectedDomainHash: DOMAIN_LOWER, expectedZkVkey: VKEY_LOWER })
+
+    const p = makeProof()
+    expect(mgr.stageZkProof(p)).to.equal(true)
+
+    // Advance 7s and re-stage same key -> new expiry at t=17s
+    clock += 7_000
+    expect(mgr.stageZkProof(makeProof({ proof: '0xfeedface' }))).to.equal(true)
+
+    // Advance 5s (total 12s > original 10s TTL, but < refreshed 17s TTL)
+    clock += 5_000
+    const peeked = mgr.peekZkProof(p.packedActions, p.packedSigs)
+    expect(peeked).to.not.equal(null)
+    expect(peeked!.proof).to.equal('0xfeedface')
+
+    // Advance 6s (total 18s > refreshed 17s TTL) -> expired
+    clock += 6_000
+    expect(mgr.peekZkProof(p.packedActions, p.packedSigs)).to.equal(null)
   })
 })

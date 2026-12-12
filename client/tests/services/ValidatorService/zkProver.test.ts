@@ -1,4 +1,5 @@
 import { expect } from 'chai'
+import { spawn as realSpawn } from 'child_process'
 import { EventEmitter } from 'events'
 import * as fs from 'fs'
 import * as os from 'os'
@@ -126,6 +127,7 @@ describe('ValidatorService zkProver (ZK-4)', () => {
         spawnImpl: mockSpawn,
         tmpBaseDir,
         timeoutMs: 30,
+        killGraceMs: 30,
       })
     } catch (err: any) {
       caught = err
@@ -133,7 +135,7 @@ describe('ValidatorService zkProver (ZK-4)', () => {
 
     expect(caught).to.not.equal(null)
     expect(caught!.message).to.include('timed out')
-    expect(killedSignal).to.equal('SIGTERM')
+    expect(killedSignal).to.equal('SIGKILL')
     expect(await listRemainingTempDirs(tmpBaseDir)).to.deep.equal([])
   })
 
@@ -161,6 +163,172 @@ describe('ValidatorService zkProver (ZK-4)', () => {
     }
 
     expect(caught).to.not.equal(null)
+    expect(await listRemainingTempDirs(tmpBaseDir)).to.deep.equal([])
+  })
+
+  it('(a) real child + grandchild process group is terminated on timeout and temp dir is cleaned up', async () => {
+    const pidFile = path.join(tmpBaseDir, 'grandchild.pid')
+    let parentPid = 0
+
+    const parentScript = `
+      const { spawn } = require('child_process');
+      const fs = require('fs');
+      const grand = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore' });
+      fs.writeFileSync(${JSON.stringify(pidFile)}, String(grand.pid));
+      setInterval(() => {}, 1000);
+    `
+
+    const spawnWrapper = ((_cmd: string, _args: readonly string[], options: any) => {
+      const child = realSpawn(process.execPath, ['-e', parentScript], {
+        detached: options?.detached,
+        stdio: 'ignore',
+      })
+      parentPid = child.pid ?? 0
+      return child
+    }) as any
+
+    let caught: Error | null = null
+    try {
+      await proveBatch(SAMPLE_INPUT, {
+        spawnImpl: spawnWrapper,
+        tmpBaseDir,
+        timeoutMs: 300,
+        killGraceMs: 200,
+      })
+    } catch (err: any) {
+      caught = err
+    }
+
+    expect(caught).to.not.equal(null)
+    expect(caught!.message).to.include('timed out')
+    expect(parentPid).to.be.greaterThan(0)
+
+    const grandchildPid = Number(fs.readFileSync(pidFile, 'utf8').trim())
+    expect(grandchildPid).to.be.greaterThan(0)
+
+    // Brief poll to allow OS to reap killed processes
+    const waitDead = async (pid: number) => {
+      for (let i = 0; i < 20; i++) {
+        try {
+          process.kill(pid, 0)
+          await new Promise(r => setTimeout(r, 25))
+        } catch (err: any) {
+          if (err?.code === 'ESRCH') return true
+        }
+      }
+      return false
+    }
+
+    expect(await waitDead(parentPid)).to.equal(true)
+    expect(await waitDead(grandchildPid)).to.equal(true)
+    expect(await listRemainingTempDirs(tmpBaseDir)).to.deep.equal([])
+  })
+
+  it('(b) real child ignoring SIGTERM is escalated to SIGKILL after killGraceMs and temp dir is cleaned up', async () => {
+    let childPid = 0
+    const readyFile = path.join(tmpBaseDir, 'sigterm-ready')
+    const script = `
+      const fs = require('fs');
+      process.on('SIGTERM', () => {});
+      fs.writeFileSync(${JSON.stringify(readyFile)}, 'ready');
+      setInterval(() => {}, 1000);
+    `
+
+    const spawnWrapper = ((_cmd: string, _args: readonly string[], options: any) => {
+      const child = realSpawn(process.execPath, ['-e', script], {
+        detached: options?.detached,
+        stdio: 'ignore',
+      })
+      childPid = child.pid ?? 0
+      return child
+    }) as any
+
+    let caught: Error | null = null
+    try {
+      await proveBatch(SAMPLE_INPUT, {
+        spawnImpl: spawnWrapper,
+        tmpBaseDir,
+        timeoutMs: 250,
+        killGraceMs: 150,
+      })
+    } catch (err: any) {
+      caught = err
+    }
+
+    expect(caught).to.not.equal(null)
+    expect(caught!.message).to.include('timed out')
+    expect(childPid).to.be.greaterThan(0)
+
+    let dead = false
+    for (let i = 0; i < 20; i++) {
+      try {
+        process.kill(childPid, 0)
+        await new Promise(r => setTimeout(r, 25))
+      } catch (err: any) {
+        if (err?.code === 'ESRCH') {
+          dead = true
+          break
+        }
+      }
+    }
+    expect(dead).to.equal(true)
+    expect(await listRemainingTempDirs(tmpBaseDir)).to.deep.equal([])
+  })
+
+  it('(c) spawn error (ENOENT) rejects and cleans up caw-zk-* temp dir', async () => {
+    const mockSpawn = (() => {
+      const child = new EventEmitter() as any
+      child.kill = () => true
+      setImmediate(() => {
+        const err = Object.assign(new Error('spawn cargo ENOENT'), { code: 'ENOENT' })
+        child.emit('error', err)
+      })
+      return child
+    }) as any
+
+    let caught: any = null
+    try {
+      await proveBatch(SAMPLE_INPUT, {
+        spawnImpl: mockSpawn,
+        tmpBaseDir,
+        timeoutMs: 5000,
+      })
+    } catch (err) {
+      caught = err
+    }
+
+    expect(caught).to.not.equal(null)
+    expect(caught.code).to.equal('ENOENT')
+    expect(await listRemainingTempDirs(tmpBaseDir)).to.deep.equal([])
+  })
+
+  it('(d) race between timeout and normal exit (code 0) settles cleanly without double-settle', async () => {
+    const mockSpawn = ((_cmd: string, args: readonly string[]) => {
+      const child = new EventEmitter() as any
+      const outPath = extractOutputPath(args)
+      child.kill = () => {
+        // Simulate child finishing right as SIGTERM arrives
+        fs.writeFileSync(outPath, JSON.stringify(SAMPLE_OUTPUT))
+        child.emit('exit', 0, null)
+        return true
+      }
+      return child
+    }) as any
+
+    let caught: Error | null = null
+    try {
+      await proveBatch(SAMPLE_INPUT, {
+        spawnImpl: mockSpawn,
+        tmpBaseDir,
+        timeoutMs: 25,
+        killGraceMs: 50,
+      })
+    } catch (err: any) {
+      caught = err
+    }
+
+    expect(caught).to.not.equal(null)
+    expect(caught!.message).to.include('timed out')
     expect(await listRemainingTempDirs(tmpBaseDir)).to.deep.equal([])
   })
 })
