@@ -65,49 +65,105 @@ function zkDir(): string {
   return path.resolve(repoRoot(), 'solidity/zk/sig-recovery')
 }
 
+export const DEFAULT_ZK_PROVER_TIMEOUT_MS = 20 * 60 * 1000
+
+/**
+ * Parse ZK_PROVER_TIMEOUT_MS safely.
+ * Only positive finite integers are accepted; invalid values fall back to defaultMs.
+ */
+export function parseZkProverTimeoutMs(
+  raw: string | undefined,
+  defaultMs: number = DEFAULT_ZK_PROVER_TIMEOUT_MS,
+): number {
+  if (raw === undefined) return defaultMs
+  const trimmed = raw.trim()
+  if (!/^\d+$/.test(trimmed)) return defaultMs
+  const parsed = Number(trimmed)
+  if (!Number.isSafeInteger(parsed) || parsed <= 0) return defaultMs
+  return parsed
+}
+
+export interface ProveBatchOptions {
+  timeoutMs?: number
+  spawnImpl?: typeof spawn
+  tmpBaseDir?: string
+}
+
 /**
  * Run the Rust prover. Returns the parsed JSON output.
  *
  * The Rust binary writes the output to a file (so partial writes can't corrupt
- * stdout parsing) and we read it back.
+ * stdout parsing) and we read it back. The temporary directory is always removed
+ * in a finally block regardless of exit code, spawn error, timeout, or JSON error.
  */
-export async function proveBatch(input: ProveBatchInput): Promise<ProveBatchOutput> {
-  const tmp = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'caw-zk-'))
+export async function proveBatch(
+  input: ProveBatchInput,
+  opts: ProveBatchOptions = {},
+): Promise<ProveBatchOutput> {
+  const baseDir = opts.tmpBaseDir ?? os.tmpdir()
+  const spawnFn = opts.spawnImpl ?? spawn
+  const timeoutMs =
+    opts.timeoutMs !== undefined && Number.isFinite(opts.timeoutMs) && opts.timeoutMs > 0
+      ? opts.timeoutMs
+      : parseZkProverTimeoutMs(process.env.ZK_PROVER_TIMEOUT_MS)
+
+  const tmp = await fs.promises.mkdtemp(path.join(baseDir, 'caw-zk-'))
   const inputPath = path.join(tmp, 'inputs.json')
   const outputPath = path.join(tmp, 'proof.json')
 
-  await fs.promises.writeFile(inputPath, JSON.stringify(input))
+  try {
+    await fs.promises.writeFile(inputPath, JSON.stringify(input))
 
-  await new Promise<void>((resolve, reject) => {
-    const child = spawn(
-      'cargo',
-      ['run', '--release', '--bin', 'prove-batch', '--', '--input', inputPath, '--output', outputPath],
-      {
-        cwd: zkDir(),
-        env: {
-          ...process.env,
-          // sp1 needs these on macOS arm64 — same flags as evm.rs setup.
-          PATH: `${process.env.HOME}/.sp1/bin:/opt/homebrew/bin:${process.env.PATH ?? ''}`,
-          LIBCLANG_PATH: process.env.LIBCLANG_PATH ?? '/Library/Developer/CommandLineTools/usr/lib',
-          RUST_LOG: process.env.RUST_LOG ?? 'info',
+    await new Promise<void>((resolve, reject) => {
+      let settled = false
+      const child = spawnFn(
+        'cargo',
+        ['run', '--release', '--bin', 'prove-batch', '--', '--input', inputPath, '--output', outputPath],
+        {
+          cwd: zkDir(),
+          env: {
+            ...process.env,
+            // sp1 needs these on macOS arm64 — same flags as evm.rs setup.
+            PATH: `${process.env.HOME}/.sp1/bin:/opt/homebrew/bin:${process.env.PATH ?? ''}`,
+            LIBCLANG_PATH: process.env.LIBCLANG_PATH ?? '/Library/Developer/CommandLineTools/usr/lib',
+            RUST_LOG: process.env.RUST_LOG ?? 'info',
+          },
+          stdio: ['ignore', 'inherit', 'inherit'],
         },
-        stdio: ['ignore', 'inherit', 'inherit'],
-      },
-    )
-    child.on('error', reject)
-    child.on('exit', (code) => {
-      if (code === 0) resolve()
-      else reject(new Error(`prove-batch exited with code ${code}`))
+      )
+
+      const timer = setTimeout(() => {
+        if (settled) return
+        settled = true
+        try {
+          child.kill('SIGTERM')
+        } catch {
+          // best effort
+        }
+        reject(new Error(`prove-batch timed out after ${timeoutMs}ms`))
+      }, timeoutMs)
+
+      const finish = (err?: Error) => {
+        if (settled) return
+        settled = true
+        clearTimeout(timer)
+        if (err) reject(err)
+        else resolve()
+      }
+
+      child.on('error', (err) => finish(err))
+      child.on('exit', (code, signal) => {
+        if (code === 0) finish()
+        else finish(new Error(`prove-batch exited with code ${code}${signal ? ` (signal ${signal})` : ''}`))
+      })
     })
-  })
 
-  const raw = await fs.promises.readFile(outputPath, 'utf8')
-  const out: ProveBatchOutput = JSON.parse(raw)
-
-  // Best-effort cleanup. Don't fail the call if rm fails.
-  fs.promises.rm(tmp, { recursive: true, force: true }).catch(() => {})
-
-  return out
+    const raw = await fs.promises.readFile(outputPath, 'utf8')
+    const out: ProveBatchOutput = JSON.parse(raw)
+    return out
+  } finally {
+    await fs.promises.rm(tmp, { recursive: true, force: true }).catch(() => {})
+  }
 }
 
 /**
