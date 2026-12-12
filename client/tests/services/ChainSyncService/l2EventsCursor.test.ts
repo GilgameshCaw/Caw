@@ -4,6 +4,7 @@ import {
   handleSessionRevoked,
   handleAuthenticated,
   processL2EventBatch,
+  syncL2EventChunk,
   MAX_PG_BIGINT,
   type L2EventHandlerDeps,
   type L2EventItem,
@@ -467,5 +468,77 @@ describe('ChainSyncService L2 event handlers & cursor hold (M6-1)', () => {
       networkAuthUpsert: async () => { throw new Error('unexpected DB error') },
     })
     expect(await processL2EventBatch([{ kind: 'authed', ev: { args: sampleAuthedArgs } }], depsGeneric)).to.equal(false)
+  })
+
+  it('(10) getLogs failure logs "getLogs failed for range", calls onRpcError, and holds cursor', async () => {
+    const errors: string[] = []
+    let rpcErrorCalls = 0
+    let savedBlock: number | null = null
+
+    const res = await syncL2EventChunk(101, 200, {
+      fetchEvents: async () => { throw new Error('RPC rate limit exceeded') },
+      processBatch: async () => true,
+      saveCheckpoint: async (b) => { savedBlock = b },
+      onRpcError: () => { rpcErrorCalls++ },
+      logger: {
+        warn: () => {},
+        error: (...args: any[]) => { errors.push(args.map(String).join(' ')) },
+      },
+    })
+
+    expect(res.ok).to.equal(false)
+    expect(res.failedStage).to.equal('getLogs')
+    expect(rpcErrorCalls).to.equal(1)
+    expect(savedBlock).to.equal(null)
+    expect(errors.some(m => m.includes('getLogs failed for range 101-200'))).to.equal(true)
+  })
+
+  it('(11) event processing throw logs "event processing failed for range", does not log getLogs failed, does not call onRpcError, and holds cursor', async () => {
+    const errors: string[] = []
+    let rpcErrorCalls = 0
+    let savedBlock: number | null = null
+
+    const res = await syncL2EventChunk(201, 300, {
+      fetchEvents: async () => [{ kind: 'created', ev: { args: sampleCreatedArgs } }],
+      processBatch: async () => { throw new Error('unexpected handler crash') },
+      saveCheckpoint: async (b) => { savedBlock = b },
+      onRpcError: () => { rpcErrorCalls++ },
+      logger: {
+        warn: () => {},
+        error: (...args: any[]) => { errors.push(args.map(String).join(' ')) },
+      },
+    })
+
+    expect(res.ok).to.equal(false)
+    expect(res.failedStage).to.equal('eventProcessing')
+    expect(rpcErrorCalls).to.equal(0)
+    expect(savedBlock).to.equal(null)
+    expect(errors.some(m => m.includes('event processing failed for range 201-300'))).to.equal(true)
+    expect(errors.some(m => m.includes('getLogs failed'))).to.equal(false)
+  })
+
+  it('(12) checkpoint persistence failure logs "checkpoint persistence failed for range", does not log getLogs failed, does not call onRpcError, and holds cursor', async () => {
+    const errors: string[] = []
+    let rpcErrorCalls = 0
+    let cursorAdvanced = false
+
+    const res = await syncL2EventChunk(301, 400, {
+      fetchEvents: async () => [{ kind: 'authed', ev: { args: sampleAuthedArgs } }],
+      processBatch: async () => true,
+      saveCheckpoint: async () => { throw new Error('ChainData upsert timeout') },
+      onRpcError: () => { rpcErrorCalls++ },
+      logger: {
+        warn: () => {},
+        error: (...args: any[]) => { errors.push(args.map(String).join(' ')) },
+      },
+    })
+    if (res.ok) cursorAdvanced = true
+
+    expect(res.ok).to.equal(false)
+    expect(res.failedStage).to.equal('checkpoint')
+    expect(rpcErrorCalls).to.equal(0)
+    expect(cursorAdvanced).to.equal(false)
+    expect(errors.some(m => m.includes('checkpoint persistence failed for range 301-400'))).to.equal(true)
+    expect(errors.some(m => m.includes('getLogs failed'))).to.equal(false)
   })
 })

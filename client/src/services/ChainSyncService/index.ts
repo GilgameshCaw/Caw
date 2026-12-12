@@ -6,7 +6,7 @@ import { JsonRpcProvider, Contract, verifyTypedData, AbiCoder, dataSlice, id as 
 import { makeVerifiedJsonRpcProvider, getL1HttpRpcUrl, getL2HttpRpcUrl, getEthMainnetHttpRpcUrl, redactRpcUrl, isConnectionError } from '../../utils/rpcProvider'
 import { cawNetworkManagerAbi, cawProfileAbi } from '../../abi/generated'
 import { NETWORK_MANAGER_ADDRESS, CAW_NAMES_L2_ADDRESS, CAW_PAIR_ADDRESS, CAW_ADDRESS, CAW_NAMES_ADDRESS } from '../../abi/addresses'
-import { processL2EventBatch } from './l2EventHandlers'
+import { processL2EventBatch, syncL2EventChunk } from './l2EventHandlers'
 
 // Mainnet token addresses for price fetching (distinct from testnet contract addresses)
 const MAINNET_CAW_ADDRESS = '0xf3b9569F82B18aEf890De263B84189bd33EBe452'
@@ -850,39 +850,36 @@ async function syncL2Events(): Promise<void> {
   while (cursor <= latestBlock) {
     const toBlock = Math.min(cursor + L2_EVENT_CHUNK_SIZE - 1, latestBlock)
 
-    try {
-      // Sequential to avoid ethers' RPC batching — see MarketplaceIndexer
-      // comment for rationale. Batched member-failures on rate limit are
-      // far more painful than a 300ms serial latency hit.
-      const created = await contract.queryFilter(contract.filters.SessionCreated(), cursor, toBlock)
-      const revoked = await contract.queryFilter(contract.filters.SessionRevoked(), cursor, toBlock)
-      const authed = await contract.queryFilter(contract.filters.Authenticated(), cursor, toBlock)
+    const result = await syncL2EventChunk(cursor, toBlock, {
+      fetchEvents: async (from, to) => {
+        // Sequential to avoid ethers' RPC batching — see MarketplaceIndexer
+        // comment for rationale. Batched member-failures on rate limit are
+        // far more painful than a 300ms serial latency hit.
+        const created = await contract.queryFilter(contract.filters.SessionCreated(), from, to)
+        const revoked = await contract.queryFilter(contract.filters.SessionRevoked(), from, to)
+        const authed = await contract.queryFilter(contract.filters.Authenticated(), from, to)
 
-      // Process in block/logIndex order to handle a revoke+create in the same block correctly
-      const combined = [
-        ...created.map(e => ({ ev: e, kind: 'created' as const })),
-        ...revoked.map(e => ({ ev: e, kind: 'revoked' as const })),
-        ...authed.map(e => ({ ev: e, kind: 'authed' as const })),
-      ].sort((a, b) => {
-        if (a.ev.blockNumber !== b.ev.blockNumber) return a.ev.blockNumber - b.ev.blockNumber
-        return ((a.ev as any).index ?? (a.ev as any).logIndex ?? 0) - ((b.ev as any).index ?? (b.ev as any).logIndex ?? 0)
-      })
+        // Process in block/logIndex order to handle a revoke+create in the same block correctly
+        return [
+          ...created.map(e => ({ ev: e, kind: 'created' as const })),
+          ...revoked.map(e => ({ ev: e, kind: 'revoked' as const })),
+          ...authed.map(e => ({ ev: e, kind: 'authed' as const })),
+        ].sort((a, b) => {
+          if (a.ev.blockNumber !== b.ev.blockNumber) return a.ev.blockNumber - b.ev.blockNumber
+          return ((a.ev as any).index ?? (a.ev as any).logIndex ?? 0) - ((b.ev as any).index ?? (b.ev as any).logIndex ?? 0)
+        })
+      },
+      processBatch: combined => processL2EventBatch(combined, { db: prisma, verifyTypedData }),
+      saveCheckpoint: to => setLastSyncedL2Block(to),
+      onRpcError: err => maybeRebuildProviders(err),
+    })
 
-      const ok = await processL2EventBatch(combined, { db: prisma, verifyTypedData })
-      if (!ok) {
-        console.warn(`[ChainSync:L2Events] DB error processing chunk ${cursor}-${toBlock}; holding cursor at ${cursor - 1} for retry`)
-        return
-      }
-
-      totalEvents += combined.length
-      await setLastSyncedL2Block(toBlock)
-    } catch (err: any) {
-      console.error(`[ChainSync:L2Events] getLogs failed for range ${cursor}-${toBlock}:`, err.message?.slice(0, 200))
-      maybeRebuildProviders(err)
+    if (!result.ok) {
       // Break out — next tick will retry from the current cursor
       return
     }
 
+    totalEvents += result.eventCount
     cursor = toBlock + 1
   }
 

@@ -266,3 +266,61 @@ export async function processL2EventBatch(
   }
   return true
 }
+
+export type L2EventChunkStage = 'getLogs' | 'eventProcessing' | 'checkpoint'
+
+export interface SyncL2EventChunkDeps {
+  fetchEvents: (cursor: number, toBlock: number) => Promise<L2EventItem[]>
+  processBatch: (combined: L2EventItem[]) => Promise<boolean>
+  saveCheckpoint: (toBlock: number) => Promise<void>
+  onRpcError: (err: any) => void
+  logger?: Pick<Console, 'warn' | 'error'>
+}
+
+export interface SyncL2EventChunkResult {
+  ok: boolean
+  eventCount: number
+  failedStage?: L2EventChunkStage
+}
+
+/**
+ * Execute one L2 event chunk with explicit stage tracking so failures in
+ * event processing or checkpoint persistence are not misreported as getLogs
+ * RPC failures and do not trigger unnecessary RPC provider rebuilds.
+ */
+export async function syncL2EventChunk(
+  cursor: number,
+  toBlock: number,
+  deps: SyncL2EventChunkDeps,
+): Promise<SyncL2EventChunkResult> {
+  const logger = deps.logger ?? console
+  let stage: L2EventChunkStage = 'getLogs'
+  try {
+    const combined = await deps.fetchEvents(cursor, toBlock)
+
+    stage = 'eventProcessing'
+    const ok = await deps.processBatch(combined)
+    if (!ok) {
+      logger.warn(
+        `[ChainSync:L2Events] DB error processing chunk ${cursor}-${toBlock}; holding cursor at ${cursor - 1} for retry`,
+      )
+      return { ok: false, eventCount: 0, failedStage: 'eventProcessing' }
+    }
+
+    stage = 'checkpoint'
+    await deps.saveCheckpoint(toBlock)
+
+    return { ok: true, eventCount: combined.length }
+  } catch (err: any) {
+    const detail = err?.message?.slice(0, 200) ?? err
+    if (stage === 'getLogs') {
+      logger.error(`[ChainSync:L2Events] getLogs failed for range ${cursor}-${toBlock}:`, detail)
+      deps.onRpcError(err)
+    } else if (stage === 'eventProcessing') {
+      logger.error(`[ChainSync:L2Events] event processing failed for range ${cursor}-${toBlock}:`, detail)
+    } else {
+      logger.error(`[ChainSync:L2Events] checkpoint persistence failed for range ${cursor}-${toBlock}:`, detail)
+    }
+    return { ok: false, eventCount: 0, failedStage: stage }
+  }
+}
