@@ -1,6 +1,7 @@
 // Hook to manage mute preferences from localStorage
 import { useState, useEffect, useCallback, useMemo } from 'react'
 import { useBlockedUsersStore } from '~/store/blockedUsersStore'
+import { getJSONArray } from '~/utils/safeStorage'
 import { HASHTAG_REGEX, TAG_CHAR_CLASS, isValidTagBody } from '~/../../../tools/hashtagRegex'
 
 export interface MutePreferences {
@@ -153,15 +154,6 @@ export function extractMuteableWords(content: string): string[] {
   })
 }
 
-function loadFromStorage<T>(key: string, defaultValue: T): T {
-  try {
-    const stored = localStorage.getItem(key)
-    return stored ? JSON.parse(stored) : defaultValue
-  } catch {
-    return defaultValue
-  }
-}
-
 function saveToStorage<T>(key: string, value: T): void {
   try {
     localStorage.setItem(key, JSON.stringify(value))
@@ -178,10 +170,10 @@ export function useMutePreferences() {
   const blockedUserIds = useMemo(() => blockedUsers.map(u => u.tokenId), [blockedUsers])
 
   const [preferences, setPreferences] = useState<MutePreferences>(() => ({
-    mutedThreads: loadFromStorage(STORAGE_KEYS.mutedThreads, []),
-    mutedWords: loadFromStorage(STORAGE_KEYS.mutedWords, []),
-    hiddenPosts: loadFromStorage(STORAGE_KEYS.hiddenPosts, []),
-    mutedAccounts: loadFromStorage(STORAGE_KEYS.mutedAccounts, []),
+    mutedThreads: getJSONArray<string>(STORAGE_KEYS.mutedThreads),
+    mutedWords: getJSONArray<string>(STORAGE_KEYS.mutedWords),
+    hiddenPosts: getJSONArray<string>(STORAGE_KEYS.hiddenPosts),
+    mutedAccounts: getJSONArray<number>(STORAGE_KEYS.mutedAccounts),
     blockedAccounts: blockedUserIds,
   }))
 
@@ -194,10 +186,10 @@ export function useMutePreferences() {
   useEffect(() => {
     const reloadPreferences = () => {
       setPreferences(prev => ({
-        mutedThreads: loadFromStorage(STORAGE_KEYS.mutedThreads, []),
-        mutedWords: loadFromStorage(STORAGE_KEYS.mutedWords, []),
-        hiddenPosts: loadFromStorage(STORAGE_KEYS.hiddenPosts, []),
-        mutedAccounts: loadFromStorage(STORAGE_KEYS.mutedAccounts, []),
+        mutedThreads: getJSONArray<string>(STORAGE_KEYS.mutedThreads),
+        mutedWords: getJSONArray<string>(STORAGE_KEYS.mutedWords),
+        hiddenPosts: getJSONArray<string>(STORAGE_KEYS.hiddenPosts),
+        mutedAccounts: getJSONArray<number>(STORAGE_KEYS.mutedAccounts),
         blockedAccounts: prev.blockedAccounts, // Keep from Zustand store
       }))
     }
@@ -224,10 +216,10 @@ export function useMutePreferences() {
 
   const refresh = useCallback(() => {
     setPreferences(prev => ({
-      mutedThreads: loadFromStorage(STORAGE_KEYS.mutedThreads, []),
-      mutedWords: loadFromStorage(STORAGE_KEYS.mutedWords, []),
-      hiddenPosts: loadFromStorage(STORAGE_KEYS.hiddenPosts, []),
-      mutedAccounts: loadFromStorage(STORAGE_KEYS.mutedAccounts, []),
+      mutedThreads: getJSONArray<string>(STORAGE_KEYS.mutedThreads),
+      mutedWords: getJSONArray<string>(STORAGE_KEYS.mutedWords),
+      hiddenPosts: getJSONArray<string>(STORAGE_KEYS.hiddenPosts),
+      mutedAccounts: getJSONArray<number>(STORAGE_KEYS.mutedAccounts),
       blockedAccounts: prev.blockedAccounts, // Keep from Zustand store
     }))
   }, [])
