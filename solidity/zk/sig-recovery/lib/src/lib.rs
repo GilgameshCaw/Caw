@@ -337,3 +337,80 @@ pub fn action_batch_struct_hash<K: Keccak>(
     buf.extend_from_slice(actions_hash);
     k.keccak256(&buf)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use alloc::vec;
+
+    #[test]
+    fn test_checked_batch_cawonce() {
+        assert_eq!(checked_batch_cawonce(0, 0), Ok(0));
+        assert_eq!(checked_batch_cawonce(10, 5), Ok(15));
+        assert_eq!(checked_batch_cawonce(u32::MAX, 0), Ok(u32::MAX));
+        assert!(checked_batch_cawonce(u32::MAX, 1).is_err());
+        assert_eq!(checked_batch_cawonce(u32::MAX - 1, 1), Ok(u32::MAX));
+        assert!(checked_batch_cawonce(u32::MAX - 1, 2).is_err());
+    }
+
+    #[test]
+    fn test_validate_action_count() {
+        assert!(validate_action_count(&[]).is_err());
+        assert!(validate_action_count(&[0x00]).is_err());
+        assert!(validate_action_count(&0u16.to_be_bytes()).is_err());
+        assert_eq!(validate_action_count(&1u16.to_be_bytes()), Ok(1));
+        assert_eq!(validate_action_count(&256u16.to_be_bytes()), Ok(256));
+        assert!(validate_action_count(&257u16.to_be_bytes()).is_err());
+    }
+
+    #[test]
+    fn test_validate_sigs_header() {
+        assert!(validate_sigs_header(&[], 1).is_err());
+        assert!(validate_sigs_header(&[0x00], 1).is_err());
+
+        // num_groups == 0
+        assert!(validate_sigs_header(&0u16.to_be_bytes(), 1).is_err());
+
+        // num_groups > action_count
+        let mut two_groups = vec![0u8; 2 + 2 * SIG_GROUP_BYTES];
+        two_groups[0..2].copy_from_slice(&2u16.to_be_bytes());
+        assert!(validate_sigs_header(&two_groups, 1).is_err());
+
+        // truncated (2 + 66)
+        let mut truncated = vec![0u8; 2 + SIG_GROUP_BYTES - 1];
+        truncated[0..2].copy_from_slice(&1u16.to_be_bytes());
+        assert!(validate_sigs_header(&truncated, 1).is_err());
+
+        // valid 1 group (2 + 67)
+        let mut valid_one = vec![0u8; 2 + SIG_GROUP_BYTES];
+        valid_one[0..2].copy_from_slice(&1u16.to_be_bytes());
+        assert_eq!(validate_sigs_header(&valid_one, 1), Ok(1));
+
+        // valid 2 groups (2 + 134)
+        assert_eq!(validate_sigs_header(&two_groups, 2), Ok(2));
+
+        // trailing byte (2 + 67 + 1)
+        let mut trailing = vec![0u8; 2 + SIG_GROUP_BYTES + 1];
+        trailing[0..2].copy_from_slice(&1u16.to_be_bytes());
+        assert!(validate_sigs_header(&trailing, 1).is_err());
+    }
+
+    #[test]
+    fn test_validate_consumed_all() {
+        assert_eq!(validate_consumed_all(10, 10, "packed_actions"), Ok(()));
+        assert!(validate_consumed_all(10, 11, "packed_actions").is_err());
+    }
+
+    #[test]
+    fn test_validate_recovery_v() {
+        assert_eq!(validate_recovery_v(27), Ok(0));
+        assert_eq!(validate_recovery_v(28), Ok(1));
+        for bad_v in [0u8, 26, 29, 30, 255] {
+            assert!(
+                validate_recovery_v(bad_v).is_err(),
+                "expected Err for v={}",
+                bad_v
+            );
+        }
+    }
+}
