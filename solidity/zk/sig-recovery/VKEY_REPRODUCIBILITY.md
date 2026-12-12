@@ -173,3 +173,7 @@ to `{27, 28}`) modifies the guest ELF.
 - **Current deployment:** Because `zkProgramVKey` on the already-deployed
   `CawActions` contract is `immutable`, the existing fixture and deployed vkey
   constants are intentionally left unchanged by this PR.
+- **Measured reference build (clean-build verified, not applied to deployed contract):**
+  - Toolchain: `sp1up -v v6.1.0` / `cargo-prove sp1 (d454975 2026-04-11T01:54:01.305546215Z)` / `rustc +succinct 1.93.0-dev`
+  - Derived `zkProgramVKey`: `0x000e5f091660e65582dee4fce0be017095dc1b9da13bac09c6713ded57b3c9fc`
+  - Guest ELF (`sig-recovery-program`) SHA-256: `d6a0177315d0655c340038c97adde0b434980de12a3d24138f66513c9eb41942`
