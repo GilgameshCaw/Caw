@@ -440,6 +440,90 @@ contract MarketplacePullPatternTest is Test {
         assertEq(token.balanceOf(fresh), price, "MP-4: seller pulls proceeds");
         assertEq(marketplace.pendingTokenPayouts(seller, address(token)), 0, "MP-4: ledger cleared");
     }
+
+    function test_buyWithToken_fixed_emitsTokenPayoutQueuedAndWithdraws() public {
+        BlocklistToken token = new BlocklistToken();
+        uint32 tid = 101;
+        address[] memory pts = new address[](1);
+        pts[0] = address(token);
+        marketplace = new CawProfileMarketplace(address(nft), 1, pts);
+        nft.mintTo(seller, tid);
+        vm.prank(seller);
+        nft.setApprovalForAll(address(marketplace), true);
+
+        uint256 price = 150e18;
+        token.mint(buyer, price);
+        vm.prank(buyer);
+        token.approve(address(marketplace), price);
+
+        vm.prank(seller);
+        marketplace.createListing(
+            tid,
+            CawProfileMarketplace.ListingType.FIXED,
+            address(token),
+            price,
+            0,
+            DURATION
+        );
+        uint256 listingId = marketplace.nextListingId() - 1;
+
+        vm.expectEmit(true, true, false, true, address(marketplace));
+        emit CawProfileMarketplace.TokenPayoutQueued(seller, address(token), price);
+
+        vm.prank(buyer);
+        marketplace.buyWithToken(listingId, price, 0);
+
+        assertEq(marketplace.pendingTokenPayouts(seller, address(token)), price);
+
+        address recipient = address(0x12345);
+        vm.prank(seller);
+        marketplace.withdrawTokenPayouts(address(token), recipient);
+        assertEq(token.balanceOf(recipient), price);
+        assertEq(marketplace.pendingTokenPayouts(seller, address(token)), 0);
+    }
+
+    function test_buyWithToken_dutchAuction_emitsTokenPayoutQueuedAtCurrentPrice() public {
+        BlocklistToken token = new BlocklistToken();
+        uint32 tid = 102;
+        address[] memory pts = new address[](1);
+        pts[0] = address(token);
+        marketplace = new CawProfileMarketplace(address(nft), 1, pts);
+        nft.mintTo(seller, tid);
+        vm.prank(seller);
+        nft.setApprovalForAll(address(marketplace), true);
+
+        uint256 startPrice = 200e18;
+        uint256 endPrice = 100e18;
+        uint256 maxAmount = 250e18; // intentionally higher than currentPrice
+        token.mint(buyer, maxAmount);
+        vm.prank(buyer);
+        token.approve(address(marketplace), maxAmount);
+
+        vm.prank(seller);
+        marketplace.createListing(
+            tid,
+            CawProfileMarketplace.ListingType.DUTCH_AUCTION,
+            address(token),
+            startPrice,
+            endPrice,
+            DURATION
+        );
+        uint256 listingId = marketplace.nextListingId() - 1;
+
+        // Advance halfway through the Dutch auction so price drops from 200e18 to 150e18
+        vm.warp(block.timestamp + DURATION / 2);
+        uint256 expectedPrice = marketplace.getCurrentPrice(listingId);
+        assertLt(expectedPrice, startPrice);
+        assertGt(expectedPrice, endPrice);
+
+        vm.expectEmit(true, true, false, true, address(marketplace));
+        emit CawProfileMarketplace.TokenPayoutQueued(seller, address(token), expectedPrice);
+
+        vm.prank(buyer);
+        marketplace.buyWithToken(listingId, maxAmount, 0);
+
+        assertEq(marketplace.pendingTokenPayouts(seller, address(token)), expectedPrice);
+    }
 }
 
 /// @dev Minimal ERC20 that can blocklist an address (transfer to it reverts),
