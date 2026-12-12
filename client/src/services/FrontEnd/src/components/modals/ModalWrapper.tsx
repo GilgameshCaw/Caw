@@ -43,15 +43,28 @@ const ModalWrapper: React.FC<ModalWrapperProps> = ({
   backdropClass
 }) => {
   const { isDark } = useTheme()
-  const modalRef = useRef<HTMLDivElement>(null)
+  const backdropRef = useRef<HTMLDivElement>(null)
 
   // Handle Escape key
   const handleKeyDown = useCallback((e: KeyboardEvent) => {
-    if (closeOnEscape && e.key === 'Escape') {
-      e.preventDefault()
-      e.stopPropagation()
-      onClose()
+    if (!closeOnEscape || e.key !== 'Escape' || e.defaultPrevented) return
+
+    // Every open wrapper receives Escape. Only the frontmost backdrop owns it.
+    let frontmost: HTMLDivElement | undefined
+    let highestZIndex = -Infinity
+    for (const backdrop of document.querySelectorAll<HTMLDivElement>('[data-caw-modal-backdrop]')) {
+      const zIndex = Number(backdrop.style.zIndex)
+      // For equal z-index values, the later backdrop in DOM order is on top.
+      if (zIndex >= highestZIndex) {
+        highestZIndex = zIndex
+        frontmost = backdrop
+      }
     }
+    if (frontmost !== backdropRef.current) return
+
+    e.preventDefault()
+    e.stopPropagation()
+    onClose()
   }, [closeOnEscape, onClose])
 
   // Handle click outside — use mousedown so a drag started inside the modal
@@ -83,12 +96,13 @@ const ModalWrapper: React.FC<ModalWrapperProps> = ({
 
   const modalContent = (
     <div
+      ref={backdropRef}
+      data-caw-modal-backdrop=""
       className={`fixed inset-0 ${effectiveBackdrop} flex items-center justify-center p-4`}
       style={{ zIndex }}
       onMouseDown={handleBackdropMouseDown}
     >
       <div
-        ref={modalRef}
         className={`w-full ${maxWidth} max-h-[calc(100dvh-2rem)] overflow-y-auto rounded-2xl transition-all duration-300 ${
           isDark ? 'bg-black border border-yellow-500/30' : 'bg-white border border-gray-200'
         } ${className}`}
