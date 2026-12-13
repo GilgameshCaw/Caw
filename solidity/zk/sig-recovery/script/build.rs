@@ -1,14 +1,31 @@
 use std::env;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use sp1_build::{build_program_with_args, BuildArgs};
 
-fn push_remap(rustflags: &mut Vec<String>, from: &std::path::Path, to: &str) {
-    if let Some(s) = from.to_str() {
-        if !s.is_empty() {
-            rustflags.push(format!("--remap-path-prefix={s}={to}"));
+fn collect_remap(remaps: &mut Vec<(String, &'static str)>, path: &Path, to: &'static str) {
+    let mut push = |p: &Path| {
+        if let Some(s) = p.to_str() {
+            if !s.is_empty() {
+                remaps.push((s.to_owned(), to));
+            }
         }
+    };
+
+    if let Ok(canon) = path.canonicalize() {
+        push(&canon);
+        if canon != path {
+            push(path);
+        }
+    } else {
+        push(path);
     }
+}
+
+fn non_empty_env_path(key: &str) -> Option<PathBuf> {
+    env::var_os(key)
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
 }
 
 fn main() {
@@ -17,67 +34,49 @@ fn main() {
     println!("cargo:rerun-if-env-changed=HOME");
     println!("cargo:rerun-if-env-changed=SP1_DOCKER");
 
-    let mut rustflags = Vec::new();
+    let mut remaps: Vec<(String, &'static str)> = Vec::new();
+
+    let home = non_empty_env_path("HOME");
+
+    // Remap HOME to /home-dir so ~/.sp1/toolchains/... and any remaining
+    // home-relative paths are normalized.
+    if let Some(ref h) = home {
+        collect_remap(&mut remaps, h, "/home-dir");
+    }
+
+    // Remap RUSTUP_HOME (defaults to $HOME/.rustup) to /rustup-home.
+    let rustup_home =
+        non_empty_env_path("RUSTUP_HOME").or_else(|| home.as_ref().map(|h| h.join(".rustup")));
+    if let Some(ref rh) = rustup_home {
+        collect_remap(&mut remaps, rh, "/rustup-home");
+    }
+
+    // Remap CARGO_HOME (defaults to $HOME/.cargo) to /cargo-home.
+    let cargo_home =
+        non_empty_env_path("CARGO_HOME").or_else(|| home.as_ref().map(|h| h.join(".cargo")));
+    if let Some(ref ch) = cargo_home {
+        collect_remap(&mut remaps, ch, "/cargo-home");
+    }
 
     // Remap workspace root (solidity/zk/sig-recovery) to a stable virtual path so
     // the compiled guest ELF and derived zkProgramVKey are independent of the
     // checkout directory.
-    let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap_or_default());
-    let workspace_root = manifest_dir.parent().unwrap_or(manifest_dir.as_path());
-    if let Ok(canon) = workspace_root.canonicalize() {
-        push_remap(&mut rustflags, &canon, "/caw-zk");
-        if canon != workspace_root {
-            push_remap(&mut rustflags, workspace_root, "/caw-zk");
-        }
-    } else {
-        push_remap(&mut rustflags, workspace_root, "/caw-zk");
+    if let Some(manifest_dir) = non_empty_env_path("CARGO_MANIFEST_DIR") {
+        let workspace_root = manifest_dir.parent().unwrap_or(manifest_dir.as_path());
+        collect_remap(&mut remaps, workspace_root, "/caw-zk");
     }
 
-    let home = env::var_os("HOME").map(PathBuf::from);
+    // rustc applies --remap-path-prefix with last-match-wins precedence, so
+    // broader parent prefixes must be emitted before narrower child prefixes.
+    // Sorting by (from.len(), from, to) ensures e.g. $HOME is always emitted
+    // before $HOME/.cargo, $HOME/.rustup, and any checkout inside $HOME.
+    remaps.sort_by(|a, b| (a.0.len(), &a.0, a.1).cmp(&(b.0.len(), &b.0, b.1)));
+    remaps.dedup();
 
-    // Remap CARGO_HOME (defaults to $HOME/.cargo) before HOME so crate registry
-    // paths map deterministically to /cargo-home.
-    let cargo_home = env::var_os("CARGO_HOME")
-        .map(PathBuf::from)
-        .or_else(|| home.as_ref().map(|h| h.join(".cargo")));
-    if let Some(ref ch) = cargo_home {
-        if let Ok(canon) = ch.canonicalize() {
-            push_remap(&mut rustflags, &canon, "/cargo-home");
-            if canon != *ch {
-                push_remap(&mut rustflags, ch, "/cargo-home");
-            }
-        } else {
-            push_remap(&mut rustflags, ch, "/cargo-home");
-        }
-    }
-
-    // Remap RUSTUP_HOME if set (or $HOME/.rustup) to /rustup-home.
-    let rustup_home = env::var_os("RUSTUP_HOME")
-        .map(PathBuf::from)
-        .or_else(|| home.as_ref().map(|h| h.join(".rustup")));
-    if let Some(ref rh) = rustup_home {
-        if let Ok(canon) = rh.canonicalize() {
-            push_remap(&mut rustflags, &canon, "/rustup-home");
-            if canon != *rh {
-                push_remap(&mut rustflags, rh, "/rustup-home");
-            }
-        } else {
-            push_remap(&mut rustflags, rh, "/rustup-home");
-        }
-    }
-
-    // Remap HOME last so ~/.sp1/toolchains/... and any remaining home-relative
-    // paths map to /home-dir without shadowing CARGO_HOME or RUSTUP_HOME.
-    if let Some(ref h) = home {
-        if let Ok(canon) = h.canonicalize() {
-            push_remap(&mut rustflags, &canon, "/home-dir");
-            if canon != *h {
-                push_remap(&mut rustflags, h, "/home-dir");
-            }
-        } else {
-            push_remap(&mut rustflags, h, "/home-dir");
-        }
-    }
+    let rustflags: Vec<String> = remaps
+        .into_iter()
+        .map(|(from, to)| format!("--remap-path-prefix={from}={to}"))
+        .collect();
 
     let use_docker = matches!(
         env::var("SP1_DOCKER").as_deref(),

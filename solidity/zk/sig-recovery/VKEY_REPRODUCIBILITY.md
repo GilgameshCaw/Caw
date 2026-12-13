@@ -174,8 +174,8 @@ to `{27, 28}`) modifies the guest ELF.
   `CawActions` contract is `immutable`, the existing fixture and deployed vkey
   constants are intentionally left unchanged by this PR.
 - **Measured reference build (path-remapped, cross-directory clean-build verified, not applied to deployed contract):**
-  - `script/build.rs` remaps the workspace root (`/caw-zk`), `CARGO_HOME` (`/cargo-home`), `RUSTUP_HOME` (`/rustup-home`), and `HOME` (`/home-dir`) via `--remap-path-prefix` so host paths are not embedded in the guest ELF (set `SP1_DOCKER=1` to opt into Docker builds).
+  - `script/build.rs` remaps `HOME` (`/home-dir`), `RUSTUP_HOME` (`/rustup-home`), `CARGO_HOME` (`/cargo-home`), and the workspace root (`/caw-zk`) via `--remap-path-prefix`, sorted in ascending path-length order (broader parent prefixes before narrower child prefixes) so `rustc`'s last-match-wins precedence always selects the most specific virtual prefix (set `SP1_DOCKER=1` to opt into Docker builds).
   - Toolchain: `sp1up -v v6.1.0` / `cargo-prove sp1 (d454975 2026-04-11T01:54:01.305546215Z)` / `rustc +succinct 1.93.0-dev`
   - Derived `zkProgramVKey`: `0x0093f0ada4a2485e94548b3da5a4ac21eb8fc86b6891071b29757c1255a35318`
   - Guest ELF (`sig-recovery-program`) SHA-256: `87d808959a6bcffb3075a58b39e5355af471ba2e1bd305a90a07c52f6bd26e66`
-  - Verified bit-identical across two independent checkout directories and two independent `CARGO_HOME` directories with 0 host path strings in the resulting ELF.
+  - Verified bit-identical across three clean-build configurations — (A) unset `CARGO_HOME` (default nested `$HOME/.cargo`), (B) explicit nested `CARGO_HOME="$HOME/.cargo"`, and (C) non-nested `CARGO_HOME` with a separate checkout directory — with 0 `/home-dir/.cargo/` and 0 host path strings in all three ELFs.
