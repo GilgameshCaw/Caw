@@ -43,6 +43,11 @@ import { decryptInviteCode } from '../../services/SponsorService/inviteCodeCrypt
 import { INVITE_ACTION_PREFIX } from '../../services/SponsorService/handleSponsorInvite'
 import { decompressActionText } from '../../utils/decompressActionText'
 import { requireAuth } from '../middleware/auth'
+import {
+  callDataHexSchema,
+  computeExecuteFeeFloors,
+  createExecuteEstimateLimiter,
+} from '../util/sponsorExecuteGuards'
 import { consumeXQualifiedToken } from './xSignup'
 
 const router = Router()
@@ -963,26 +968,26 @@ for (const tokenLc of OFFER_PAYMENT_TOKENS_LC) {
 const ERC20_TRANSFER_SELECTOR = SEL_CAW_TRANSFER
 const ADDR_RE_EXEC = /^0x[0-9a-fA-F]{40}$/
 const HEX_RE = /^0x[0-9a-fA-F]*$/
-const ExecuteBodySchema = z.object({
+export const ExecuteBodySchema = z.object({
   smartEoaAddress: z.string().regex(ADDR_RE_EXEC),
   calls: z.array(z.object({
     to:    z.string().regex(ADDR_RE_EXEC),
     value: z.string().regex(/^\d+$/),     // wei, decimal string
-    data:  z.string().regex(HEX_RE),
+    data:  callDataHexSchema,
   })).min(1).max(8),
   nonce: z.string().regex(/^\d+$/),
-  sig:   z.string().regex(HEX_RE),
+  sig:   sigHexSchema,
 })
 
 // Body for POST /api/sponsor/execute-estimate: the UNSIGNED batch (no nonce/sig),
 // plus the EOA the inner calls execute as (for estimateGas `from`) and the
 // forwarded ETH value the relayer would attach. UX pre-flight only; no state.
-const ExecuteEstimateBodySchema = z.object({
+export const ExecuteEstimateBodySchema = z.object({
   eoaAddress: z.string().regex(ADDR_RE_EXEC),
   calls: z.array(z.object({
     to:    z.string().regex(ADDR_RE_EXEC),
     value: z.string().regex(/^\d+$/),     // wei, decimal string
-    data:  z.string().regex(HEX_RE),
+    data:  callDataHexSchema,
   })).min(1).max(8),
   forwardedValueWei: z.string().regex(/^\d+$/).optional(),
 })
@@ -1806,11 +1811,16 @@ router.post('/execute', async (req, res) => {
   // "estimate" is almost certainly a misfire (all inner calls failed to estimate and
   // fell back below this, or a cold RPC). Priced at the SAME execute-chain gas the
   // estimate used, so units line up.
-  const dustGasWei = EXECUTE_DUST_FLOOR_GAS * (estimate.gasEstimate > 0n ? (estimate.minFeeEthWei / estimate.gasEstimate) : 0n)
+  const { floorEthWei, floorCawWei } = computeExecuteFeeFloors({
+    gasEstimate: estimate.gasEstimate,
+    minFeeEthWei: estimate.minFeeEthWei,
+    minFeeCawWei: estimate.minFeeCawWei,
+    forwardedTotalValue,
+    dustFloorGas: EXECUTE_DUST_FLOOR_GAS,
+  })
 
   if (usesEth) {
     // ETH-repay (pay-with-ETH zap or listing). Always available (no CAW price).
-    const floorEthWei = estimate.minFeeEthWei > dustGasWei ? estimate.minFeeEthWei : dustGasWei
     if (feePaidEthWei < floorEthWei) {
       return res.status(400).json({
         error: 'FEE_TOO_LOW',
@@ -1829,10 +1839,10 @@ router.post('/execute', async (req, res) => {
         detail: 'CAW/ETH price is unavailable or stale; cannot price the relay fee. Try again shortly.',
       })
     }
-    if (feePaidCawWei < estimate.minFeeCawWei) {
+    if (feePaidCawWei < floorCawWei) {
       return res.status(400).json({
         error: 'FEE_TOO_LOW',
-        detail: `Batch must transfer at least ${estimate.minFeeCawWei} CAW (wei) to the relayer ` +
+        detail: `Batch must transfer at least ${floorCawWei} CAW (wei) to the relayer ` +
           `${relayer} to cover gas; batch pays ${feePaidCawWei}. Re-quote and re-sign.`,
       })
     }
@@ -2105,7 +2115,11 @@ router.get('/execute-quote', async (req, res) => {
 // /execute route's fee floor is re-derived server-side from the SAME
 // estimateExecuteFee call against the actual signed batch (see below) — a
 // forged/low client-side estimate here cannot under-pay what /execute demands.
-router.post('/execute-estimate', async (req, res) => {
+const executeEstimateRateLimit = createExecuteEstimateLimiter({
+  keyGenerator: (req) => clientIp(req),
+})
+
+router.post('/execute-estimate', executeEstimateRateLimit, async (req, res): Promise<any> => {
   const service = getSponsorService()
   if (!service) {
     return res.status(503).json({ error: 'SPONSOR_DISABLED', detail: 'Sponsored relay is not enabled on this node' })
