@@ -19,6 +19,7 @@ import { requireAuth } from '../middleware/auth'
 import { markOrphan, markOrphanWithVariants } from '../util/orphanedMedia'
 import { isPlaceholderUser } from '../../services/UserService'
 import { pokeIndexTokenId } from '../util/indexerPoke'
+import { resolveVerifiedViewerId } from '../util/userViewerAuth'
 
 // ---------------------------------------------------------------------------
 // isPasskey cache + L1 provider (lazy, reused across requests)
@@ -279,7 +280,11 @@ router.get('/badges', requireAuth({ lookup: async (req) => Number(req.query.user
 router.get('/top-followed', async (req, res) => {
   try {
     const limit = Math.min(parseInt(req.query.limit as string) || 10, 20)
-    const currentUserId = Number(req.header('x-user-id')) || undefined
+    res.vary('Cookie, x-session-token, x-user-id')
+    const currentUserId = await resolveVerifiedViewerId(req)
+    if (currentUserId !== undefined) {
+      res.set('Cache-Control', 'no-store')
+    }
 
     // Get users ordered by follower count, falling back to caw count.
     // likesReceivedCount is read straight from the cached column maintained by
@@ -1068,7 +1073,11 @@ router.patch(
 router.get('/:username', async (req, res) => {
   try {
     const { username } = req.params
-    const currentUserId = Number(req.header('x-user-id')) || undefined
+    res.vary('Cookie, x-session-token, x-user-id')
+    const currentUserId = await resolveVerifiedViewerId(req)
+    if (currentUserId !== undefined) {
+      res.set('Cache-Control', 'no-store')
+    }
 
     // Fetch user with counts
     const user = await prisma.user.findUnique({
@@ -1294,7 +1303,11 @@ router.get('/:username', async (req, res) => {
 router.get('/:username/followers', async (req, res) => {
   try {
     const { username } = req.params
-    const currentUserId = Number(req.header('x-user-id')) || undefined
+    res.vary('Cookie, x-session-token, x-user-id')
+    const currentUserId = await resolveVerifiedViewerId(req)
+    if (currentUserId !== undefined) {
+      res.set('Cache-Control', 'no-store')
+    }
     const limit = Math.min(parseInt(req.query.limit as string) || 50, 100)
     const cursor = req.query.cursor ? Number(req.query.cursor) : undefined
 
@@ -1409,7 +1422,11 @@ router.get('/:username/followers', async (req, res) => {
 router.get('/:username/following', async (req, res) => {
   try {
     const { username } = req.params
-    const currentUserId = Number(req.header('x-user-id')) || undefined
+    res.vary('Cookie, x-session-token, x-user-id')
+    const currentUserId = await resolveVerifiedViewerId(req)
+    if (currentUserId !== undefined) {
+      res.set('Cache-Control', 'no-store')
+    }
     const limit = Math.min(parseInt(req.query.limit as string) || 50, 100)
     const cursor = req.query.cursor ? Number(req.query.cursor) : undefined
 
@@ -1567,7 +1584,11 @@ router.get('/search/:query', async (req, res) => {
     users.splice(limit)
 
     // Filter out blocked users
-    const currentUserId = Number(req.header('x-user-id')) || undefined
+    res.vary('Cookie, x-session-token, x-user-id')
+    const currentUserId = await resolveVerifiedViewerId(req)
+    if (currentUserId !== undefined) {
+      res.set('Cache-Control', 'no-store')
+    }
     let filtered = users
     if (currentUserId) {
       const blockedIds = await getBlockedUserIds(currentUserId)
