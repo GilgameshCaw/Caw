@@ -77,11 +77,12 @@ describe('action text limits & packActions length bounds', () => {
       expect(() => packActions([{ ...BASE_ACTION, amounts: amounts256 }])).to.throw(RangeError)
     })
 
-    it('throws RangeError in packGroupedSignatures when groupSize === 65536 or < 0', () => {
+    it('throws RangeError in packGroupedSignatures when groupSize is out of range or non-integer (65536, -1, NaN, 1.5, Infinity)', () => {
       const r = '0x' + '11'.repeat(32)
       const s = '0x' + '22'.repeat(32)
-      expect(() => packGroupedSignatures([{ groupSize: 65536, v: 27, r, s }])).to.throw(RangeError)
-      expect(() => packGroupedSignatures([{ groupSize: -1, v: 27, r, s }])).to.throw(RangeError)
+      for (const badSize of [65536, -1, NaN, 1.5, Infinity]) {
+        expect(() => packGroupedSignatures([{ groupSize: badSize, v: 27, r, s }])).to.throw(RangeError)
+      }
     })
   })
 })
