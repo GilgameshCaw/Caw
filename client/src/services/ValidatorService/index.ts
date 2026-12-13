@@ -357,11 +357,7 @@ function indexerAwareAwaitingTimeoutMs(): number {
 }
 
 
-// Cache for cawActions.withdrawQuote() across the simulate → bisect →
-// recalculate flow within a single batch lifetime. Same (tokenIds,
-// amounts) tuple = same quote. 60s TTL is more than enough for a batch
-// to land but short enough that LZ fee drift doesn't surprise us.
-const withdrawQuoteCache = new Map<string, { quote: { nativeFee: bigint; lzTokenFee: bigint }; cachedAt: number }>()
+class WithdrawalQuoteError extends Error {}
 
 // Module-level handle to the currently-running poll trigger. Set by
 // start() once the loop is scheduled, so external callers (admin
@@ -1056,6 +1052,9 @@ export const validatorService: Service = {
     // it. Provider gets bound during initializeConnection() / rebuildHttpProvider().
     const signer: ValidatorSigner = requireValidatorSigner({})
     let cawActions: Contract
+    // Reuse quotes for matching withdrawal sets within this validator's poll.
+    const withdrawQuoteCache = new Map<string, { quote: { nativeFee: bigint; lzTokenFee: bigint }; cachedAt: number }>()
+    let withdrawalBypassLz: boolean | undefined
     let iface: any
 
     // Dedicated HTTP provider for read-heavy calls (eth_call with large calldata,
@@ -1898,11 +1897,37 @@ export const validatorService: Service = {
     }
 
 
+    async function getWithdrawalQuote(tokenIds: number[], amounts: bigint[]) {
+      let timeout: ReturnType<typeof setTimeout> | undefined
+      try {
+        const request = async () => {
+          if (withdrawalBypassLz === undefined) {
+            const ledger = new Contract(await cawActions.cawProfile(), [
+              'function bypassLZ() view returns (bool)',
+            ], httpProvider)
+            withdrawalBypassLz = await ledger.bypassLZ()
+          }
+          // Co-deployed ledgers settle directly. Their LayerZero fee quote
+          // still needs a peer even though the withdrawal does not use one.
+          if (withdrawalBypassLz === true) return { nativeFee: 0n, lzTokenFee: 0n }
+          return await cawActions.withdrawQuote(tokenIds, amounts, false) as { nativeFee: bigint; lzTokenFee: bigint }
+        }
+        const deadline = new Promise<never>((_, reject) => {
+          timeout = setTimeout(() => reject(new Error('withdrawQuote timeout after 10s')), 10_000)
+        })
+        return await Promise.race([request(), deadline])
+      } catch (err) {
+        throw new WithdrawalQuoteError(err instanceof Error ? err.message : String(err), { cause: err })
+      } finally {
+        if (timeout !== undefined) clearTimeout(timeout)
+      }
+    }
+
     async function simulateActions(
       validatorId: number,
       multiData: { actions: any[]; v: number[]; r: string[]; s: string[]; packedActions: string; packedSigs: string },
       retryCount: number = 0
-    ): Promise<{ successfulActions: any[], rejectionMessages: string[], quote: any }> {
+    ): Promise<{ successfulActions: any[], rejectionMessages: string[], quote: any, withdrawalQuoteError?: WithdrawalQuoteError }> {
       const maxRetries = 3;
 
       try {
@@ -1924,30 +1949,26 @@ export const validatorService: Service = {
           const amounts = withdraws.map((action: any) => BigInt(action.amounts[0]) * 10n**18n)
           console.log("[Validator] Getting withdraw quote for tokenIds:", tokenIds, "amounts (in wei):", amounts)
           try {
-            // Add timeout to withdrawQuote call
-            const quotePromise = cawActions.withdrawQuote(tokenIds, amounts, false)
-            const timeoutPromise = new Promise((_, reject) => {
-              setTimeout(() => reject(new Error('withdrawQuote timeout after 10s')), 10000)
-            })
-            withdrawQuote = await Promise.race([quotePromise, timeoutPromise]) as any
+            withdrawQuote = await getWithdrawalQuote(tokenIds, amounts)
             console.log('[Validator] Withdraw quote:', withdrawQuote)
             // Seed the cache so a downstream recalculateQuoteForActions
             // for an identical-withdrawals sub-batch reuses the quote
             // instead of issuing a second eth_call.
             const cacheKey = tokenIds.map((t: any, i: number) => `${t}:${amounts[i].toString()}`).sort().join(',')
             withdrawQuoteCache.set(cacheKey, { quote: withdrawQuote, cachedAt: Date.now() })
-          } catch (err: any) {
+          } catch (err) {
+            if (!(err instanceof WithdrawalQuoteError)) throw err
             // Without a quote, safeProcessActions would revert with
             // NoWithdrawFee at the post-loop withdraw gate. Submitting with
             // withdrawFee=0 has zero chance of landing — pure waste. Mark
             // every action with a "will retry" marker that the downstream
             // hasTemporaryError check matches → rows stay pending and the
             // next poll re-attempts the quote.
-            console.error("[Validator] Failed to get withdraw quote — keeping batch pending, will retry:", err.message || err)
+            console.error("[Validator] Failed to get withdraw quote — keeping batch pending, will retry:", err.message)
             const rejectionMessages = multiData.actions.map(() =>
-              `LZ withdraw quote failed (will retry): ${err.message || err}`
+              `LZ withdraw quote failed (will retry): ${err.message}`
             );
-            return { successfulActions: [], rejectionMessages, quote: { nativeFee: BigInt(0) } };
+            return { successfulActions: [], rejectionMessages, quote: { nativeFee: 0n }, withdrawalQuoteError: err }
           }
         }
 
@@ -2595,6 +2616,7 @@ export const validatorService: Service = {
     function isTransientRpcError(err: any): boolean {
       const msg = (err?.message || '').toLowerCase()
       return (
+        err instanceof WithdrawalQuoteError ||
         err?.code === 'UNSUPPORTED_OPERATION' ||
         err?.code === 'BAD_DATA' ||
         err?.code === 'UNKNOWN_ERROR' ||
@@ -2890,12 +2912,8 @@ console.log("succeededKeys", succeededKeys)
         if (cached && Date.now() - cached.cachedAt < 60_000) {
           withdrawQuote = cached.quote
         } else {
-          try {
-            withdrawQuote = await cawActions.withdrawQuote(tokenIds, amounts, false) as any
-            withdrawQuoteCache.set(cacheKey, { quote: withdrawQuote, cachedAt: Date.now() })
-          } catch (err) {
-            console.error("[Validator] Failed to get withdraw quote:", err)
-          }
+          withdrawQuote = await getWithdrawalQuote(tokenIds, amounts)
+          withdrawQuoteCache.set(cacheKey, { quote: withdrawQuote, cachedAt: Date.now() })
         }
       }
 
@@ -3107,6 +3125,7 @@ console.log("succeededKeys", succeededKeys)
                 'batch.kind': 'sub',
                 'client.id': networkId,
               }, () => simulateActions(validatorId, subBatch))
+              if (simResult?.withdrawalQuoteError) throw simResult.withdrawalQuoteError
               if (!simResult || !simResult.successfulActions?.length) {
                 console.log(`[Validator] Network ${networkId} simulation failed or no successful actions`)
                 await Promise.all(subBatchEntries.map(async (entry: any, idx) => {
@@ -3224,6 +3243,7 @@ console.log("succeededKeys", succeededKeys)
               // the provider if it was destroyed so the retry gets a fresh one.
               const errMsg = (err?.message || '').toLowerCase()
               const isTransient =
+                err instanceof WithdrawalQuoteError ||
                 err?.code === 'UNSUPPORTED_OPERATION' ||
                 err?.code === 'BAD_DATA' ||
                 err?.code === 'UNKNOWN_ERROR' ||
