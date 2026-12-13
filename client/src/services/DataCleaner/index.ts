@@ -15,6 +15,7 @@ import { refreshUserFromChain, reconcileUsernameDrift, StaleTokenError } from '.
 import { getNetworkId } from '../../utils/networkId'
 import { countManager } from '../CountManager'
 import { NotificationService } from '../NotificationService'
+import { createDataCleanerLoop } from './workerLifecycle'
 
 // Lazy-initialized L2 read provider for the pending-mint-deposit watcher.
 // Reused across ticks so we don't churn sockets.
@@ -1491,26 +1492,22 @@ async function refreshOnChainStakeForPendingDeposits() {
 
 /**
  * Start the background worker
- * Runs every 5 minutes to clean up stale data
+ * Runs every 1 minute to clean up stale data, guarded against overlapping ticks.
  */
 function startDataCleanerWorker(heartbeat?: () => void) {
   const date = new Date().toISOString().split('T')[0]
   console.log(`[DataCleaner] Starting background worker... Logs will be written to logs/data-cleaner-${date}.log`)
   logger.log('Starting background worker...')
 
-  const runAndBeat = async () => {
-    try {
-      await runDataCleanup()
-    } finally {
-      heartbeat?.()
-    }
-  }
-
-  // Run immediately on startup
-  runAndBeat()
-
-  // Then run every 1 minute for more responsive cleanup
-  setInterval(runAndBeat, 1 * 60 * 1000) // 1 minute
+  const loop = createDataCleanerLoop({
+    runTick: runDataCleanup,
+    onHeartbeat: heartbeat,
+    onOverlapSkip: () => logger.log('Skipping overlapping cleanup tick — previous run still in progress'),
+    onTickError: (err: any) => logger.error(`Unhandled cleanup tick error: ${err?.message || err}`),
+    onStopTimeout: () => logger.log('Timed out waiting for active cleanup tick to finish during shutdown'),
+  })
+  loop.start()
+  return loop
 }
 
 // Export for use as a service
@@ -1524,15 +1521,20 @@ export const dataCleanerService = {
 
   start(_cfg: unknown, ctx: import('../../Service').HeartbeatContext) {
     ctx.declareLoop('cleanup', 5 * 60_000) // 5× 1-minute interval
-    startDataCleanerWorker(() => ctx.heartbeat('cleanup'))
+    const loop = startDataCleanerWorker(() => ctx.heartbeat('cleanup'))
+    let stopPromise: Promise<void> | null = null
 
     return {
       started: Promise.resolve(),
-      async stop() {
-        // Clean up any resources if needed
-        logger.log('Stopping DataCleaner service...')
-        logger.close()
-        await prisma.$disconnect()
+      stop() {
+        if (stopPromise) return stopPromise
+        stopPromise = (async () => {
+          await loop.stop()
+          logger.log('Stopping DataCleaner service...')
+          logger.close()
+          await prisma.$disconnect()
+        })()
+        return stopPromise
       },
       stats: async () => 'Running data cleanup every minute'
     }
