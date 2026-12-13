@@ -10,6 +10,7 @@ import { isSafePublicUrl } from '../util/ssrfGuard'
 import { stripPollMarker } from '../../tools/pollMarker'
 import { t as i18nT } from '../util/i18n'
 import { hasLocale } from '../util/localePrefix'
+import { OG_IMAGE_FETCH_BYTES_CAP, readBoundedResponseBody } from '../util/boundedBodyRead'
 
 const router = Router()
 
@@ -227,31 +228,21 @@ async function fetchBoundedBytes(rawUrl: string, capBytes: number, timeoutMs = 4
   const isAbsolute = /^https?:\/\//.test(rawUrl)
   const url = isAbsolute ? rawUrl : `${publicUrl()}${rawUrl.startsWith('/') ? '' : '/'}${rawUrl}`
   if (isAbsolute && !(await isSafePublicUrl(url))) return null
+  const ctrl = new AbortController()
+  const t = setTimeout(() => ctrl.abort(), timeoutMs)
   try {
-    const ctrl = new AbortController()
-    const t = setTimeout(() => ctrl.abort(), timeoutMs)
     const res = await fetch(url, { signal: ctrl.signal })
-    clearTimeout(t)
-    if (!res.ok) return null
-    const cl = Number(res.headers.get('content-length') || 0)
-    if (cl > 0 && cl > capBytes) return null
-    // Stream-read with a running cap so we don't load oversized bodies
-    // into memory just to discard them.
-    const reader = res.body?.getReader()
-    if (!reader) return null
-    const chunks: Uint8Array[] = []
-    let total = 0
-    while (true) {
-      const { done, value } = await reader.read()
-      if (done) break
-      total += value.byteLength
-      if (total > capBytes) { reader.cancel().catch(() => {}); return null }
-      chunks.push(value)
+    if (!res.ok) {
+      res.body?.cancel().catch(() => {})
+      return null
     }
-    const buf = Buffer.concat(chunks.map(c => Buffer.from(c)))
+    const buf = await readBoundedResponseBody(res, capBytes, ctrl.signal)
+    if (!buf) return null
     return { buf, contentType: (res.headers.get('content-type') || '').toLowerCase() }
   } catch {
     return null
+  } finally {
+    clearTimeout(t)
   }
 }
 
@@ -377,15 +368,21 @@ async function fetchImageDataUri(rawUrl: string): Promise<string | null> {
     : `${publicUrl()}${rawUrl.startsWith('/') ? '' : '/'}${rawUrl}`
   const safe = isAbsolute ? await isSafePublicUrl(url) : RELATIVE_OK.test(rawUrl)
   if (!safe) return null
+  const ctrl = new AbortController()
+  const t = setTimeout(() => ctrl.abort(), 4000)
   try {
-    const ctrl = new AbortController()
-    const t = setTimeout(() => ctrl.abort(), 4000)
     const res = await fetch(url, { signal: ctrl.signal })
-    clearTimeout(t)
-    if (!res.ok) return null
+    if (!res.ok) {
+      res.body?.cancel().catch(() => {})
+      return null
+    }
     const ct = (res.headers.get('content-type') || '').toLowerCase()
-    if (!ct.startsWith('image/')) return null
-    const buf = Buffer.from(await res.arrayBuffer())
+    if (!ct.startsWith('image/')) {
+      res.body?.cancel().catch(() => {})
+      return null
+    }
+    const buf = await readBoundedResponseBody(res, OG_IMAGE_FETCH_BYTES_CAP, ctrl.signal)
+    if (!buf) return null
     // Magic-byte check rejects HTML "soft 404s" served with image/*.
     if (!looksLikeImage(buf)) return null
     // Satori can't decode WebP — converts crash with "u is not
@@ -400,6 +397,8 @@ async function fetchImageDataUri(rawUrl: string): Promise<string | null> {
     return `data:${ct};base64,${buf.toString('base64')}`
   } catch {
     return null
+  } finally {
+    clearTimeout(t)
   }
 }
 
