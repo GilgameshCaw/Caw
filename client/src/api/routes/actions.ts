@@ -4,23 +4,21 @@ import { createHash } from 'crypto'
 import { makeVerifiedJsonRpcProvider, makeVerifiedWebSocketProvider, getL2HttpRpcUrl } from '../../utils/rpcProvider'
 import SmlTxt from 'smltxt'
 import { prisma } from '../../prismaClient'
+import { validateActionTextHex } from '../../utils/actionTextLimits'
 
 // smltxt singleton for decompressing the `bytes text` field signed by clients.
 // `data.text` arrives as 0x-hex of compressed bytes — keep it that way for the
 // validator's on-chain submission (the signature was over those exact bytes),
 // and derive plaintext separately for storage / URL extraction / tip parsing.
 let _smlTxt: SmlTxt | undefined
-import { MAX_ACTION_TEXT_BYTES, validateActionTextHex } from '../../utils/actionTextLimits'
-
 function smlTxt(): SmlTxt {
   if (!_smlTxt) _smlTxt = SmlTxt.fromPkg()
   return _smlTxt
 }
 function decompressActionText(textField: unknown): string {
   if (typeof textField !== 'string' || !textField || textField === '0x') return ''
-  const hex = textField.startsWith('0x') || textField.startsWith('0X') ? textField.slice(2) : textField
+  const hex = textField.startsWith('0x') ? textField.slice(2) : textField
   if (!/^[0-9a-fA-F]*$/.test(hex) || hex.length % 2 !== 0) return ''
-  if (hex.length / 2 > MAX_ACTION_TEXT_BYTES) return ''
   const bytes = new Uint8Array(hex.length / 2)
   for (let i = 0; i < bytes.length; i++) bytes[i] = parseInt(hex.slice(i * 2, i * 2 + 2), 16)
   try { return smlTxt().decompress(bytes) } catch { return '' }
