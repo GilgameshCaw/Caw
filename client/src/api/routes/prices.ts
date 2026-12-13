@@ -5,44 +5,35 @@ import { requireAdmin } from '../middleware/auth'
 
 const router = Router()
 
+async function readStoredPrice(key: string, field: 'ethPerCaw' | 'usdPerEth') {
+  try {
+    const row = await prisma.chainData.findUnique({ where: { key } })
+    if (!row?.value) return null
+
+    const data = row.value as Record<string, string>
+    return { value: BigInt(data[field]), updatedAt: row.updatedAt.getTime() }
+  } catch (err) {
+    console.warn(`[Prices] Failed to read ${key} from DB:`, err)
+    return null
+  }
+}
+
 /**
  * GET /api/prices
  * Returns cached CAW and ETH prices from Uniswap V2 pools.
  * Tries in-memory cache first, falls back to DB.
  */
 router.get('/', async (_req, res) => {
-  let cawPrice = getCawPriceCache()
-  let ethPrice = getEthPriceCache()
+  const cawPrice = getCawPriceCache()
+  const ethPrice = getEthPriceCache()
   const sepoliaPrice = getSepoliaCawPriceCache()
 
-  // Fallback: read from DB if in-memory cache is empty
-  if (!cawPrice || !ethPrice) {
-    try {
-      const [cawRow, ethRow] = await Promise.all([
-        prisma.chainData.findUnique({ where: { key: 'caw_eth_price' } }),
-        prisma.chainData.findUnique({ where: { key: 'eth_usd_price' } }),
-      ])
-
-      if (cawRow?.value && ethRow?.value) {
-        const cawVal = cawRow.value as any
-        const ethVal = ethRow.value as any
-        cawPrice = {
-          cawPerEth: BigInt(cawVal.cawPerEth),
-          ethPerCaw: BigInt(cawVal.ethPerCaw),
-          updatedAt: new Date(cawRow.updatedAt).getTime(),
-        }
-        ethPrice = {
-          usdPerEth: BigInt(ethVal.usdPerEth),
-          ethPerUsd: BigInt(ethVal.ethPerUsd),
-          updatedAt: new Date(ethRow.updatedAt).getTime(),
-        }
-      }
-    } catch (err) {
-      console.warn('[Prices] Failed to read from DB:', err)
-    }
-  }
-
-  if (!cawPrice || !ethPrice) {
+  const [storedCaw, storedEth] = await Promise.all([
+    cawPrice ? null : readStoredPrice('caw_eth_price', 'ethPerCaw'),
+    ethPrice ? null : readStoredPrice('eth_usd_price', 'usdPerEth'),
+  ])
+  const usdPerEthValue = ethPrice?.usdPerEth ?? storedEth?.value
+  if (usdPerEthValue === undefined) {
     res.json({
       usdPerCaw: null,
       cawPerUsd: null,
@@ -54,10 +45,10 @@ router.get('/', async (_req, res) => {
     return
   }
 
-  const ethPerCaw = Number(cawPrice.ethPerCaw) / 1e18
-  const usdPerEth = Number(ethPrice.usdPerEth) / 1e6
-  const usdPerCaw = ethPerCaw * usdPerEth
-  const cawPerUsd = usdPerCaw > 0 ? 1 / usdPerCaw : 0
+  const usdPerEth = Number(usdPerEthValue) / 1e6
+  const ethPerCaw = cawPrice?.ethPerCaw ?? storedCaw?.value
+  const usdPerCaw = ethPerCaw === undefined ? null : (Number(ethPerCaw) / 1e18) * usdPerEth
+  const cawPerUsd = usdPerCaw === null ? null : usdPerCaw > 0 ? 1 / usdPerCaw : 0
 
   // Sepolia pool price — uses same ETH/USD denominator (sETH treated as = ETH for display)
   let usdPerCawSepolia: number | null = null
@@ -74,7 +65,10 @@ router.get('/', async (_req, res) => {
     usdPerEth,
     usdPerCawSepolia,
     cawPerUsdSepolia,
-    updatedAt: Math.max(cawPrice.updatedAt, ethPrice.updatedAt),
+    updatedAt: Math.max(
+      cawPrice?.updatedAt ?? storedCaw?.updatedAt ?? 0,
+      ethPrice?.updatedAt ?? storedEth?.updatedAt ?? 0,
+    ),
   })
 })
 
