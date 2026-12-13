@@ -49,7 +49,7 @@ export function useCachedFetch<T = unknown>(
         setUrl(resolved)
       } catch (err) {
         console.error(`Failed to fetch ${endpoint}:`, err)
-        c.set(key, null)
+        // Leave failed lookups uncached so a later mount can retry them.
       } finally {
         setLoading(false)
       }
