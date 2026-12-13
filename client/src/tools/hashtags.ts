@@ -4,6 +4,25 @@ import { extractHashtagBodies, extractHashtagBodiesWithDisplay } from './hashtag
 
 type TxClient = Parameters<Parameters<PrismaClient['$transaction']>[0]>[0]
 
+async function associateHashtag(db: TxClient, cawId: number, name: string, displayName: string): Promise<void> {
+  const existing = await db.hashtag.findUnique({ where: { name }, select: { id: true } })
+  if (!existing) {
+    // Preserve the first spelling if another writer creates the same tag.
+    await db.hashtag.createMany({ data: [{ name, displayName }], skipDuplicates: true })
+  }
+  const { id: hashtagId } = existing ?? await db.hashtag.findUniqueOrThrow({ where: { name }, select: { id: true } })
+  const inserted = await db.cawHashtag.createMany({
+    data: [{ cawId, hashtagId }],
+    skipDuplicates: true,
+  })
+  if (inserted.count === 0) return
+
+  await db.hashtag.update({
+    where: { id: hashtagId },
+    data: { usageCount: { increment: 1 } },
+  })
+}
+
 /**
  * Extract hashtags from text content. Returns lowercased bodies (no `#`/`$`),
  * deduped, with pure-numeric tags filtered out. Recognition rules live in
@@ -21,7 +40,6 @@ export function extractHashtags(content: string): string[] {
  * and updates usage counts
  */
 export async function processHashtagsForCaw(cawId: number, content: string, txClient?: TxClient): Promise<void> {
-  const db = txClient || prisma
   console.log(`[processHashtagsForCaw] Called with cawId=${cawId}, content="${content}"`)
   const hashtags = extractHashtagBodiesWithDisplay(content)
   console.log(`[processHashtagsForCaw] Extracted hashtags:`, hashtags)
@@ -31,68 +49,15 @@ export async function processHashtagsForCaw(cawId: number, content: string, txCl
     return
   }
 
-  // Process each hashtag
   for (const { name: hashtagName, displayName } of hashtags) {
+    if (txClient) {
+      // Let the owner roll back if a write in its transaction fails.
+      await associateHashtag(txClient, cawId, hashtagName, displayName)
+      continue
+    }
+
     try {
-      // First, check if this caw-hashtag association already exists
-      // to avoid double-counting when called multiple times for the same caw
-      const existingHashtag = await db.hashtag.findUnique({
-        where: { name: hashtagName }
-      })
-
-      if (existingHashtag) {
-        // Check if association already exists
-        const existingAssociation = await db.cawHashtag.findUnique({
-          where: {
-            cawId_hashtagId: {
-              cawId: cawId,
-              hashtagId: existingHashtag.id
-            }
-          }
-        })
-
-        if (existingAssociation) {
-          // Association already exists, skip to avoid double-counting
-          continue
-        }
-
-        // Association doesn't exist, increment count and create it
-        await db.hashtag.update({
-          where: { id: existingHashtag.id },
-          data: {
-            usageCount: { increment: 1 },
-            updatedAt: new Date()
-          }
-        })
-
-        await db.cawHashtag.create({
-          data: {
-            cawId: cawId,
-            hashtagId: existingHashtag.id
-          }
-        })
-      } else {
-        // Hashtag doesn't exist, create it with count 1.
-        // displayName captures the casing as the *first* author typed it —
-        // subsequent uses with different casing don't overwrite it. That's
-        // why we only set it here in the create path, not in the update
-        // path above.
-        const newHashtag = await db.hashtag.create({
-          data: {
-            name: hashtagName,
-            displayName,
-            usageCount: 1
-          }
-        })
-
-        // Create caw-hashtag association
-        await db.cawHashtag.create({
-          data: {
-            cawId: cawId,
-            hashtagId: newHashtag.id
-          }
-        })
-      }
+      await prisma.$transaction(tx => associateHashtag(tx, cawId, hashtagName, displayName))
     } catch (error) {
       console.error(`Error processing hashtag "${hashtagName}" for caw ${cawId}:`, error)
       // Continue processing other hashtags even if one fails
