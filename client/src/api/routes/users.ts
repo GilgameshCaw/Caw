@@ -280,6 +280,7 @@ router.get('/badges', requireAuth({ lookup: async (req) => Number(req.query.user
 router.get('/top-followed', async (req, res) => {
   try {
     const limit = Math.min(parseInt(req.query.limit as string) || 10, 20)
+    res.vary('Cookie, x-session-token, x-user-id')
     const currentUserId = await resolveVerifiedViewerId(req)
     if (currentUserId !== undefined) {
       res.set('Cache-Control', 'no-store')
@@ -1072,6 +1073,7 @@ router.patch(
 router.get('/:username', async (req, res) => {
   try {
     const { username } = req.params
+    res.vary('Cookie, x-session-token, x-user-id')
     const currentUserId = await resolveVerifiedViewerId(req)
     if (currentUserId !== undefined) {
       res.set('Cache-Control', 'no-store')
@@ -1301,6 +1303,7 @@ router.get('/:username', async (req, res) => {
 router.get('/:username/followers', async (req, res) => {
   try {
     const { username } = req.params
+    res.vary('Cookie, x-session-token, x-user-id')
     const currentUserId = await resolveVerifiedViewerId(req)
     if (currentUserId !== undefined) {
       res.set('Cache-Control', 'no-store')
@@ -1419,6 +1422,7 @@ router.get('/:username/followers', async (req, res) => {
 router.get('/:username/following', async (req, res) => {
   try {
     const { username } = req.params
+    res.vary('Cookie, x-session-token, x-user-id')
     const currentUserId = await resolveVerifiedViewerId(req)
     if (currentUserId !== undefined) {
       res.set('Cache-Control', 'no-store')
@@ -1580,6 +1584,7 @@ router.get('/search/:query', async (req, res) => {
     users.splice(limit)
 
     // Filter out blocked users
+    res.vary('Cookie, x-session-token, x-user-id')
     const currentUserId = await resolveVerifiedViewerId(req)
     if (currentUserId !== undefined) {
       res.set('Cache-Control', 'no-store')

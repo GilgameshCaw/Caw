@@ -327,5 +327,28 @@ describe('users verified viewer auth (resolveVerifiedViewerId & 5 GET routes)', 
         expect(carolAuthed?.isFollowing).to.equal(true)
       }
     })
+
+    it('sets Vary: Cookie, x-session-token, x-user-id on all 5 public GET routes (both unauthenticated and authenticated)', async () => {
+      const paths = [
+        '/api/users/top-followed',
+        '/api/users/bob',
+        '/api/users/bob/followers',
+        '/api/users/bob/following',
+        '/api/users/search/b',
+      ]
+      for (const path of paths) {
+        for (const headers of [
+          {},
+          { 'x-user-id': '10', 'x-session-token': 'tok-alice' },
+        ] as Array<Record<string, string>>) {
+          const res = await fetch(`${baseUrl}${path}`, { headers })
+          expect(res.status, `unexpected status on ${path}`).to.equal(200)
+          const vary = (res.headers.get('vary') || '').toLowerCase()
+          expect(vary, `missing Cookie in Vary on ${path}`).to.include('cookie')
+          expect(vary, `missing x-session-token in Vary on ${path}`).to.include('x-session-token')
+          expect(vary, `missing x-user-id in Vary on ${path}`).to.include('x-user-id')
+        }
+      }
+    })
   })
 })
