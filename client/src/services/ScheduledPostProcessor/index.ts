@@ -138,10 +138,9 @@ async function processScheduledPost(scheduledPost: any): Promise<boolean> {
       // Quotes are RECAW with parent, but ScheduledPostProcessor only handles CAW.
       const isReply = !!originalCawId
 
-      // Atomic block — Caw upsert, Reply upsert, and CountManager increments
-      // must succeed or fail together so counts never drift from records.
-      // Mirrors the optimistic creation logic in /api/actions and /api/actions/batch.
-      const { caw, replyWasNew, cawWasNew } = await prisma.$transaction(async (tx) => {
+      // Commit the optimistic post, counts, and queue entry together with
+      // the scheduled status so the validator only sees complete handoffs.
+      const { caw, replyWasNew, cawWasNew, txQueueId } = await prisma.$transaction(async (tx) => {
         const existingCaw = await tx.caw.findUnique({
           where: { userId_cawonce: { userId: data.senderId, cawonce: data.cawonce } },
         })
@@ -225,12 +224,30 @@ async function processScheduledPost(scheduledPost: any): Promise<boolean> {
           }
         }
 
-        return { caw, replyWasNew, cawWasNew }
+        const txQueueEntry = await tx.txQueue.create({
+          data: {
+            senderId: data.senderId,
+            // The active-queue uniqueness guard excludes NULL cawonce rows.
+            cawonce: data.cawonce,
+            payload: { data, domain, types },
+            signedTx: signature
+          }
+        })
+
+        await tx.scheduledCaw.update({
+          where: { id: scheduledPost.id },
+          data: {
+            status: 'published',
+            publishedId: caw.id
+          }
+        })
+
+        return { caw, replyWasNew, cawWasNew, txQueueId: txQueueEntry.id }
       })
 
       logger.log(`Created pending caw: ID=${caw.id}, userId=${caw.userId}, cawonce=${caw.cawonce}, isReply=${isReply}, cawWasNew=${cawWasNew}, replyWasNew=${replyWasNew}`)
 
-      // Process hashtags
+      // Keep best-effort hashtag processing outside the publish transaction.
       try {
         await processHashtagsForCaw(caw.id, textContent)
         logger.log(`Processed hashtags for caw ${caw.id}`)
@@ -238,37 +255,7 @@ async function processScheduledPost(scheduledPost: any): Promise<boolean> {
         logger.error(`Failed to process hashtags for caw ${caw.id}`, err)
       }
 
-      // Create the transaction queue entry
-      const txQueueEntry = await prisma.txQueue.create({
-        data: {
-          senderId: data.senderId,
-          // Without this, the row lands with cawonce: NULL, which the
-          // partial unique index TxQueue_senderId_cawonce_active_unique
-          // (see migration 20260429100000) explicitly excludes via its
-          // own `AND "cawonce" IS NOT NULL` clause -- so a NULL-cawonce
-          // row is silently invisible to the duplicate-submission guard
-          // that every other action path (e.g. api/routes/actions.ts's
-          // insert) relies on. A processor restart or polling race
-          // while a scheduled post is in flight could then insert a
-          // second TxQueue row for the same underlying signed action,
-          // with no DB-level protection to catch it.
-          cawonce: data.cawonce,
-          payload: { data, domain, types },
-          signedTx: signature
-        }
-      })
-
-      logger.log(`Created TxQueue entry ${txQueueEntry.id} for scheduled post ${scheduledPost.id}`)
-
-      // Update scheduled post status to published with the caw ID
-      await prisma.scheduledCaw.update({
-        where: { id: scheduledPost.id },
-        data: {
-          status: 'published',
-          publishedId: caw.id
-        }
-      })
-
+      logger.log(`Created TxQueue entry ${txQueueId} for scheduled post ${scheduledPost.id}`)
       logger.log(`Scheduled post ${scheduledPost.id} successfully published as caw ${caw.id}`)
       return true
     } catch (cawErr) {
