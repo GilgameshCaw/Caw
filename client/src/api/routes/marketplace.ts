@@ -3,6 +3,7 @@ import Redis from 'ioredis'
 import { prisma } from '../../prismaClient'
 import { requireAuth } from '../middleware/auth'
 import { createNotificationWithGroup } from '../../services/NotificationService'
+import { createOfferFailureReportLimiter, validateOfferFailureReport } from '../util/offerFailureReport'
 
 const redis = process.env.REDIS_URL
   ? new Redis(process.env.REDIS_URL)
@@ -772,29 +773,29 @@ async function backgroundNotifyOnIndex(
   }
 }
 
+const offerFailureReportLimiter = createOfferFailureReportLimiter()
+
 /**
  * POST /api/marketplace/offers/report-failure
  * Log an offer accept/cancel failure for admin visibility.
  * Intentionally unauthenticated — any user can report their own failure.
  * Stored as a BugReport with type="offer-failure".
  */
-router.post('/offers/report-failure', async (req, res) => {
+router.post('/offers/report-failure', offerFailureReportLimiter, async (req, res): Promise<any> => {
   try {
-    const { offerId, stage, error } = req.body
-    if (!offerId || !stage) {
-      return res.status(400).json({ error: 'offerId and stage required' })
+    const result = validateOfferFailureReport(req.body)
+    if (!result.ok) {
+      return res.status(400).json({ error: result.error })
     }
-
-    const description = `Offer ${offerId} failed at stage "${stage}": ${String(error).slice(0, 2000)}`
 
     await prisma.bugReport.create({
       data: {
         type: 'offer-failure',
-        description,
+        description: result.description,
       },
     })
 
-    console.log(`[marketplace] Offer failure reported: offerId=${offerId} stage=${stage}`)
+    console.log(`[marketplace] Offer failure reported: offerId=${result.offerId} stage=${result.stage}`)
     res.json({ ok: true })
   } catch (err: any) {
     console.error('[marketplace] report failure error:', err)

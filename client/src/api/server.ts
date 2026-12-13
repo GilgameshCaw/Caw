@@ -33,6 +33,7 @@ import sessionsRouter from './routes/sessions'
 import pricesRouter from './routes/prices'
 import validatorAnalyticsRouter from './routes/validator-analytics'
 import cawActivityRouter from './routes/caw-activity'
+import { OFFER_FAILURE_JSON_LIMIT } from './util/offerFailureReport'
 import marketplaceRouter from './routes/marketplace'
 import bookmarksRouter from './routes/bookmarks'
 import pinsRouter from './routes/pins'
@@ -138,6 +139,11 @@ export function createApp() {
   app.use('/api/shorturl/:code', permissiveCors)
   app.use('/api/instances', permissiveCors)
   app.use('/api/validator-analytics/tip-config', permissiveCors)
+
+  // Tight body cap for the unauthenticated offer-failure report endpoint,
+  // mounted before the global JSON parser so oversized payloads are rejected
+  // at parse time with 413.
+  app.use('/api/marketplace/offers/report-failure', express.json({ limit: OFFER_FAILURE_JSON_LIMIT }))
 
   // Strict global cors. Skipped for the public-read routes above.
   app.use((req, res, next) => {
