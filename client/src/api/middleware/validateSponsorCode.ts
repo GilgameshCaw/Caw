@@ -541,37 +541,41 @@ export async function reserveRedemption(opts: {
   recipient?: string
 }): Promise<number | null> {
   try {
-    // Decrement first. For a limited code, {gt:0} guarantees we don't go negative;
-    // count===0 means it was already exhausted (a concurrent reserve won) → abort.
-    const code = await getPrisma().sponsorCode.findUnique({
-      where: { codeHash: opts.codeHash },
-      select: { usesRemaining: true },
-    })
-    if (code?.usesRemaining != null) {
-      const dec = await getPrisma().sponsorCode.updateMany({
-        where: { codeHash: opts.codeHash, usesRemaining: { gt: 0 } },
-        data: { usesRemaining: { decrement: 1 } },
+    return await getPrisma().$transaction(async (tx) => {
+      // Lookup + conditional decrement + row insert run atomically inside one
+      // transaction so a failed insert rolls back the decremented use.
+      const code = await tx.sponsorCode.findUnique({
+        where: { codeHash: opts.codeHash },
+        select: { usesRemaining: true },
       })
-      if (dec.count === 0) {
-        console.warn('[validateSponsorCode] reserveRedemption: code exhausted at reserve time')
-        return null
+      if (!code) return null
+
+      if (code.usesRemaining != null) {
+        const dec = await tx.sponsorCode.updateMany({
+          where: { codeHash: opts.codeHash, usesRemaining: { gt: 0 } },
+          data: { usesRemaining: { decrement: 1 } },
+        })
+        if (dec.count === 0) {
+          console.warn('[validateSponsorCode] reserveRedemption: code exhausted at reserve time')
+          return null
+        }
       }
-    }
-    const row = await getPrisma().sponsorRedemption.create({
-      data: {
-        codeHash: opts.codeHash,
-        recipient: opts.recipient ?? '',
-        txHash: null,
-        status: 'reserved',
-        gasCostUsdCents: 0,
-        netFeesUsdCents: 0,
-        lzFeeUsdCents: 0,
-        depositUsdCents: 0,
-        totalUsdCents: 0,
-      },
-      select: { id: true },
+      const row = await tx.sponsorRedemption.create({
+        data: {
+          codeHash: opts.codeHash,
+          recipient: opts.recipient ?? '',
+          txHash: null,
+          status: 'reserved',
+          gasCostUsdCents: 0,
+          netFeesUsdCents: 0,
+          lzFeeUsdCents: 0,
+          depositUsdCents: 0,
+          totalUsdCents: 0,
+        },
+        select: { id: true },
+      })
+      return row.id
     })
-    return row.id
   } catch (err) {
     console.error('[validateSponsorCode] reserveRedemption failed:', err)
     return null
@@ -591,8 +595,8 @@ export async function finalizeRedemption(opts: {
   budget: RedemptionBudget
 }): Promise<void> {
   try {
-    await getPrisma().sponsorRedemption.update({
-      where: { id: opts.redemptionId },
+    const updated = await getPrisma().sponsorRedemption.updateMany({
+      where: { id: opts.redemptionId, status: 'reserved' },
       data: {
         ...(opts.recipient ? { recipient: opts.recipient } : {}),
         txHash: opts.txHash,
@@ -604,34 +608,36 @@ export async function finalizeRedemption(opts: {
         totalUsdCents:   opts.budget.totalUsdCents,
       },
     })
+    if (updated.count === 0) {
+      console.warn(`[validateSponsorCode] finalizeRedemption: redemption ${opts.redemptionId} was not in reserved state`)
+    }
   } catch (err) {
     console.error('[validateSponsorCode] finalizeRedemption failed:', err)
   }
 }
 
 /**
- * REFUND a reserved redemption when the mint FAILED: re-increment usesRemaining
- * and mark the row 'refunded' (kept for audit, not deleted). Net effect: the code
- * use is returned so the caller can retry, and no free mint occurred.
+ * REFUND a reserved redemption when the mint FAILED: atomically transition the
+ * row from 'reserved' to 'refunded' and re-increment usesRemaining (if limited).
+ * Idempotent: duplicate or stale calls on non-reserved rows are a no-op so
+ * usesRemaining can never be inflated.
  */
 export async function refundRedemption(opts: {
   redemptionId: number
   codeHash: string
 }): Promise<void> {
   try {
-    const code = await getPrisma().sponsorCode.findUnique({
-      where: { codeHash: opts.codeHash },
-      select: { usesRemaining: true },
-    })
-    if (code?.usesRemaining != null) {
-      await getPrisma().sponsorCode.update({
-        where: { codeHash: opts.codeHash },
+    await getPrisma().$transaction(async (tx) => {
+      const transitioned = await tx.sponsorRedemption.updateMany({
+        where: { id: opts.redemptionId, codeHash: opts.codeHash, status: 'reserved' },
+        data: { status: 'refunded' },
+      })
+      if (transitioned.count === 0) return
+
+      await tx.sponsorCode.updateMany({
+        where: { codeHash: opts.codeHash, usesRemaining: { not: null } },
         data: { usesRemaining: { increment: 1 } },
       })
-    }
-    await getPrisma().sponsorRedemption.update({
-      where: { id: opts.redemptionId },
-      data: { status: 'refunded' },
     })
   } catch (err) {
     console.error('[validateSponsorCode] refundRedemption failed:', err)
