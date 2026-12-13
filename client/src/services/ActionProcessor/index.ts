@@ -9,7 +9,7 @@ import { processDomainEffects, resolveActionUsers } from './domainProcessor'
 import type { RawAction } from './types'
 import { StaleTokenError } from '../UserService'
 import { CawNotFoundError } from './actionHandlers'
-import { CAW_ACTIONS_ADDRESS } from '../../abi/addresses'
+import { CAW_ACTIONS_ADDRESS, CAW_ACTIONS_ERC1271_ADDRESS } from '../../abi/addresses'
 import { span } from '../../utils/trace'
 import getActionType from '../../abi/getActionType'
 // Static imports — were previously dynamic (`await import('../StakeLedger')`)
@@ -58,74 +58,17 @@ export const actionProcessorService: Service = {
       let lastId = lastAction?.rawEventId ?? 0
       console.log(`[ActionProcessor] Resuming from lastId=${lastId}`)
 
-      // Page through the backlog in chunks so restart after a large gap doesn't
-      // load everything into memory at once. At 1M raw events this would OOM.
-      const BACKLOG_CHUNK = 1000
-      while (!stopRequested) {
-        const backlog = await prisma.rawEvent.findMany({
-          where: {
-            id: { gt: lastId },
-            contractAddress: CAW_ACTIONS_ADDRESS
-          },
-          orderBy: { id: 'asc' },
-          take: BACKLOG_CHUNK,
-        })
-        if (backlog.length === 0) break
-        const startOfChunk = lastId
-        for (let i = 0; i < backlog.length; i++) {
-          const raw = backlog[i]
-          if (stopRequested) break
-          // Only verify the reward multiplier at a block boundary: when the
-          // next event in the backlog belongs to a different block (or this is
-          // the last event in the chunk). Verifying mid-block reads a chain
-          // value that already reflects later same-block events our running
-          // state hasn't applied yet → false-positive DIVERGENCE. (zinsanjp,
-          // cross-node confirmed.)
-          const next = backlog[i + 1]
-          const atBlockBoundary = !next || next.blockNumber !== raw.blockNumber
-          try {
-            await handleRawEvent(raw, /* skipVerify */ !atBlockBoundary)
-            lastId = raw.id
-          } catch (err) {
-            if (err instanceof StaleTokenError) {
-              console.warn(`[ActionProcessor] Skipping stale event ${raw.id}: ${err.message}`)
-              lastId = raw.id
-            } else {
-              // Do NOT stop the backlog here. A single failing event used to
-              // `break` (874c1f4), which does not even achieve "retry on next
-              // restart": the resume cursor above is the newest Action's
-              // rawEventId, and the live subscription that starts right after
-              // this loop advances it past the whole remaining backlog, so
-              // everything from the failed event onward was skipped for good.
-              // Instead: record it in the persistent retry registry, advance
-              // past it, and let the retry loop (below) bring it back with
-              // backoff. Nothing halts, nothing is silently dropped.
-              console.error(`[ActionProcessor] Failed to process backlog event ${raw.id} (queued for retry):`, err)
-              await noteFailedEvent(raw.id, err)
-              lastId = raw.id
-            }
-          }
-          ctx.heartbeat('listen')
-        }
-        // Defensive: lastId always advances above, but keep the guard so a
-        // future edit can't turn this into a tight re-fetch loop.
-        if (lastId === startOfChunk) {
-          console.warn('[ActionProcessor] Backlog stuck — no events processed in chunk, bailing out')
-          break
-        }
-      }
-
-      // now subscribe to the same "raws" channel your Gatherer is publishing
-      await redis.subscribe('raws')
-
-      // Serialize live event processing. ioredis fires the 'message' handler
-      // per message without awaiting the previous invocation, so a burst of
-      // messages would run handleRawEvent() concurrently — and they race on
-      // StakeLedger's shared in-memory s.multiplier (read-modify-write), which
-      // can corrupt the running ledger and reorder RewardMultiplierSnapshot
-      // rows. Chaining onto a single promise tail forces strict FIFO, one
-      // event in flight at a time. (zinsanjp Issue 2.)
-      let processChain: Promise<void> = Promise.resolve()
+      // Serialize all event processing (backlog, live catch-up, retries).
+      // ioredis fires the 'message' handler per message without awaiting the
+      // previous invocation, so a burst of messages would run handleRawEvent()
+      // concurrently — and they race on StakeLedger's shared in-memory
+      // s.multiplier (read-modify-write), which can corrupt the running ledger
+      // and reorder RewardMultiplierSnapshot rows. Chaining onto a single
+      // promise tail forces strict FIFO, one event in flight at a time.
+      // (zinsanjp Issue 2.) The tail starts blocked until the backlog drain
+      // below has finished, so nothing queued by an early message overlaps it.
+      let releaseBacklog: () => void = () => {}
+      let processChain: Promise<void> = new Promise<void>(resolve => { releaseBacklog = resolve })
 
       // Debounced block-boundary verify for the live path. Unlike the backlog,
       // we can't peek the next event's block number, so we can't tell mid-block
@@ -144,39 +87,124 @@ export const actionProcessorService: Service = {
         }, VERIFY_DEBOUNCE_MS)
       }
 
-      redis.on('message', (_channel, msg) => {
-        const rawEventId = Number(msg)
-        // ignore duplicates or out‑of‑order
-        if (rawEventId <= lastId) return
-        processChain = processChain.then(async () => {
-          // Re-check inside the serialized section: an earlier queued event
-          // (or a duplicate publish) may have already advanced lastId past us.
-          if (rawEventId <= lastId || stopRequested) return
-          const raw = await prisma.rawEvent.findUnique({ where: { id: rawEventId } })
-          if (!raw || stopRequested) return
-          try {
-            // Defer the multiplier check to the debounced boundary, not per-event.
-            await handleRawEvent(raw, /* skipVerify */ true)
-            lastId = rawEventId
-            scheduleVerify()
-          } catch (err) {
-            if (err instanceof StaleTokenError) {
-              console.warn(`[ActionProcessor] Skipping stale event ${rawEventId}: ${(err as Error).message}`)
-              lastId = rawEventId
-            } else {
-              // Same registry as the backlog path: the next message has a
-              // higher id and the `rawEventId <= lastId` gate means nothing
-              // would ever come back for this one otherwise.
-              console.error(`[ActionProcessor] Failed to process event ${rawEventId} (queued for retry):`, err)
-              await noteFailedEvent(rawEventId, err)
+      // Live path: a 'raws' message is only a wake-up signal. Redis pub/sub
+      // does not buffer, so a publish can be missed (the window before
+      // SUBSCRIBE takes effect, a dropped subscriber connection, a publish
+      // that failed after the row was stored). Processing only the id named
+      // in the message left every missed row behind for good: the next
+      // message moves lastId past it, and the restart cursor (newest Action's
+      // rawEventId) is past it too. Instead, read every stored row after
+      // lastId in id order, the same way the backlog does.
+      const LIVE_CONTRACTS = [CAW_ACTIONS_ADDRESS as string]
+      if (CAW_ACTIONS_ERC1271_ADDRESS) LIVE_CONTRACTS.push(CAW_ACTIONS_ERC1271_ADDRESS as string)
+      const LIVE_CHUNK = 1000
+      const catchUpLive = async () => {
+        while (!stopRequested) {
+          const rows = await prisma.rawEvent.findMany({
+            where: { id: { gt: lastId }, contractAddress: { in: LIVE_CONTRACTS } },
+            orderBy: { id: 'asc' },
+            take: LIVE_CHUNK,
+          })
+          if (rows.length === 0) return
+          for (const raw of rows) {
+            if (stopRequested) return
+            try {
+              // Defer the multiplier check to the debounced boundary, not per-event.
+              await handleRawEvent(raw, /* skipVerify */ true)
+            } catch (err) {
+              if (err instanceof StaleTokenError) {
+                console.warn(`[ActionProcessor] Skipping stale event ${raw.id}: ${(err as Error).message}`)
+              } else {
+                console.error(`[ActionProcessor] Failed to process event ${raw.id} (queued for retry):`, err)
+                await noteFailedEvent(raw.id, err)
+              }
             }
+            lastId = raw.id
+            ctx.heartbeat('listen')
           }
+          scheduleVerify()
+          if (rows.length < LIVE_CHUNK) return
+        }
+      }
+      const enqueueCatchUp = () => {
+        processChain = processChain.then(async () => {
+          if (!stopRequested) await catchUpLive()
         }).catch(err => {
           // A rejection here would poison the chain tail for all subsequent
           // events. Log and reset so the next message starts a clean link.
           console.error('[ActionProcessor] Live event chain error:', err)
         })
+      }
+
+      redis.on('message', (_channel, msg) => {
+        const rawEventId = Number(msg)
+        // ignore duplicates or out‑of‑order
+        if (rawEventId <= lastId) return
+        enqueueCatchUp()
       })
+
+      // Subscribe BEFORE draining the backlog so a row stored while the
+      // backlog runs still produces a message; it waits on the blocked chain.
+      await redis.subscribe('raws')
+
+      try {
+        // Page through the backlog in chunks so restart after a large gap doesn't
+        // load everything into memory at once. At 1M raw events this would OOM.
+        const BACKLOG_CHUNK = 1000
+        while (!stopRequested) {
+          const backlog = await prisma.rawEvent.findMany({
+            where: {
+              id: { gt: lastId },
+              contractAddress: CAW_ACTIONS_ADDRESS
+            },
+            orderBy: { id: 'asc' },
+            take: BACKLOG_CHUNK,
+          })
+          if (backlog.length === 0) break
+          const startOfChunk = lastId
+          for (let i = 0; i < backlog.length; i++) {
+            const raw = backlog[i]
+            if (stopRequested) break
+            // Only verify the reward multiplier at a block boundary: when the
+            // next event in the backlog belongs to a different block (or this is
+            // the last event in the chunk). Verifying mid-block reads a chain
+            // value that already reflects later same-block events our running
+            // state hasn't applied yet → false-positive DIVERGENCE. (zinsanjp,
+            // cross-node confirmed.)
+            const next = backlog[i + 1]
+            const atBlockBoundary = !next || next.blockNumber !== raw.blockNumber
+            try {
+              await handleRawEvent(raw, /* skipVerify */ !atBlockBoundary)
+              lastId = raw.id
+            } catch (err) {
+              if (err instanceof StaleTokenError) {
+                console.warn(`[ActionProcessor] Skipping stale event ${raw.id}: ${err.message}`)
+                lastId = raw.id
+              } else {
+                // Do NOT stop the backlog here. A single failing event used to
+                // `break` (874c1f4). Record it in the persistent retry
+                // registry, advance past it, and let the retry loop (below)
+                // bring it back with backoff. Nothing halts, nothing is
+                // silently dropped.
+                console.error(`[ActionProcessor] Failed to process backlog event ${raw.id} (queued for retry):`, err)
+                await noteFailedEvent(raw.id, err)
+                lastId = raw.id
+              }
+            }
+            ctx.heartbeat('listen')
+          }
+          // Defensive: lastId always advances above, but keep the guard so a
+          // future edit can't turn this into a tight re-fetch loop.
+          if (lastId === startOfChunk) {
+            console.warn('[ActionProcessor] Backlog stuck — no events processed in chunk, bailing out')
+            break
+          }
+        }
+      } finally {
+        releaseBacklog()
+      }
+      // Pick up anything stored while the backlog was draining.
+      enqueueCatchUp()
 
       // Retry loop for the failed-event registry. Chained onto processChain
       // so a retry never runs concurrently with a live event (StakeLedger's
@@ -184,9 +212,12 @@ export const actionProcessorService: Service = {
       // Each entry backs off exponentially from RETRY_BASE_MS up to
       // RETRY_MAX_MS; after RETRY_LOUD_AFTER attempts it is logged as an
       // error on every pass so an operator sees it, but it keeps retrying
-      // and never blocks other events.
+      // and never blocks other events. The same pass also runs a catch-up,
+      // so a row whose publish was lost is picked up within a minute even
+      // if no later message arrives.
       retryTimer = setInterval(() => {
         if (stopRequested) return
+        enqueueCatchUp()
         processChain = processChain.then(async () => {
           if (stopRequested) return
           const touched = await retryFailedEvents()
