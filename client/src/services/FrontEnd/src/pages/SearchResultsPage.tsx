@@ -77,7 +77,10 @@ const SearchResultsPage: React.FC<SearchResultsPageProps> = ({ defaultTab = 'all
         const normalizedData: SearchResults = {
           caws: data.caws || [],
           users: data.users || [],
-          hashtags: data.hashtags || []
+          hashtags: data.hashtags || [],
+          hasMoreCaws: data.hasMoreCaws,
+          hasMoreUsers: data.hasMoreUsers,
+          hasMoreHashtags: data.hasMoreHashtags,
         }
         setResults(normalizedData)
       } catch (err) {
