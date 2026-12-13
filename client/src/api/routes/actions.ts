@@ -4,6 +4,7 @@ import { createHash } from 'crypto'
 import { makeVerifiedJsonRpcProvider, makeVerifiedWebSocketProvider, getL2HttpRpcUrl } from '../../utils/rpcProvider'
 import SmlTxt from 'smltxt'
 import { prisma } from '../../prismaClient'
+import { validateActionTextHex } from '../../utils/actionTextLimits'
 
 // smltxt singleton for decompressing the `bytes text` field signed by clients.
 // `data.text` arrives as 0x-hex of compressed bytes — keep it that way for the
@@ -410,6 +411,11 @@ router.post('/', async (req, res) => {
       return res.status(400).json({ error: 'Missing required fields: data and signature' })
     }
 
+    const textCheck = validateActionTextHex(data?.text)
+    if (!textCheck.ok) {
+      return res.status(400).json({ error: textCheck.error })
+    }
+
     // On-chain CawProfile NFT tokenIds are 1-indexed (tokenId 0 does not
     // exist on-chain). Without this gate, a receiverId of 0 (e.g. an
     // unselected/loading-race client value) reaches the optimistic
@@ -563,11 +569,6 @@ router.post('/', async (req, res) => {
     }
     mark('verifySig')
 
-    // Decompress smltxt-compressed `bytes text` once for downstream display /
-    // storage / URL extraction. The original `data.text` (compressed hex) stays
-    // intact — the on-chain submission requires the exact signed bytes.
-    const plaintext = decompressActionText(data.text)
-
     const isOwner = recoveredAddress === ownerAddress
 
     // Resolve the implicit tip the validator should credit per session-signed
@@ -614,6 +615,11 @@ router.post('/', async (req, res) => {
       }
     }
     mark('sessionCheck')
+
+    // Decompress smltxt-compressed `bytes text` only AFTER signer authorization
+    // succeeds so unauthenticated/unauthorized callers cannot trigger decompression.
+    // The original `data.text` (compressed hex) stays intact for on-chain submission.
+    const plaintext = decompressActionText(data.text)
 
     // --- Passive auth accumulation ---
     // Now that the signer is verified, create/extend the HTTP session for the token owner.
@@ -1869,6 +1875,10 @@ router.post('/batch', async (req, res) => {
       }
       if (a.data.senderId !== firstSenderId) {
         return res.status(400).json({ error: 'All actions must share the same senderId' })
+      }
+      const textCheck = validateActionTextHex(a?.data?.text)
+      if (!textCheck.ok) {
+        return res.status(400).json({ error: textCheck.error })
       }
     }
 
