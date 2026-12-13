@@ -1927,7 +1927,7 @@ export const validatorService: Service = {
       validatorId: number,
       multiData: { actions: any[]; v: number[]; r: string[]; s: string[]; packedActions: string; packedSigs: string },
       retryCount: number = 0
-    ): Promise<{ successfulActions: any[], rejectionMessages: string[], quote: any }> {
+    ): Promise<{ successfulActions: any[], rejectionMessages: string[], quote: any, withdrawalQuoteError?: WithdrawalQuoteError }> {
       const maxRetries = 3;
 
       try {
@@ -1956,18 +1956,19 @@ export const validatorService: Service = {
             // instead of issuing a second eth_call.
             const cacheKey = tokenIds.map((t: any, i: number) => `${t}:${amounts[i].toString()}`).sort().join(',')
             withdrawQuoteCache.set(cacheKey, { quote: withdrawQuote, cachedAt: Date.now() })
-          } catch (err: any) {
+          } catch (err) {
+            if (!(err instanceof WithdrawalQuoteError)) throw err
             // Without a quote, safeProcessActions would revert with
             // NoWithdrawFee at the post-loop withdraw gate. Submitting with
             // withdrawFee=0 has zero chance of landing — pure waste. Mark
             // every action with a "will retry" marker that the downstream
             // hasTemporaryError check matches → rows stay pending and the
             // next poll re-attempts the quote.
-            console.error("[Validator] Failed to get withdraw quote — keeping batch pending, will retry:", err.message || err)
+            console.error("[Validator] Failed to get withdraw quote — keeping batch pending, will retry:", err.message)
             const rejectionMessages = multiData.actions.map(() =>
-              `LZ withdraw quote failed (will retry): ${err.message || err}`
+              `LZ withdraw quote failed (will retry): ${err.message}`
             );
-            return { successfulActions: [], rejectionMessages, quote: { nativeFee: BigInt(0) } };
+            return { successfulActions: [], rejectionMessages, quote: { nativeFee: 0n }, withdrawalQuoteError: err }
           }
         }
 
@@ -3124,6 +3125,7 @@ console.log("succeededKeys", succeededKeys)
                 'batch.kind': 'sub',
                 'client.id': networkId,
               }, () => simulateActions(validatorId, subBatch))
+              if (simResult?.withdrawalQuoteError) throw simResult.withdrawalQuoteError
               if (!simResult || !simResult.successfulActions?.length) {
                 console.log(`[Validator] Network ${networkId} simulation failed or no successful actions`)
                 await Promise.all(subBatchEntries.map(async (entry: any, idx) => {
