@@ -2115,9 +2115,7 @@ router.get('/execute-quote', async (req, res) => {
 // /execute route's fee floor is re-derived server-side from the SAME
 // estimateExecuteFee call against the actual signed batch (see below) — a
 // forged/low client-side estimate here cannot under-pay what /execute demands.
-const executeEstimateRateLimit = createExecuteEstimateLimiter({
-  keyGenerator: (req) => clientIp(req),
-})
+const executeEstimateRateLimit = createExecuteEstimateLimiter()
 
 router.post('/execute-estimate', executeEstimateRateLimit, async (req, res): Promise<any> => {
   const service = getSponsorService()
@@ -2152,10 +2150,18 @@ router.post('/execute-estimate', executeEstimateRateLimit, async (req, res): Pro
     forwardedValueWei,
   )
 
+  const { floorEthWei, floorCawWei } = computeExecuteFeeFloors({
+    gasEstimate: estimate.gasEstimate,
+    minFeeEthWei: estimate.minFeeEthWei,
+    minFeeCawWei: estimate.minFeeCawWei,
+    forwardedTotalValue: forwardedValueWei,
+    dustFloorGas: EXECUTE_DUST_FLOOR_GAS,
+  })
+
   return res.status(200).json({
     relayer: service.relayerAddress(),
-    minFeeEthWei: estimate.minFeeEthWei.toString(),
-    minFeeCawWei: estimate.minFeeCawWei.toString(),
+    minFeeEthWei: floorEthWei.toString(),
+    minFeeCawWei: floorCawWei.toString(),
     priceAvailable: estimate.priceAvailable,
     cawAddress: CAW_ADDRESS,
     gasEstimate: estimate.gasEstimate.toString(),

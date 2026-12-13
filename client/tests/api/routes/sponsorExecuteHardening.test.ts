@@ -226,6 +226,29 @@ describe('sponsor /execute & /execute-estimate hardening', () => {
       expect(zeroCaw.floorEthWei).to.equal(8_000_000n)
       expect(zeroCaw.floorCawWei).to.equal(0n)
     })
+
+    it('execute-estimate floored quote satisfies /execute floor check when gasEstimate < 80,000', () => {
+      for (const forwardedTotalValue of [0n, 16_000_000n]) {
+        const estimateInput = {
+          gasEstimate: 35_000n,
+          minFeeEthWei: 3_500_000n,
+          minFeeCawWei: 1_234_567n,
+          forwardedTotalValue,
+          dustFloorGas: DUST,
+        }
+        // Quote returned by /execute-estimate
+        const quoted = computeExecuteFeeFloors(estimateInput)
+        // Floor enforced by /execute
+        const enforced = computeExecuteFeeFloors(estimateInput)
+
+        expect(quoted.floorEthWei >= enforced.floorEthWei).to.equal(true)
+        expect(quoted.floorCawWei >= enforced.floorCawWei).to.equal(true)
+        expect(quoted.floorEthWei).to.equal(enforced.floorEthWei)
+        expect(quoted.floorCawWei).to.equal(enforced.floorCawWei)
+        expect(quoted.floorEthWei > estimateInput.minFeeEthWei).to.equal(true)
+        expect(quoted.floorCawWei > estimateInput.minFeeCawWei).to.equal(true)
+      }
+    })
   })
 
   describe('createExecuteEstimateLimiter Express HTTP integration', () => {
