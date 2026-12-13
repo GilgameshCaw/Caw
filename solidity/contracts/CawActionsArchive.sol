@@ -92,6 +92,22 @@ contract CawActionsArchive is ReentrancyGuard, OnlyOnce, OApp {
   uint8 internal constant MSG_CHALLENGE    = 1;
   uint8 internal constant MSG_NONEXISTENCE = 2;
 
+  /// @notice Minimum temporal freshness buffer required after a submission's
+  ///         creation (`submittedAt + NONEXIST_CLOCK_BUFFER`) before a
+  ///         `MSG_NONEXISTENCE` observation from the source chain is accepted.
+  ///         Blocks pre-flight predicted-`submissionId` attacks and absorbs
+  ///         cross-chain L2 clock skew (~1.04% of the 2-day `CHALLENGE_PERIOD`).
+  /// @dev This is a temporal freshness check under bounded cross-chain clock
+  ///      skew, not a cryptographic cross-chain causality proof. A false slash
+  ///      requires the source chain's clock to be ahead of the archive chain's
+  ///      clock by more than `NONEXIST_CLOCK_BUFFER` (30 minutes); if the source
+  ///      clock is behind, valid slashes are simply delayed safely. The
+  ///      30-minute (1,800s) value is a conservative operational buffer sized
+  ///      with reference to OP Stack's Fjord `max_sequencer_drift` (1,800s
+  ///      L2-to-L1 bound) rather than a hard guarantee on skew between two
+  ///      independent rollups.
+  uint64 public constant NONEXIST_CLOCK_BUFFER = 30 minutes;
+
   // ============================================
   // STATE
   // ============================================
@@ -459,7 +475,8 @@ contract CawActionsArchive is ReentrancyGuard, OnlyOnce, OApp {
   ///         reverts "No challenge delivered". The reason code lets monitors and
   ///         the challenger detect+retry within the challenge window. (Audit finding
   ///         CCR-1.) reason: 1=not-pending, 2=networkId-mismatch,
-  ///         3=array-length-mismatch.
+  ///         3=array-length-mismatch, 4=in-range-checkpoint,
+  ///         6=stale-source-observation (5 reserved).
   event ChallengeDropped(uint256 indexed submissionId, uint8 reason);
 
   /// @dev Receives correct checkpoint hash from CawChallengeRelay via LZ.
@@ -504,7 +521,7 @@ contract CawActionsArchive is ReentrancyGuard, OnlyOnce, OApp {
 
     // Every relay payload is prefixed with a message-type tag.
     // MSG_CHALLENGE (1): normal fraud proof — (tag, submissionId, networkId, cps[], hashes[]).
-    // MSG_NONEXISTENCE (2): proof-of-non-existence — (tag, submissionId, networkId, sourceMaxCheckpoint, rewardTo).
+    // MSG_NONEXISTENCE (2): proof-of-non-existence — (tag, submissionId, networkId, sourceMaxCheckpoint, rewardTo, sourceObservedAt).
     uint8 msgType = abi.decode(payload, (uint8));
     if (msgType == MSG_NONEXISTENCE) {
       this._processNonExistence(payload);
@@ -543,12 +560,19 @@ contract CawActionsArchive is ReentrancyGuard, OnlyOnce, OApp {
   ///      window, leaving them un-challengeable until finalize.
   function _processNonExistence(bytes calldata payload) external {
     require(msg.sender == address(this), "only self");
-    (, uint256 submissionId, uint32 networkId, uint256 sourceMaxCheckpoint, address rewardTo) =
-      abi.decode(payload, (uint8, uint256, uint32, uint256, address));
+    (, uint256 submissionId, uint32 networkId, uint256 sourceMaxCheckpoint, address rewardTo, uint64 sourceObservedAt) =
+      abi.decode(payload, (uint8, uint256, uint32, uint256, address, uint64));
 
     Submission storage sub = submissions[submissionId];
     if (sub.status != Status.PENDING) { emit ChallengeDropped(submissionId, 1); return; }
     if (sub.networkId != networkId)   { emit ChallengeDropped(submissionId, 2); return; }
+    // Reject pre-flight or stale source observations. Derived from sub.finalizedAt
+    // (= submittedAt + CHALLENGE_PERIOD) without subtraction for overflow/underflow
+    // safety; strict `<=` reserves the exact boundary for the non-slash side.
+    if (uint256(sourceObservedAt) + CHALLENGE_PERIOD <= uint256(sub.finalizedAt) + NONEXIST_CLOCK_BUFFER) {
+      emit ChallengeDropped(submissionId, 6);
+      return;
+    }
     // Only slash if the submission genuinely over-reaches the source height. A
     // submission entirely within the source's real progress is honest replication.
     if (sub.endCheckpointId <= sourceMaxCheckpoint) { emit ChallengeDropped(submissionId, 4); return; }
