@@ -319,6 +319,22 @@ contract CawActions {
   ///         the ABI-encoded version because calldata is ~60% smaller. Supports
   ///         per-action sigs (group of 1) and batched sigs (one sig over many
   ///         actions from the same sender) in any mix within the same call.
+  function _validateActionCount(bytes calldata packedActions) private pure returns (uint256 actionCount) {
+    if (packedActions.length < 2) revert NoActions();
+    assembly { actionCount := shr(240, calldataload(packedActions.offset)) }
+    if (actionCount == 0) revert NoActions();
+    if (actionCount > 256) revert TooManyActions();
+  }
+
+  function _validateSigsHeader(bytes calldata sigs, uint256 actionCount) private pure returns (uint256 numGroups) {
+    if (sigs.length < 2) revert BadSigGroupCount();
+    assembly { numGroups := shr(240, calldataload(sigs.offset)) }
+    if (numGroups == 0 || numGroups > actionCount) revert BadSigGroupCount();
+    uint256 expectedSigsLen = 2 + numGroups * 67;
+    if (sigs.length < expectedSigsLen) revert SigsIncomplete();
+    if (sigs.length > expectedSigsLen) revert TrailingBytes();
+  }
+
   function processActions(
     uint32 validatorId,
     bytes calldata packedActions,
@@ -326,14 +342,8 @@ contract CawActions {
     uint256 withdrawFee,
     uint256 withdrawLzTokenAmount
   ) external payable {
-    uint256 actionCount;
-    assembly { actionCount := shr(240, calldataload(packedActions.offset)) }
-    if (actionCount == 0) revert NoActions();
-    if (actionCount > 256) revert TooManyActions();
-
-    uint256 numGroups;
-    assembly { numGroups := shr(240, calldataload(sigs.offset)) }
-    if (numGroups == 0 || numGroups > actionCount) revert BadSigGroupCount();
+    uint256 actionCount = _validateActionCount(packedActions);
+    uint256 numGroups = _validateSigsHeader(sigs, actionCount);
 
     BatchCursor memory c;
     c.pos = 2;     // skip actionCount header
@@ -436,10 +446,7 @@ contract CawActions {
   ) external payable {
     if (address(zkVerifier) == address(0)) revert ZkNotConfigured();
 
-    uint256 actionCount;
-    assembly { actionCount := shr(240, calldataload(packedActions.offset)) }
-    if (actionCount == 0) revert NoActions();
-    if (actionCount > 256) revert TooManyActions();
+    uint256 actionCount = _validateActionCount(packedActions);
     if (signers.length != actionCount * 20) revert ZkSignersMismatch();
 
     // Verify the proof. The verifier reverts on failure; on success the
@@ -466,9 +473,7 @@ contract CawActions {
     c.pos = 2;
     c.sigPos = 2;
 
-    uint256 numGroups;
-    assembly { numGroups := shr(240, calldataload(packedSigs.offset)) }
-    if (numGroups == 0 || numGroups > actionCount) revert BadSigGroupCount();
+    uint256 numGroups = _validateSigsHeader(packedSigs, actionCount);
 
     uint256 actionsExecutedBitmap;
 
@@ -943,14 +948,8 @@ contract CawActions {
     uint256 withdrawFee,
     uint256 withdrawLzTokenAmount
   ) external payable returns (uint256 successCount, bytes[] memory rejections) {
-    uint256 actionCount;
-    assembly { actionCount := shr(240, calldataload(packedActions.offset)) }
-    if (actionCount == 0) revert NoActions();
-    if (actionCount > 256) revert TooManyActions();
-
-    uint256 numGroups;
-    assembly { numGroups := shr(240, calldataload(sigs.offset)) }
-    if (numGroups == 0 || numGroups > actionCount) revert BadSigGroupCount();
+    uint256 actionCount = _validateActionCount(packedActions);
+    uint256 numGroups = _validateSigsHeader(sigs, actionCount);
 
     rejections = new bytes[](actionCount);
     SafeCursor memory sc;
