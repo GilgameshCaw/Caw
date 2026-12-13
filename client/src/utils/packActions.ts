@@ -33,12 +33,24 @@ interface ActionForPacking {
 }
 
 export function packActions(actions: ActionForPacking[]): Uint8Array {
-  // First pass: compute total size
+  if (actions.length > 0xFFFF) {
+    throw new RangeError(`actions.length (${actions.length}) exceeds uint16 max (65535)`)
+  }
+  // First pass: validate bounds and compute total size
   let size = 2 // actionCount header
   for (const a of actions) {
     const rc = a.recipients?.length || 0
     const ac = a.amounts?.length || 0
+    if (rc > 0xFF) {
+      throw new RangeError(`recipients.length (${rc}) exceeds uint8 max (255)`)
+    }
+    if (ac > 0xFF) {
+      throw new RangeError(`amounts.length (${ac}) exceeds uint8 max (255)`)
+    }
     const textBytes = hexToBytes(a.text || '0x')
+    if (textBytes.length > 0xFFFF) {
+      throw new RangeError(`text byte length (${textBytes.length}) exceeds uint16 max (65535)`)
+    }
     size += 21 + 1 + 1 + (rc * 4) + (ac * 8) + 2 + textBytes.length
   }
 
@@ -110,6 +122,14 @@ export function packSignatures(
 export function packGroupedSignatures(
   groups: Array<{ groupSize: number; v: number; r: string; s: string }>
 ): Uint8Array {
+  if (groups.length > 0xFFFF) {
+    throw new RangeError(`groups.length (${groups.length}) exceeds uint16 max (65535)`)
+  }
+  for (const g of groups) {
+    if (!Number.isInteger(g.groupSize) || g.groupSize < 0 || g.groupSize > 0xFFFF) {
+      throw new RangeError(`group.groupSize (${g.groupSize}) out of uint16 range (0..65535)`)
+    }
+  }
   const buf = new Uint8Array(2 + groups.length * 67)
   buf[0] = (groups.length >> 8) & 0xFF
   buf[1] = groups.length & 0xFF
