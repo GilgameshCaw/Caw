@@ -136,7 +136,9 @@ contract CawChallengeRelay is OnlyOnce, OApp {
 
   /// @notice Proof-of-non-existence challenge. Reads the source's
   ///         live networkActionCount and relays the highest checkpoint that
-  ///         actually exists. The archive slashes any PENDING submission whose
+  ///         actually exists, together with the source chain's block.timestamp
+  ///         so the archive can reject pre-flight or stale non-existence
+  ///         observations. The archive slashes any PENDING submission whose
   ///         endCheckpointId exceeds that height — closing the future-checkpoint
   ///         poisoning vector for ALL networks, including low-volume ones whose
   ///         source won't produce the fabricated checkpoints within the window.
@@ -149,14 +151,27 @@ contract CawChallengeRelay is OnlyOnce, OApp {
     uint32 networkId
   ) external payable {
     uint256 sourceMaxCheckpoint = cawActions.networkActionCount(networkId) / CHECKPOINT_INTERVAL;
+    uint64 sourceObservedAt = uint64(block.timestamp);
     // msg.sender is the reward recipient if the slash lands. The relayer must be
     // able to receive ETH on the archive chain (the slash reverts otherwise).
-    bytes memory payload = abi.encode(MSG_NONEXISTENCE, submissionId, networkId, sourceMaxCheckpoint, msg.sender);
+    bytes memory payload = abi.encode(MSG_NONEXISTENCE, submissionId, networkId, sourceMaxCheckpoint, msg.sender, sourceObservedAt);
     bytes memory options = OptionsBuilder.newOptions().addExecutorLzReceiveOption(NONEXIST_GAS, 0);
 
     _lzSend(destEid, payload, options, MessagingFee(msg.value, 0), payable(msg.sender));
 
     emit NonExistenceRelayed(submissionId, networkId, sourceMaxCheckpoint, destEid);
+  }
+
+  /// @notice Quote the LZ fee for a proof-of-non-existence relay.
+  function quoteNonExistence(
+    uint32 destEid,
+    uint256 submissionId,
+    uint32 networkId,
+    bool payInLzToken
+  ) external view returns (MessagingFee memory) {
+    bytes memory payload = abi.encode(MSG_NONEXISTENCE, submissionId, networkId, uint256(0), address(0), uint64(0));
+    bytes memory options = OptionsBuilder.newOptions().addExecutorLzReceiveOption(NONEXIST_GAS, 0);
+    return _quote(destEid, payload, options, payInLzToken);
   }
 
   /// @notice Single-checkpoint convenience wrapper around relayChallengeBatch.

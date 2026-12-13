@@ -12,7 +12,9 @@ pragma solidity ^0.8.22;
 
 import "forge-std/Test.sol";
 import "../contracts/CawActionsArchive.sol";
+import "../contracts/CawChallengeRelay.sol";
 import "../contracts/MockLayerZeroEndpoint.sol";
+import { MessagingParams, MessagingFee, MessagingReceipt } from "@layerzerolabs/lz-evm-protocol-v2/contracts/interfaces/ILayerZeroEndpointV2.sol";
 
 /// @dev Harness exposing the self-gated _processNonExistence and a way to inject
 ///      a PENDING submission without building a full valid action blob.
@@ -48,10 +50,55 @@ contract ArchiveHarness is CawActionsArchive {
         uint256 submissionId,
         uint32 networkId,
         uint256 sourceMaxCheckpoint,
+        address rewardTo,
+        uint64 sourceObservedAt
+    ) public {
+        bytes memory payload = abi.encode(
+            uint8(2),
+            submissionId,
+            networkId,
+            sourceMaxCheckpoint,
+            rewardTo,
+            sourceObservedAt
+        );
+        this._processChallenge(payload);
+    }
+
+    // Convenience overload forwarding a valid post-buffer observation timestamp.
+    function harnessDeliverNonExistence(
+        uint256 submissionId,
+        uint32 networkId,
+        uint256 sourceMaxCheckpoint,
         address rewardTo
     ) external {
-        bytes memory payload = abi.encode(uint8(2), submissionId, networkId, sourceMaxCheckpoint, rewardTo);
+        harnessDeliverNonExistence(
+            submissionId,
+            networkId,
+            sourceMaxCheckpoint,
+            rewardTo,
+            uint64(block.timestamp + NONEXIST_CLOCK_BUFFER + 1)
+        );
+    }
+
+    // Measure gas of _processChallenge for a MSG_NONEXISTENCE payload.
+    function harnessDeliverNonExistenceMeasured(
+        uint256 submissionId,
+        uint32 networkId,
+        uint256 sourceMaxCheckpoint,
+        address rewardTo,
+        uint64 sourceObservedAt
+    ) external returns (uint256 gasUsed) {
+        bytes memory payload = abi.encode(
+            uint8(2),
+            submissionId,
+            networkId,
+            sourceMaxCheckpoint,
+            rewardTo,
+            sourceObservedAt
+        );
+        uint256 gasBefore = gasleft();
         this._processChallenge(payload);
+        gasUsed = gasBefore - gasleft();
     }
 
     // Direct access to the shared slash helper. slashIncoherentRoot now routes
@@ -71,6 +118,59 @@ contract RevertingReceiver {
 
     function claim(CawActionsArchive archive, address to) external {
         archive.claimReward(to);
+    }
+}
+
+/// @dev Minimal ICawActionsCheckpoints mock for end-to-end relay tests.
+contract MockCawActionsCheckpoints is ICawActionsCheckpoints {
+    mapping(uint32 => uint256) public actionCount;
+
+    function setActionCount(uint32 networkId, uint256 count) external {
+        actionCount[networkId] = count;
+    }
+
+    function networkHashAtCheckpoint(uint32, uint256) external pure returns (bytes32) {
+        return bytes32(0);
+    }
+
+    function networkActionCount(uint32 networkId) external view returns (uint256) {
+        return actionCount[networkId];
+    }
+}
+
+/// @dev Byte-length-priced LZ endpoint mock used to verify quoteNonExistence
+///      encodes the exact payload size sent by relayNonExistence.
+contract SizedFeeEndpoint {
+    uint256 public constant BASE_FEE = 1e14;
+    uint256 public constant FEE_PER_BYTE = 1e12;
+
+    uint256 public lastPayloadLength;
+    uint256 public lastNativeFee;
+
+    function setDelegate(address) external {}
+
+    function quote(MessagingParams calldata _params, address) external pure returns (MessagingFee memory) {
+        uint256 fee = BASE_FEE + _params.message.length * FEE_PER_BYTE;
+        return MessagingFee({ nativeFee: fee, lzTokenFee: 0 });
+    }
+
+    function send(
+        MessagingParams calldata _params,
+        address _refundAddress
+    ) external payable returns (MessagingReceipt memory) {
+        uint256 fee = BASE_FEE + _params.message.length * FEE_PER_BYTE;
+        require(msg.value >= fee, "insufficient fee");
+        lastPayloadLength = _params.message.length;
+        lastNativeFee = fee;
+        if (msg.value > fee) {
+            (bool ok,) = _refundAddress.call{value: msg.value - fee}("");
+            require(ok, "refund failed");
+        }
+        return MessagingReceipt({
+            guid: bytes32(uint256(1)),
+            nonce: 1,
+            fee: MessagingFee({ nativeFee: fee, lzTokenFee: 0 })
+        });
     }
 }
 
@@ -172,5 +272,272 @@ contract ArchiveNonExistenceTest is Test {
         challenger.claim(archive, relayer);
         assertEq(relayer.balance, 0.05 ether, "reward claimed to a payable address");
         assertEq(archive.pendingReward(address(challenger)), 0, "reward cleared after claim");
+    }
+
+    function test_preflightNonExistence_beforeSubmission_dropped() public {
+        vm.warp(1_700_000_000);
+        uint64 sourceObservedAt = uint64(block.timestamp);
+
+        vm.warp(block.timestamp + 30);
+        uint256 submissionId = 10;
+        archive.harnessInjectSubmission(submissionId, attacker, NETWORK_ID, 1, 20);
+
+        vm.expectEmit(true, false, false, true, address(archive));
+        emit CawActionsArchive.ChallengeDropped(submissionId, 6);
+        archive.harnessDeliverNonExistence(submissionId, NETWORK_ID, 10, relayer, sourceObservedAt);
+
+        ( , , , , , , CawActionsArchive.Status status, ) = archive.submissions(submissionId);
+        assertEq(uint8(status), uint8(CawActionsArchive.Status.PENDING), "preflight observation must not slash");
+        assertEq(archive.stakes(attacker), 0.05 ether, "honest validator stake intact");
+        assertEq(archive.pendingReward(relayer), 0, "relayer reward remains zero");
+    }
+
+    function test_clockBufferBoundary_beforeAndExact_dropped_after_slashes() public {
+        uint64 t = 1_700_000_000;
+        vm.warp(t);
+        uint256 submissionId = 11;
+        archive.harnessInjectSubmission(submissionId, attacker, NETWORK_ID, 1, 20);
+
+        uint64 buffer = archive.NONEXIST_CLOCK_BUFFER();
+
+        // 1s before boundary -> dropped (reason 6)
+        vm.expectEmit(true, false, false, true, address(archive));
+        emit CawActionsArchive.ChallengeDropped(submissionId, 6);
+        archive.harnessDeliverNonExistence(submissionId, NETWORK_ID, 10, relayer, t + buffer - 1);
+        ( , , , , , , CawActionsArchive.Status statusBefore, ) = archive.submissions(submissionId);
+        assertEq(uint8(statusBefore), uint8(CawActionsArchive.Status.PENDING), "before boundary stays PENDING");
+        assertEq(archive.stakes(attacker), 0.05 ether, "stake intact before boundary");
+
+        // Exact boundary -> dropped (reason 6)
+        vm.expectEmit(true, false, false, true, address(archive));
+        emit CawActionsArchive.ChallengeDropped(submissionId, 6);
+        archive.harnessDeliverNonExistence(submissionId, NETWORK_ID, 10, relayer, t + buffer);
+        ( , , , , , , CawActionsArchive.Status statusExact, ) = archive.submissions(submissionId);
+        assertEq(uint8(statusExact), uint8(CawActionsArchive.Status.PENDING), "exact boundary stays PENDING");
+        assertEq(archive.stakes(attacker), 0.05 ether, "stake intact at exact boundary");
+
+        // 1s after boundary -> slashes
+        archive.harnessDeliverNonExistence(submissionId, NETWORK_ID, 10, relayer, t + buffer + 1);
+        ( , , , , , , CawActionsArchive.Status statusAfter, ) = archive.submissions(submissionId);
+        assertEq(uint8(statusAfter), uint8(CawActionsArchive.Status.SLASHED), "after boundary slashes");
+        assertEq(archive.stakes(attacker), 0, "stake zeroed after slash");
+        assertEq(archive.pendingReward(relayer), 0.05 ether, "relayer credited after slash");
+    }
+
+    function test_legacyFiveFieldPayload_failsClosed() public {
+        uint32 srcEid = 40245;
+        uint32 dstEid = 40231;
+        MockLayerZeroEndpoint srcEp = new MockLayerZeroEndpoint(srcEid);
+        MockLayerZeroEndpoint dstEp = new MockLayerZeroEndpoint(dstEid);
+        ArchiveHarness wiredArchive = new ArchiveHarness(address(dstEp), pathwayExpander);
+
+        address fakeRelay = makeAddr("fakeRelay");
+        wiredArchive.setPeer(srcEid, bytes32(uint256(uint160(fakeRelay))));
+        srcEp.setDestLzEndpoint(address(wiredArchive), address(dstEp));
+
+        vm.deal(attacker, 1 ether);
+        vm.prank(attacker);
+        wiredArchive.deposit{value: 0.05 ether}();
+
+        vm.warp(1_700_000_000);
+        uint256 submissionId = 12;
+        wiredArchive.harnessInjectSubmission(submissionId, attacker, NETWORK_ID, 1, 20);
+
+        // Legacy 5-field MSG_NONEXISTENCE payload (missing sourceObservedAt)
+        bytes memory legacyPayload = abi.encode(uint8(2), submissionId, NETWORK_ID, uint256(10), relayer);
+
+        vm.expectEmit(false, false, false, false, address(wiredArchive));
+        emit CawActionsArchive.ChallengeDeliveryFailed(legacyPayload, bytes(""));
+
+        Origin memory origin = Origin({
+            srcEid: srcEid,
+            sender: bytes32(uint256(uint160(fakeRelay))),
+            nonce: 1
+        });
+        vm.prank(address(dstEp));
+        wiredArchive.lzReceive(origin, bytes32(uint256(1)), legacyPayload, address(0), bytes(""));
+
+        ( , , , , , , CawActionsArchive.Status status, ) = wiredArchive.submissions(submissionId);
+        assertEq(uint8(status), uint8(CawActionsArchive.Status.PENDING), "legacy payload must not slash");
+        assertEq(wiredArchive.stakes(attacker), 0.05 ether, "stake intact on legacy payload");
+    }
+
+    function test_relayToArchive_endToEnd_payloadParity() public {
+        uint32 srcEid = 40245;
+        uint32 dstEid = 40231;
+        MockLayerZeroEndpoint srcEp = new MockLayerZeroEndpoint(srcEid);
+        MockLayerZeroEndpoint dstEp = new MockLayerZeroEndpoint(dstEid);
+
+        MockCawActionsCheckpoints mockActions = new MockCawActionsCheckpoints();
+        // 10 checkpoints exist on source (10 * 32 = 320 actions)
+        mockActions.setActionCount(NETWORK_ID, 10 * 32);
+
+        CawChallengeRelay relay = new CawChallengeRelay(address(srcEp), address(mockActions), pathwayExpander);
+        ArchiveHarness wiredArchive = new ArchiveHarness(address(dstEp), pathwayExpander);
+
+        relay.setPeer(dstEid, bytes32(uint256(uint160(address(wiredArchive)))));
+        wiredArchive.setPeer(srcEid, bytes32(uint256(uint160(address(relay)))));
+
+        srcEp.setDestLzEndpoint(address(wiredArchive), address(dstEp));
+        dstEp.setDestLzEndpoint(address(relay), address(srcEp));
+
+        vm.deal(attacker, 1 ether);
+        vm.prank(attacker);
+        wiredArchive.deposit{value: 0.05 ether}();
+
+        uint64 submittedAt = 1_700_000_000;
+        vm.warp(submittedAt);
+        uint256 submissionId = 13;
+        wiredArchive.harnessInjectSubmission(submissionId, attacker, NETWORK_ID, 11, 12);
+
+        vm.deal(relayer, 1 ether);
+
+        // 1) Pre-flight observation (before submission timestamp) -> dropped with reason 6
+        vm.warp(submittedAt - 30);
+        MessagingFee memory feePreflight = relay.quoteNonExistence(dstEid, submissionId, NETWORK_ID, false);
+        vm.expectEmit(true, false, false, true, address(wiredArchive));
+        emit CawActionsArchive.ChallengeDropped(submissionId, 6);
+        vm.prank(relayer);
+        relay.relayNonExistence{value: feePreflight.nativeFee}(dstEid, submissionId, NETWORK_ID);
+
+        ( , , , , , , CawActionsArchive.Status statusPreflight, ) = wiredArchive.submissions(submissionId);
+        assertEq(uint8(statusPreflight), uint8(CawActionsArchive.Status.PENDING), "preflight relay must not slash");
+        assertEq(wiredArchive.stakes(attacker), 0.05 ether, "stake intact after preflight relay");
+        assertEq(wiredArchive.pendingReward(relayer), 0, "no reward on preflight relay");
+
+        // 2) Post-buffer observation (submittedAt + NONEXIST_CLOCK_BUFFER + 1) -> slashes
+        vm.warp(submittedAt + wiredArchive.NONEXIST_CLOCK_BUFFER() + 1);
+        MessagingFee memory feePostBuffer = relay.quoteNonExistence(dstEid, submissionId, NETWORK_ID, false);
+        vm.prank(relayer);
+        relay.relayNonExistence{value: feePostBuffer.nativeFee}(dstEid, submissionId, NETWORK_ID);
+
+        ( , , , , , , CawActionsArchive.Status statusPost, ) = wiredArchive.submissions(submissionId);
+        assertEq(uint8(statusPost), uint8(CawActionsArchive.Status.SLASHED), "post-buffer relay slashes");
+        assertEq(wiredArchive.stakes(attacker), 0, "attacker stake zeroed");
+        assertEq(wiredArchive.pendingReward(relayer), 0.05 ether, "relayer credited");
+    }
+
+    function test_quoteNonExistence_matchesSentPayload_andGasWithinBudget() public {
+        uint32 dstEid = 40231;
+        SizedFeeEndpoint sizedEp = new SizedFeeEndpoint();
+        MockCawActionsCheckpoints mockActions = new MockCawActionsCheckpoints();
+        mockActions.setActionCount(NETWORK_ID, 10 * 32);
+
+        CawChallengeRelay relay = new CawChallengeRelay(address(sizedEp), address(mockActions), pathwayExpander);
+        relay.setPeer(dstEid, bytes32(uint256(uint160(address(archive)))));
+
+        uint256 submissionId = 14;
+        MessagingFee memory q = relay.quoteNonExistence(dstEid, submissionId, NETWORK_ID, false);
+
+        vm.deal(relayer, 1 ether);
+        vm.prank(relayer);
+        relay.relayNonExistence{value: q.nativeFee}(dstEid, submissionId, NETWORK_ID);
+
+        assertEq(sizedEp.lastPayloadLength(), 192, "6-field MSG_NONEXISTENCE payload is 192 bytes");
+        assertEq(sizedEp.lastNativeFee(), q.nativeFee, "quoted fee matches sent payload fee");
+
+        // Measure actual gas of _processChallenge on a single-checkpoint over-reaching slash
+        uint64 submittedAt = 1_700_000_000;
+        vm.warp(submittedAt);
+        archive.harnessInjectSubmission(submissionId, attacker, NETWORK_ID, 20, 20);
+        uint256 gasUsed = archive.harnessDeliverNonExistenceMeasured(
+            submissionId,
+            NETWORK_ID,
+            10,
+            relayer,
+            submittedAt + archive.NONEXIST_CLOCK_BUFFER() + 1
+        );
+        console2.log("MSG_NONEXISTENCE single-checkpoint slash gasUsed:", gasUsed);
+        assertLt(gasUsed, relay.NONEXIST_GAS(), "non-existence slash gas must stay below NONEXIST_GAS");
+    }
+
+    function test_reason6_isRetryable_afterBufferElapses() public {
+        uint64 t = 1_700_000_000;
+        vm.warp(t);
+        uint256 submissionId = 15;
+        archive.harnessInjectSubmission(submissionId, attacker, NETWORK_ID, 11, 266);
+
+        // Attempt before buffer elapses (T + 10 minutes) -> dropped with reason 6
+        vm.expectEmit(true, false, false, true, address(archive));
+        emit CawActionsArchive.ChallengeDropped(submissionId, 6);
+        archive.harnessDeliverNonExistence(submissionId, NETWORK_ID, 16, relayer, t + 10 minutes);
+
+        ( , , , , , , CawActionsArchive.Status statusEarly, ) = archive.submissions(submissionId);
+        assertEq(uint8(statusEarly), uint8(CawActionsArchive.Status.PENDING), "early observation stays PENDING");
+        assertEq(archive.stakes(attacker), 0.05 ether, "stake intact after early drop");
+        assertEq(archive.pendingReward(relayer), 0, "no reward on early drop");
+
+        // Retry after buffer elapses (T + NONEXIST_CLOCK_BUFFER + 1) -> slashes
+        archive.harnessDeliverNonExistence(
+            submissionId,
+            NETWORK_ID,
+            16,
+            relayer,
+            t + archive.NONEXIST_CLOCK_BUFFER() + 1
+        );
+
+        ( , , , , , , CawActionsArchive.Status statusRetry, ) = archive.submissions(submissionId);
+        assertEq(uint8(statusRetry), uint8(CawActionsArchive.Status.SLASHED), "retry after buffer slashes");
+        assertEq(archive.stakes(attacker), 0, "stake zeroed on retry");
+        assertEq(archive.pendingReward(relayer), 0.05 ether, "relayer credited on retry");
+    }
+
+    function testFuzz_staleOrPreflightObservation_neverSlashes(
+        uint64 submitTime,
+        uint64 observedAt,
+        uint64 endCp,
+        uint256 sourceMaxCp
+    ) public {
+        uint64 challengePeriod = uint64(archive.CHALLENGE_PERIOD());
+        uint64 buffer = archive.NONEXIST_CLOCK_BUFFER();
+        submitTime = uint64(bound(submitTime, 1, type(uint64).max - challengePeriod - buffer - 1));
+        endCp = uint64(bound(endCp, 2, 1000));
+        sourceMaxCp = bound(sourceMaxCp, 0, endCp - 1);
+        observedAt = uint64(bound(observedAt, 0, submitTime + buffer));
+
+        vm.warp(submitTime);
+        uint256 submissionId = 100;
+        archive.harnessInjectSubmission(submissionId, attacker, NETWORK_ID, 1, endCp);
+
+        vm.expectEmit(true, false, false, true, address(archive));
+        emit CawActionsArchive.ChallengeDropped(submissionId, 6);
+        archive.harnessDeliverNonExistence(submissionId, NETWORK_ID, sourceMaxCp, relayer, observedAt);
+
+        ( , , , , , , CawActionsArchive.Status status, ) = archive.submissions(submissionId);
+        assertEq(uint8(status), uint8(CawActionsArchive.Status.PENDING), "stale/preflight must stay PENDING");
+        assertEq(archive.stakes(attacker), 0.05 ether, "stake must remain intact");
+        assertEq(archive.pendingReward(relayer), 0, "relayer reward must stay zero");
+    }
+
+    function testFuzz_postBuffer_honestVsOverReaching(
+        uint64 submitTime,
+        uint64 deltaAfterBuffer,
+        uint64 endCp,
+        uint256 sourceMaxCp
+    ) public {
+        uint64 challengePeriod = uint64(archive.CHALLENGE_PERIOD());
+        uint64 buffer = archive.NONEXIST_CLOCK_BUFFER();
+        submitTime = uint64(bound(submitTime, 1, type(uint64).max - challengePeriod - buffer - 10 days));
+        deltaAfterBuffer = uint64(bound(deltaAfterBuffer, 1, 10 days));
+        uint64 observedAt = submitTime + buffer + deltaAfterBuffer;
+        endCp = uint64(bound(endCp, 1, 1000));
+        sourceMaxCp = bound(sourceMaxCp, 0, 1500);
+
+        vm.warp(submitTime);
+        uint256 submissionId = 101;
+        archive.harnessInjectSubmission(submissionId, attacker, NETWORK_ID, 1, endCp);
+
+        archive.harnessDeliverNonExistence(submissionId, NETWORK_ID, sourceMaxCp, relayer, observedAt);
+
+        ( , , , , , , CawActionsArchive.Status status, ) = archive.submissions(submissionId);
+        if (endCp <= sourceMaxCp) {
+            assertEq(uint8(status), uint8(CawActionsArchive.Status.PENDING), "honest submission stays PENDING");
+            assertEq(archive.stakes(attacker), 0.05 ether, "honest stake intact");
+            assertEq(archive.pendingReward(relayer), 0, "no reward for honest submission");
+        } else {
+            assertEq(uint8(status), uint8(CawActionsArchive.Status.SLASHED), "over-reaching submission slashed");
+            assertEq(archive.stakes(attacker), 0, "over-reaching stake zeroed");
+            assertEq(archive.pendingReward(relayer), 0.05 ether, "relayer credited for over-reaching slash");
+        }
     }
 }
