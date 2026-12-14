@@ -11,7 +11,7 @@ import { deployments, lzEids, type Env, type ChainKey } from '../../abi/deployme
 import { WebSocketProvider, JsonRpcProvider, Contract, Interface, keccak256, solidityPacked, AbiCoder } from 'ethers'
 import { packActions, packSignatures, packGroupedSignatures, bytesToHex, getPackedActionSlices, unpackActions, unpackPerActionSigs } from '../../utils/packActions'
 import { buildCheckpointMerkleTree } from '../../utils/checkpointMerkle'
-import { tryClaimChallengeLock, tryClaimChallengeLockWithState, releaseChallengeLock } from '../../utils/challengeLock'
+import { tryClaimChallengeLock, tryClaimChallengeLockWithState, persistChallengeLockTxHash, releaseChallengeLock } from '../../utils/challengeLock'
 import { withWalletLock } from '../../utils/walletQueue'
 import { foldCheckpointHashes } from '../../utils/foldCheckpointHashes'
 import { scanLogsForward, scanLogsBackward } from '../../utils/chunkedLogs'
@@ -5643,7 +5643,7 @@ console.log("succeededKeys", succeededKeys)
             if (notYetDelivered.length === 0) return
 
             const holder = w.getAddress().toLowerCase()
-            const { claimed: lockClaimed, previousTxHash } = await tryClaimChallengeLockWithState(
+            const { claimed: lockClaimed, previousTxHash, claimedAt } = await tryClaimChallengeLockWithState(
               'relayBatch',
               submissionId,
               0,
@@ -5659,9 +5659,13 @@ console.log("succeededKeys", succeededKeys)
                 sentTxHash: previousTxHash,
                 submissionId,
                 holder,
+                expectedClaimedAt: claimedAt,
                 checkExpiredLock: true,
                 cacheBypassDelayMs: 0,
               })
+              if (prevReconciled.dbUpdated === false) {
+                console.warn(`[Monitor] ChallengeLock DB update skipped or failed during expired-lock reconciliation for submission ${submissionId} (stale lease or DB error)`)
+              }
               if (prevReconciled.outcome === 'confirmed_success') {
                 console.log(`[Monitor] Previous expired relayBatch tx ${previousTxHash} already confirmed on-chain for submission ${submissionId}; skipping duplicate relay`)
                 return
@@ -5678,7 +5682,22 @@ console.log("succeededKeys", succeededKeys)
                   if (!delivered) refreshed.push(cp)
                 } catch { refreshed.push(cp) }
               }
-              if (refreshed.length === 0) return
+              if (refreshed.length === 0) {
+                const released = await releaseChallengeLock(
+                  'relayBatch',
+                  submissionId,
+                  0,
+                  'success',
+                  previousTxHash,
+                  holder,
+                  undefined,
+                  { expectedClaimedAt: claimedAt },
+                )
+                if (!released) {
+                  console.warn(`[Monitor] ChallengeLock release skipped or failed after all checkpoints delivered for submission ${submissionId} (stale lease or DB error)`)
+                }
+                return
+              }
               cpsToRelay = refreshed
             }
 
@@ -5713,18 +5732,50 @@ console.log("succeededKeys", succeededKeys)
                 networkId,
                 checkpointIds: cpsToRelay,
                 overrides: { value: quote.nativeFee * 150n / 100n, gasLimit },
-                onTxHashComputed: (txHash) => { sentTxHash = txHash },
+                onTxHashComputed: async (txHash) => {
+                  const persisted = await persistChallengeLockTxHash(
+                    'relayBatch',
+                    submissionId,
+                    0,
+                    txHash,
+                    holder,
+                    claimedAt,
+                  )
+                  if (!persisted) {
+                    throw new Error(`Failed to persist precomputed relay txHash ${txHash} for submission ${submissionId} (stale lease or DB error)`)
+                  }
+                  sentTxHash = txHash
+                },
+                onBroadcastRejected: () => {
+                  sentTxHash = undefined
+                },
                 runWithWalletLock: (fn) => withWalletLock(relaySigner.getAddress(), fn),
               })
               console.log(`[Monitor] Challenge batch relayed (${reason}) for submission ${submissionId} cps=[${cpsToRelay.join(',')}]. tx: ${relayReceipt?.hash ?? sentTxHash}`)
-              await releaseChallengeLock('relayBatch', submissionId, 0, 'success', relayReceipt?.hash ?? sentTxHash, holder)
+              const released = await releaseChallengeLock(
+                'relayBatch',
+                submissionId,
+                0,
+                'success',
+                relayReceipt?.hash ?? sentTxHash,
+                holder,
+                undefined,
+                { expectedClaimedAt: claimedAt },
+              )
+              if (!released) {
+                console.warn(`[Monitor] ChallengeLock release skipped or failed after relayBatch success for submission ${submissionId} (stale lease or DB error)`)
+              }
             } catch (e) {
               const reconciled = await reconcileUncertainRelayTx({
                 provider: replicationHttpProvider,
                 sentTxHash,
                 submissionId,
                 holder,
+                expectedClaimedAt: claimedAt,
               })
+              if (reconciled.dbUpdated === false) {
+                console.warn(`[Monitor] ChallengeLock DB update skipped or failed during relayBatch failure reconciliation for submission ${submissionId} (stale lease or DB error)`)
+              }
               if (reconciled.outcome === 'confirmed_success') {
                 console.log(`[Monitor] Challenge batch tx ${sentTxHash} confirmed on-chain via receipt reconciliation for submission ${submissionId}`)
                 return
@@ -6133,6 +6184,47 @@ export type ReconciledRelayOutcome =
  * `relayChallengeBatch` tx so `sentTxHash` is known even if `broadcastTransaction`
  * loses its HTTP response after the node accepted the signed tx.
  */
+const DEFINITE_BROADCAST_REJECTION_CODES = new Set([
+  'INSUFFICIENT_FUNDS',
+  'NONCE_EXPIRED',
+  'CALL_EXCEPTION',
+])
+
+const DEFINITE_BROADCAST_REJECTION_PATTERNS = [
+  'insufficient funds',
+  'nonce too low',
+  'intrinsic gas too low',
+  'gas required exceeds allowance',
+  'max fee per gas less than block base fee',
+]
+
+/**
+ * Returns `true` only when a `broadcastTransaction` error is a deterministic
+ * pre-acceptance rejection (meaning the transaction was definitely NOT accepted
+ * into the mempool). Timeouts, network/server errors, `already known`,
+ * `replacement transaction underpriced`, and unknown errors return `false` so
+ * callers treat them as uncertain and preserve the lock + txHash.
+ */
+export function isDefiniteBroadcastRejection(err: unknown): boolean {
+  if (!err || typeof err !== 'object') return false
+  const e = err as { code?: unknown; message?: unknown; shortMessage?: unknown }
+  if (typeof e.code === 'string' && DEFINITE_BROADCAST_REJECTION_CODES.has(e.code)) {
+    return true
+  }
+  const combined = [
+    typeof e.message === 'string' ? e.message : '',
+    typeof e.shortMessage === 'string' ? e.shortMessage : '',
+  ]
+    .join(' ')
+    .toLowerCase()
+  if (!combined) return false
+  return DEFINITE_BROADCAST_REJECTION_PATTERNS.some((p) => combined.includes(p))
+}
+
+/**
+ * Sign and broadcast a relayChallengeBatch transaction while computing its
+ * hash before broadcast so an uncertain RPC failure still has a durable txHash.
+ */
 export async function sendRelayChallengeWithPrecomputedHash(opts: {
   relayContract: {
     relayChallengeBatch: ((
@@ -6163,7 +6255,8 @@ export async function sendRelayChallengeWithPrecomputedHash(opts: {
   networkId: number
   checkpointIds: number[]
   overrides: { value: bigint; gasLimit: bigint }
-  onTxHashComputed?: (txHash: string) => void
+  onTxHashComputed?: (txHash: string) => void | Promise<void>
+  onBroadcastRejected?: (err: unknown) => void | Promise<void>
   runWithWalletLock?: <T>(fn: () => Promise<T>) => Promise<T>
 }): Promise<{ txHash: string; receipt: { hash?: string } | null }> {
   const withLock = opts.runWithWalletLock ?? (<T>(fn: () => Promise<T>) => fn())
@@ -6185,8 +6278,16 @@ export async function sendRelayChallengeWithPrecomputedHash(opts: {
       const fullTx = await opts.signer.populateTransaction!(populatedReq)
       const signedTx = await opts.signer.signTransaction!(fullTx)
       const txHash = keccak256(signedTx)
-      opts.onTxHashComputed?.(txHash)
-      const tx = await opts.provider.broadcastTransaction!(signedTx)
+      await opts.onTxHashComputed?.(txHash)
+      let tx: { hash: string; wait: () => Promise<{ hash?: string } | null> }
+      try {
+        tx = await opts.provider.broadcastTransaction!(signedTx)
+      } catch (err) {
+        if (isDefiniteBroadcastRejection(err)) {
+          await opts.onBroadcastRejected?.(err)
+        }
+        throw err
+      }
       return { precomputedTxHash: txHash, relayTx: tx }
     })
     const receipt = await relayTx.wait()
@@ -6201,7 +6302,7 @@ export async function sendRelayChallengeWithPrecomputedHash(opts: {
       opts.checkpointIds,
       opts.overrides,
     )
-    opts.onTxHashComputed?.(tx.hash)
+    await opts.onTxHashComputed?.(tx.hash)
     return tx
   })
   const receipt = await relayTx.wait()
@@ -6221,13 +6322,19 @@ export async function reconcileUncertainRelayTx(opts: {
   sentTxHash?: string
   submissionId: bigint | number
   holder: string
+  expectedClaimedAt?: Date
   releaseLock?: typeof releaseChallengeLock
   cacheBypassDelayMs?: number
+  recheckDelayMs?: number
   checkExpiredLock?: boolean
 }): Promise<{ outcome: ReconciledRelayOutcome; dbUpdated?: boolean }> {
   const release = opts.releaseLock ?? releaseChallengeLock
+  const leaseOpts = opts.expectedClaimedAt ? { expectedClaimedAt: opts.expectedClaimedAt } : undefined
+
   if (!opts.sentTxHash) {
-    const dbUpdated = await release('relayBatch', opts.submissionId, 0, 'error', undefined, opts.holder)
+    const dbUpdated = leaseOpts
+      ? await release('relayBatch', opts.submissionId, 0, 'error', undefined, opts.holder, undefined, leaseOpts)
+      : await release('relayBatch', opts.submissionId, 0, 'error', undefined, opts.holder)
     return { outcome: 'error_released', dbUpdated }
   }
 
@@ -6246,14 +6353,18 @@ export async function reconcileUncertainRelayTx(opts: {
   }
 
   if (receipt?.status === 1) {
-    const dbUpdated = await release('relayBatch', opts.submissionId, 0, 'success', opts.sentTxHash, opts.holder)
+    const dbUpdated = leaseOpts
+      ? await release('relayBatch', opts.submissionId, 0, 'success', opts.sentTxHash, opts.holder, undefined, leaseOpts)
+      : await release('relayBatch', opts.submissionId, 0, 'success', opts.sentTxHash, opts.holder)
     return { outcome: 'confirmed_success', dbUpdated }
   }
   if (receipt?.status === 0) {
     if (opts.checkExpiredLock) {
       return { outcome: 'reverted_released' }
     }
-    const dbUpdated = await release('relayBatch', opts.submissionId, 0, 'error', opts.sentTxHash, opts.holder)
+    const dbUpdated = leaseOpts
+      ? await release('relayBatch', opts.submissionId, 0, 'error', opts.sentTxHash, opts.holder, undefined, leaseOpts)
+      : await release('relayBatch', opts.submissionId, 0, 'error', opts.sentTxHash, opts.holder)
     return { outcome: 'reverted_released', dbUpdated }
   }
 
@@ -6261,7 +6372,26 @@ export async function reconcileUncertainRelayTx(opts: {
     try {
       const tx = await opts.provider.getTransaction(opts.sentTxHash)
       if (tx === null) {
-        return { outcome: 'dropped_can_retry' }
+        // Perform one confirmation re-check before declaring the tx dropped,
+        // guarding against transient RPC node lag or pool-sync misses.
+        const recheckMs = opts.recheckDelayMs ?? opts.cacheBypassDelayMs ?? 300
+        if (recheckMs > 0) {
+          await new Promise(r => setTimeout(r, recheckMs))
+        }
+        const recheckReceipt = await opts.provider.getTransactionReceipt(opts.sentTxHash)
+        if (recheckReceipt?.status === 1) {
+          const dbUpdated = leaseOpts
+            ? await release('relayBatch', opts.submissionId, 0, 'success', opts.sentTxHash, opts.holder, undefined, leaseOpts)
+            : await release('relayBatch', opts.submissionId, 0, 'success', opts.sentTxHash, opts.holder)
+          return { outcome: 'confirmed_success', dbUpdated }
+        }
+        if (recheckReceipt?.status === 0) {
+          return { outcome: 'reverted_released' }
+        }
+        const recheckTx = await opts.provider.getTransaction(opts.sentTxHash)
+        if (recheckTx === null) {
+          return { outcome: 'dropped_can_retry' }
+        }
       }
     } catch {
       // Lookup error — fall through to pending_preserved so we do not duplicate.
@@ -6271,6 +6401,7 @@ export async function reconcileUncertainRelayTx(opts: {
   // Pending or receipt lookup failed: record txHash while preserving lock TTL.
   const dbUpdated = await release('relayBatch', opts.submissionId, 0, 'error', opts.sentTxHash, opts.holder, undefined, {
     preserveExpiry: true,
+    ...(opts.expectedClaimedAt ? { expectedClaimedAt: opts.expectedClaimedAt } : {}),
   })
   return { outcome: 'pending_preserved', dbUpdated }
 }

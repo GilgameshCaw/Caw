@@ -23,6 +23,7 @@ function lockKey(kind: string, submissionId: bigint | number, checkpointId: bigi
 export interface ClaimChallengeLockResult {
   claimed: boolean
   previousTxHash?: string | null
+  claimedAt?: Date
 }
 
 /**
@@ -57,7 +58,7 @@ export async function tryClaimChallengeLockWithState(
         expiresAt,
       },
     })
-    return { claimed: true, previousTxHash: null }
+    return { claimed: true, previousTxHash: null, claimedAt: now }
   } catch (err: any) {
     // P2002 = Unique constraint violation — someone else has the key.
     // Check whether it's stale; if so, try to take it over.
@@ -75,15 +76,48 @@ export async function tryClaimChallengeLockWithState(
 
   // Expired takeover (CAS): only succeeds if neither expiresAt nor txHash
   // changed since findUnique, preventing a stale previousTxHash or racing
-  // takeover from colliding.
+  // takeover from colliding. Preserve `txHash` on the row so that if this
+  // process crashes before reconciling `previousTxHash`, the next takeover
+  // still sees it instead of blindly rebroadcasting.
   const taken = await db.challengeLock.updateMany({
     where: { key, expiresAt: existing.expiresAt, txHash: existing.txHash },
-    data: { holder, claimedAt: now, expiresAt, outcome: null, txHash: null },
+    data: { holder, claimedAt: now, expiresAt, outcome: null },
   })
   if (taken.count === 1) {
-    return { claimed: true, previousTxHash }
+    return { claimed: true, previousTxHash, claimedAt: now }
   }
   return { claimed: false }
+}
+
+/**
+ * Durably persist a precomputed transaction hash onto an active lock row
+ * BEFORE broadcasting the signed transaction. Returns `true` only if the
+ * exact lease (key + holder + optional claimedAt) was updated.
+ */
+export async function persistChallengeLockTxHash(
+  kind: string,
+  submissionId: bigint | number,
+  checkpointId: bigint | number,
+  txHash: string,
+  holder: string,
+  expectedClaimedAt?: Date,
+  db: Pick<typeof prisma, 'challengeLock'> = prisma,
+): Promise<boolean> {
+  const key = lockKey(kind, submissionId, checkpointId)
+  try {
+    const res = await db.challengeLock.updateMany({
+      where: {
+        key,
+        holder,
+        ...(expectedClaimedAt ? { claimedAt: expectedClaimedAt } : {}),
+      },
+      data: { txHash },
+    })
+    return res.count === 1
+  } catch (err: any) {
+    console.warn(`[ChallengeLock] Failed to persist txHash for lock ${key}:`, err?.message || err)
+    return false
+  }
 }
 
 /**
@@ -117,7 +151,7 @@ export async function releaseChallengeLock(
   txHash?: string,
   holder?: string,
   db: Pick<typeof prisma, 'challengeLock'> = prisma,
-  options?: { preserveExpiry?: boolean },
+  options?: { preserveExpiry?: boolean; expectedClaimedAt?: Date },
 ): Promise<boolean> {
   const key = lockKey(kind, submissionId, checkpointId)
   try {
@@ -130,7 +164,11 @@ export async function releaseChallengeLock(
     }
     if (holder !== undefined) {
       const res = await db.challengeLock.updateMany({
-        where: { key, holder },
+        where: {
+          key,
+          holder,
+          ...(options?.expectedClaimedAt ? { claimedAt: options.expectedClaimedAt } : {}),
+        },
         data,
       })
       return res.count > 0

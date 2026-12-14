@@ -7,10 +7,12 @@ import {
   resolveArchiveEventFilter,
   reconcileUncertainRelayTx,
   sendRelayChallengeWithPrecomputedHash,
+  isDefiniteBroadcastRejection,
 } from '../../../src/services/ValidatorService/index'
 import {
   releaseChallengeLock,
   tryClaimChallengeLockWithState,
+  persistChallengeLockTxHash,
 } from '../../../src/utils/challengeLock'
 import { packActions, bytesToHex } from '../../../src/utils/packActions'
 import { foldCheckpointHashes } from '../../../src/utils/foldCheckpointHashes'
@@ -499,7 +501,8 @@ describe('ValidatorService slashing monitor fixes', () => {
       600_000,
       mockDb as any,
     )
-    expect(claim).to.deep.equal({ claimed: true, previousTxHash: '0xprev_expired_tx' })
+    expect(claim).to.include({ claimed: true, previousTxHash: '0xprev_expired_tx' })
+    expect(claim.claimedAt).to.be.instanceOf(Date)
     expect(updateManyWheres).to.have.lengthOf(1)
     expect(updateManyWheres[0]).to.deep.equal({
       key: 'relayBatch:99:0',
@@ -691,5 +694,272 @@ describe('ValidatorService slashing monitor fixes', () => {
       'provider.broadcast:true',
       'tx.wait:false',
     ])
+  })
+
+  it('preserves previousTxHash in DB on expired lock takeover so a crash before reconciliation does not lose it', async () => {
+    const expiredAt = new Date(Date.now() - 60_000)
+    const row: any = {
+      key: 'relayBatch:201:0',
+      holder: '0xnode_a',
+      claimedAt: new Date(Date.now() - 660_000),
+      expiresAt: expiredAt,
+      outcome: 'error',
+      txHash: '0xprev_in_flight_tx',
+    }
+    const mockDb = {
+      challengeLock: {
+        create: async () => {
+          const err: any = new Error('Unique constraint failed')
+          err.code = 'P2002'
+          throw err
+        },
+        findUnique: async () => ({ expiresAt: row.expiresAt, txHash: row.txHash }),
+        updateMany: async ({ where, data }: any) => {
+          if (
+            where.key === row.key &&
+            where.expiresAt?.getTime() === row.expiresAt.getTime() &&
+            where.txHash === row.txHash
+          ) {
+            Object.assign(row, data)
+            return { count: 1 }
+          }
+          return { count: 0 }
+        },
+      },
+    }
+
+    const takeover1 = await tryClaimChallengeLockWithState('relayBatch', 201, 0, '0xnode_b', 600_000, mockDb as any)
+    expect(takeover1.claimed).to.equal(true)
+    expect(takeover1.previousTxHash).to.equal('0xprev_in_flight_tx')
+    expect(takeover1.claimedAt).to.be.instanceOf(Date)
+    // txHash must NOT be cleared on takeover; if node_b crashes before reconciliation,
+    // a subsequent takeover after TTL expiry still sees previousTxHash.
+    expect(row.txHash).to.equal('0xprev_in_flight_tx')
+
+    // Simulate node_b crashing and its lease expiring before reconciliation
+    row.expiresAt = new Date(Date.now() - 1_000)
+    const takeover2 = await tryClaimChallengeLockWithState('relayBatch', 201, 0, '0xnode_c', 600_000, mockDb as any)
+    expect(takeover2.claimed).to.equal(true)
+    expect(takeover2.previousTxHash).to.equal('0xprev_in_flight_tx')
+  })
+
+  it('persists precomputed txHash BEFORE broadcastTransaction and aborts broadcast if persist fails', async () => {
+    const fakeSignedTx = '0x02f8650180843b9aca00843b9aca008252089422222222222222222222222222222222222222228080c080a0' + 'ee'.repeat(32) + 'a0' + 'ff'.repeat(32)
+    const expectedHash = keccak256(fakeSignedTx)
+    let broadcastCalled = false
+    const order: string[] = []
+
+    const relayFn: any = async () => { throw new Error('should not use fallback') }
+    relayFn.populateTransaction = async () => ({ to: '0xRelay', data: '0x1234' })
+
+    // Case 1: persistChallengeLockTxHash returns false -> abort before broadcast
+    const staleDb = {
+      challengeLock: {
+        updateMany: async () => {
+          order.push('persist:false')
+          return { count: 0 }
+        },
+      },
+    }
+
+    let caught: Error | undefined
+    try {
+      await sendRelayChallengeWithPrecomputedHash({
+        relayContract: { relayChallengeBatch: relayFn },
+        signer: {
+          populateTransaction: async (req) => ({ ...req, nonce: 1 }),
+          signTransaction: async () => fakeSignedTx,
+        },
+        provider: {
+          broadcastTransaction: async () => {
+            broadcastCalled = true
+            order.push('broadcast')
+            return { hash: expectedHash, wait: async () => ({ hash: expectedHash }) }
+          },
+        },
+        destEid: 40231,
+        submissionId: 202,
+        networkId: 1,
+        checkpointIds: [2],
+        overrides: { value: 1000n, gasLimit: 260_000n },
+        onTxHashComputed: async (txHash) => {
+          const ok = await persistChallengeLockTxHash('relayBatch', 202, 0, txHash, '0xholder', new Date(), staleDb as any)
+          if (!ok) throw new Error('persist failed')
+        },
+      })
+    } catch (err: any) {
+      caught = err
+    }
+
+    expect(caught?.message).to.equal('persist failed')
+    expect(broadcastCalled).to.equal(false)
+    expect(order).to.deep.equal(['persist:false'])
+  })
+
+  it('guards releaseChallengeLock and persistChallengeLockTxHash with expectedClaimedAt against same-wallet stale leases', async () => {
+    const oldClaimedAt = new Date('2026-12-15T00:00:00.000Z')
+    const newClaimedAt = new Date('2026-12-15T00:15:00.000Z')
+    const newExpiry = new Date('2026-12-15T00:25:00.000Z')
+    const row: any = {
+      key: 'relayBatch:203:0',
+      holder: '0xsame_wallet',
+      claimedAt: newClaimedAt,
+      expiresAt: newExpiry,
+      outcome: null,
+      txHash: '0xnewer_lease_tx',
+    }
+    const mockDb = {
+      challengeLock: {
+        updateMany: async ({ where, data }: any) => {
+          if (
+            where.key === row.key &&
+            where.holder === row.holder &&
+            (!where.claimedAt || where.claimedAt.getTime() === row.claimedAt.getTime())
+          ) {
+            Object.assign(row, data)
+            return { count: 1 }
+          }
+          return { count: 0 }
+        },
+      },
+    }
+
+    // Stale lease from the SAME wallet attempts persistChallengeLockTxHash -> rejected
+    const stalePersist = await persistChallengeLockTxHash(
+      'relayBatch', 203, 0, '0xstale_tx', '0xsame_wallet', oldClaimedAt, mockDb as any,
+    )
+    expect(stalePersist).to.equal(false)
+    expect(row.txHash).to.equal('0xnewer_lease_tx')
+
+    // Stale lease from the SAME wallet attempts releaseChallengeLock -> rejected
+    const staleRelease = await releaseChallengeLock(
+      'relayBatch', 203, 0, 'error', undefined, '0xsame_wallet', mockDb as any, { expectedClaimedAt: oldClaimedAt },
+    )
+    expect(staleRelease).to.equal(false)
+    expect(row.txHash).to.equal('0xnewer_lease_tx')
+    expect(row.expiresAt.getTime()).to.equal(newExpiry.getTime())
+
+    // Current lease succeeds
+    const validRelease = await releaseChallengeLock(
+      'relayBatch', 203, 0, 'success', '0xnewer_lease_tx', '0xsame_wallet', mockDb as any, { expectedClaimedAt: newClaimedAt },
+    )
+    expect(validRelease).to.equal(true)
+    expect(row.outcome).to.equal('success')
+  })
+
+  it('classifies definite broadcast rejections vs uncertain errors and clears sentTxHash via onBroadcastRejected', async () => {
+    expect(isDefiniteBroadcastRejection({ code: 'INSUFFICIENT_FUNDS', message: 'not enough eth' })).to.equal(true)
+    expect(isDefiniteBroadcastRejection({ code: 'NONCE_EXPIRED', message: 'nonce expired' })).to.equal(true)
+    expect(isDefiniteBroadcastRejection({ code: 'CALL_EXCEPTION', message: 'reverted' })).to.equal(true)
+    expect(isDefiniteBroadcastRejection({ message: 'execution error: nonce too low' })).to.equal(true)
+    expect(isDefiniteBroadcastRejection({ shortMessage: 'intrinsic gas too low' })).to.equal(true)
+    expect(isDefiniteBroadcastRejection({ message: 'max fee per gas less than block base fee' })).to.equal(true)
+
+    expect(isDefiniteBroadcastRejection({ code: 'TIMEOUT', message: 'request timed out' })).to.equal(false)
+    expect(isDefiniteBroadcastRejection({ code: 'NETWORK_ERROR', message: 'socket hang up' })).to.equal(false)
+    expect(isDefiniteBroadcastRejection({ message: 'already known' })).to.equal(false)
+    expect(isDefiniteBroadcastRejection({ message: 'replacement transaction underpriced' })).to.equal(false)
+    expect(isDefiniteBroadcastRejection(new Error('some unknown rpc 502 error'))).to.equal(false)
+
+    // End-to-end callback check: definite rejection triggers onBroadcastRejected and clears sentTxHash
+    const fakeSignedTx = '0x02f8650180843b9aca00843b9aca008252089433333333333333333333333333333333333333338080c080a0' + '11'.repeat(32) + 'a0' + '22'.repeat(32)
+    const relayFn: any = async () => { throw new Error('should not use fallback') }
+    relayFn.populateTransaction = async () => ({ to: '0xRelay', data: '0x1234' })
+
+    let sentTxHash: string | undefined
+    let rejectedCalled = false
+    try {
+      await sendRelayChallengeWithPrecomputedHash({
+        relayContract: { relayChallengeBatch: relayFn },
+        signer: {
+          populateTransaction: async (req) => ({ ...req, nonce: 5 }),
+          signTransaction: async () => fakeSignedTx,
+        },
+        provider: {
+          broadcastTransaction: async () => {
+            const err: any = new Error('nonce too low')
+            err.code = 'NONCE_EXPIRED'
+            throw err
+          },
+        },
+        destEid: 40231,
+        submissionId: 204,
+        networkId: 1,
+        checkpointIds: [2],
+        overrides: { value: 1000n, gasLimit: 260_000n },
+        onTxHashComputed: (h) => { sentTxHash = h },
+        onBroadcastRejected: () => {
+          rejectedCalled = true
+          sentTxHash = undefined
+        },
+      })
+    } catch {
+      // expected
+    }
+    expect(rejectedCalled).to.equal(true)
+    expect(sentTxHash).to.equal(undefined)
+
+    // Reconciling with cleared sentTxHash releases immediately (error_released)
+    let releasedOutcome: string | undefined
+    const res = await reconcileUncertainRelayTx({
+      provider: { getTransactionReceipt: async () => null },
+      sentTxHash,
+      submissionId: 204,
+      holder: '0xholder',
+      releaseLock: (async (_k: any, _s: any, _c: any, outcome: any) => {
+        releasedOutcome = outcome
+        return true
+      }) as any,
+    })
+    expect(res.outcome).to.equal('error_released')
+    expect(releasedOutcome).to.equal('error')
+  })
+
+  it('re-checks before declaring an expired-lock tx dropped so transient single-probe null does not duplicate', async () => {
+    // Case 1: first getTransaction returns null, confirmation re-check sees it pending -> pending_preserved
+    let getTxCalls = 0
+    let preserveExpirySeen: boolean | undefined
+    const transientRes = await reconcileUncertainRelayTx({
+      provider: {
+        getTransactionReceipt: async () => null,
+        getTransaction: async () => {
+          getTxCalls++
+          return getTxCalls === 1 ? null : { hash: '0xtransient_tx' }
+        },
+      },
+      sentTxHash: '0xtransient_tx',
+      submissionId: 205,
+      holder: '0xholder',
+      checkExpiredLock: true,
+      cacheBypassDelayMs: 0,
+      recheckDelayMs: 0,
+      releaseLock: (async (_k: any, _s: any, _c: any, _o: any, _tx: any, _h: any, _db: any, opts: any) => {
+        preserveExpirySeen = opts?.preserveExpiry
+        return true
+      }) as any,
+    })
+    expect(getTxCalls).to.equal(2)
+    expect(transientRes.outcome).to.equal('pending_preserved')
+    expect(preserveExpirySeen).to.equal(true)
+
+    // Case 2: persistent null across both probes -> dropped_can_retry
+    let persistentCalls = 0
+    const droppedRes = await reconcileUncertainRelayTx({
+      provider: {
+        getTransactionReceipt: async () => null,
+        getTransaction: async () => {
+          persistentCalls++
+          return null
+        },
+      },
+      sentTxHash: '0xdropped_tx',
+      submissionId: 206,
+      holder: '0xholder',
+      checkExpiredLock: true,
+      cacheBypassDelayMs: 0,
+      recheckDelayMs: 0,
+    })
+    expect(persistentCalls).to.equal(2)
+    expect(droppedRes.outcome).to.equal('dropped_can_retry')
   })
 })
