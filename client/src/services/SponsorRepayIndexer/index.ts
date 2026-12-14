@@ -90,15 +90,21 @@ export function createPrismaChainDataCheckpointStore(
     async saveMonotonic(key: string, block: number): Promise<void> {
       await db.$executeRaw`
         INSERT INTO "ChainData" ("key", "value", "createdAt", "updatedAt")
-        VALUES (${key}, jsonb_build_object('block', ${block}::bigint), NOW(), NOW())
+        VALUES (${key}, jsonb_build_object('block', ${BigInt(block)}), NOW(), NOW())
         ON CONFLICT ("key") DO UPDATE
         SET "value" = EXCLUDED."value", "updatedAt" = NOW()
         WHERE NOT (
-          jsonb_typeof("ChainData"."value"::jsonb) = 'object'
-          AND jsonb_typeof("ChainData"."value"::jsonb->'block') = 'number'
-          AND ("ChainData"."value"::jsonb->>'block') ~ '^\d+$'
-          AND ("ChainData"."value"::jsonb->>'block')::numeric <= 9007199254740991
-          AND ("ChainData"."value"::jsonb->>'block')::numeric >= ${block}::bigint
+          COALESCE(
+            CASE
+              WHEN jsonb_typeof("ChainData"."value"::jsonb) = 'object'
+               AND jsonb_typeof("ChainData"."value"::jsonb->'block') = 'number'
+               AND ("ChainData"."value"::jsonb->>'block') ~ '^[0-9]+$'
+              THEN ("ChainData"."value"::jsonb->>'block')::numeric <= 9007199254740991
+               AND ("ChainData"."value"::jsonb->>'block')::numeric >= ${BigInt(block)}
+              ELSE FALSE
+            END,
+            FALSE
+          )
         )
       `
     },
@@ -107,11 +113,17 @@ export function createPrismaChainDataCheckpointStore(
         DELETE FROM "ChainData"
         WHERE "key" = ${key}
           AND NOT (
-            jsonb_typeof("value"::jsonb) = 'object'
-            AND jsonb_typeof("value"::jsonb->'block') = 'number'
-            AND ("value"::jsonb->>'block') ~ '^\d+$'
-            AND ("value"::jsonb->>'block')::numeric <= 9007199254740991
-            AND ("value"::jsonb->>'block')::numeric > ${savedBlock}::bigint
+            COALESCE(
+              CASE
+                WHEN jsonb_typeof("value"::jsonb) = 'object'
+                 AND jsonb_typeof("value"::jsonb->'block') = 'number'
+                 AND ("value"::jsonb->>'block') ~ '^[0-9]+$'
+                THEN ("value"::jsonb->>'block')::numeric <= 9007199254740991
+                 AND ("value"::jsonb->>'block')::numeric > ${BigInt(savedBlock)}
+                ELSE FALSE
+              END,
+              FALSE
+            )
           )
       `
       if (deleted > 0) return true
