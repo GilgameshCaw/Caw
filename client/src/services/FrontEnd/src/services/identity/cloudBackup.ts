@@ -77,6 +77,8 @@ export function downloadBackupBlob(blob: BackupBlob, filename?: string): void {
  *
  * Returns `null` if the user cancelled without selecting a file.
  */
+const FOCUS_CANCEL_FALLBACK_MS = 1500
+
 export function loadBackupBlobFromFile(): Promise<BackupBlob | null> {
   return new Promise((resolve, reject) => {
     const input = document.createElement('input')
@@ -84,28 +86,47 @@ export function loadBackupBlobFromFile(): Promise<BackupBlob | null> {
     input.accept = 'application/json,.json'
     input.style.display = 'none'
 
-    // Track whether a file was selected. The `cancel` event is not
-    // consistently fired across all browsers, so we use a focus listener
-    // on the window as a fallback to detect when the picker closes without
-    // a selection.
     let settled = false
+    let focusTimer: ReturnType<typeof setTimeout> | null = null
+
+    const clearFocusFallback = () => {
+      if (focusTimer !== null) {
+        clearTimeout(focusTimer)
+        focusTimer = null
+      }
+      window.removeEventListener('focus', onWindowFocus)
+    }
 
     const settle = (value: BackupBlob | null | Error) => {
       if (settled) return
       settled = true
-      window.removeEventListener('focus', onWindowFocus)
-      document.body.removeChild(input)
+      clearFocusFallback()
+      input.removeEventListener('change', onChange)
+      input.removeEventListener('cancel', onCancel)
+      input.parentNode?.removeChild(input)
       if (value instanceof Error) reject(value)
       else resolve(value)
     }
 
-    // Safari fires `focus` on the window when the file picker is dismissed.
-    // We use a short timeout to let `change` fire first if a file was selected.
-    const onWindowFocus = () => {
-      setTimeout(() => settle(null), 300)
+    const onCancel = () => {
+      settle(null)
     }
 
-    input.addEventListener('change', () => {
+    // Fallback for browsers that do not fire the `cancel` event on file inputs.
+    // Always paired with `cancel` (settle is idempotent) and cleared as soon as
+    // `change` fires so slow cloud/FileReader reads are never cancelled.
+    const onWindowFocus = () => {
+      if (settled) return
+      if (focusTimer !== null) clearTimeout(focusTimer)
+      focusTimer = setTimeout(() => {
+        focusTimer = null
+        settle(null)
+      }, FOCUS_CANCEL_FALLBACK_MS)
+    }
+
+    const onChange = () => {
+      clearFocusFallback()
+
       const file = input.files?.[0]
       if (!file) {
         settle(null)
@@ -139,10 +160,13 @@ export function loadBackupBlobFromFile(): Promise<BackupBlob | null> {
         settle(new Error(`Failed to read file: ${file.name}`))
       }
       reader.readAsText(file)
-    })
+    }
+
+    input.addEventListener('change', onChange)
+    input.addEventListener('cancel', onCancel)
+    window.addEventListener('focus', onWindowFocus, { once: true })
 
     document.body.appendChild(input)
-    window.addEventListener('focus', onWindowFocus, { once: true })
     input.click()
   })
 }
