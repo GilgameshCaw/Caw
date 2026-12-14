@@ -9,7 +9,7 @@
 //
 // The download copy is FE-only (a file save) and needs no server route.
 
-import { Router } from 'express'
+import { Router, type Request, type Response } from 'express'
 import { rateLimit } from 'express-rate-limit'
 import { prisma } from '../../prismaClient'
 import {
@@ -297,6 +297,184 @@ router.post('/blob/prf', blobWriteLimit, async (req, res) => {
   }
 })
 
+export interface PostDmBlobDeps {
+  findUser: (address: string) => Promise<{ tokenId: number; address: string } | null>
+  extractSession: (req: Request) => Promise<void>
+  findWalletBlob: (addr: string) => Promise<{ address: string } | null>
+  updateManyWalletBlob: (
+    where: { address: string; dmBlob?: null; dmPrfBlob?: null },
+    data: { dmBlob?: string; dmPrfBlob?: string },
+  ) => Promise<{ count: number }>
+  consumeChallenge: (tokenId: number, challenge: string) => Promise<boolean>
+  verifyPasskey: (ownerAddress: string, challenge: `0x${string}`, signature: `0x${string}`) => Promise<boolean>
+  updateWalletBlob: (addr: string, data: { dmBlob?: string; dmPrfBlob?: string }) => Promise<unknown>
+}
+
+const defaultPostDmBlobDeps: PostDmBlobDeps = {
+  findUser: (address) =>
+    prisma.user.findFirst({
+      where: { address: { equals: address, mode: 'insensitive' } },
+      select: { tokenId: true, address: true },
+    }),
+  extractSession,
+  findWalletBlob: (addr) =>
+    prisma.walletBlob.findUnique({
+      where: { address: addr },
+      select: { address: true },
+    }),
+  updateManyWalletBlob: (where, data) =>
+    prisma.walletBlob.updateMany({ where, data }),
+  consumeChallenge: consumePasskeyChallenge,
+  verifyPasskey: verifyPasskeyAssertionOnChain,
+  updateWalletBlob: (addr, data) =>
+    prisma.walletBlob.update({ where: { address: addr }, data }),
+}
+
+/**
+ * POST /api/wallet/blob/dm
+ * Store DM E2EE root seed envelopes (dmBlob and/or dmPrfBlob), decoupled from
+ * the ecdsaFallback recovery key blob. Mirrors POST /api/wallet/blob/prf's
+ * dual-auth model:
+ *   (A) Session-authed first-write (atomic IS NULL guard; 409 on overwrite)
+ *   (B) Passkey-gated overwrite (one-shot challenge + on-chain assertion verify)
+ */
+export function createPostDmBlobHandler(deps: PostDmBlobDeps = defaultPostDmBlobDeps) {
+  return async (req: Request, res: Response): Promise<void> => {
+    try {
+      const { address, dmBlob, dmPrfBlob, challenge, signature } = req.body || {}
+      if (typeof address !== 'string' || !ADDR_RE.test(address)) {
+        res.status(400).json({ error: 'Invalid address' })
+        return
+      }
+      if (dmBlob === undefined && dmPrfBlob === undefined) {
+        res.status(400).json({ error: 'Nothing to store: provide dmBlob and/or dmPrfBlob' })
+        return
+      }
+      if (dmBlob !== undefined) {
+        if (typeof dmBlob !== 'string' || dmBlob.length < 2 || dmBlob.length > 100_000) {
+          res.status(400).json({ error: 'dmBlob is not a valid encrypted backup envelope' })
+          return
+        }
+        try {
+          const p = JSON.parse(dmBlob)
+          if (
+            !p ||
+            typeof p.ciphertext !== 'string' ||
+            typeof p.pubkeyAddress !== 'string' ||
+            !ADDR_RE.test(p.pubkeyAddress)
+          ) {
+            res.status(400).json({ error: 'dmBlob is not a valid encrypted backup envelope' })
+            return
+          }
+        } catch {
+          res.status(400).json({ error: 'dmBlob must be JSON' })
+          return
+        }
+      }
+      const isValidPrfEnvelope = (raw: unknown): boolean => {
+        if (typeof raw !== 'string' || raw.length < 2 || raw.length > 100_000) return false
+        try {
+          const p = JSON.parse(raw)
+          return !!p && p.version === 2 && p.kdf === 'prf' && typeof p.ciphertext === 'string'
+        } catch {
+          return false
+        }
+      }
+      if (dmPrfBlob !== undefined && !isValidPrfEnvelope(dmPrfBlob)) {
+        res.status(400).json({ error: 'dmPrfBlob is not a valid PRF envelope' })
+        return
+      }
+
+      const addr = address.toLowerCase()
+      const user = await deps.findUser(address)
+      if (!user) {
+        res.status(404).json({ error: 'No profile for that address' })
+        return
+      }
+
+      const hasPasskeyProof = typeof challenge === 'string' && typeof signature === 'string'
+
+      if (!hasPasskeyProof) {
+        // (A) Session-authed first-write
+        await deps.extractSession(req)
+        const authedAddresses = (req.sessionData?.authorizedAddresses || []).map(a => a.toLowerCase())
+        const authedTokenIds = req.sessionData?.authorizedTokenIds || []
+        const sessionAuthorized = authedAddresses.includes(addr) || authedTokenIds.includes(user.tokenId)
+        if (!sessionAuthorized) {
+          res.status(401).json({ error: 'A passkey signature or an authorized session is required.' })
+          return
+        }
+        const existing = await deps.findWalletBlob(addr)
+        if (!existing) {
+          res.status(404).json({ error: 'No backup stored for this account yet.' })
+          return
+        }
+        const data: { dmBlob?: string; dmPrfBlob?: string } = {}
+        const nullGuard: { dmBlob?: null; dmPrfBlob?: null } = {}
+        if (dmBlob !== undefined) { data.dmBlob = dmBlob; nullGuard.dmBlob = null }
+        if (dmPrfBlob !== undefined) { data.dmPrfBlob = dmPrfBlob; nullGuard.dmPrfBlob = null }
+        const result = await deps.updateManyWalletBlob(
+          { address: addr, ...nullGuard },
+          data,
+        )
+        if (result.count === 0) {
+          res.status(409).json({ error: 'DM blob already exists; overwrite requires a passkey signature.' })
+          return
+        }
+        res.json({ ok: true })
+        return
+      }
+
+      // (B) Passkey-gated overwrite
+      if (!HEX32_RE.test(challenge)) {
+        res.status(400).json({ error: 'Invalid challenge' })
+        return
+      }
+      if (!/^0x[0-9a-fA-F]+$/.test(signature)) {
+        res.status(400).json({ error: 'Invalid signature' })
+        return
+      }
+      const fresh = await deps.consumeChallenge(user.tokenId, challenge)
+      if (!fresh) {
+        res.status(400).json({ error: 'Challenge expired or not found. Request a new one.' })
+        return
+      }
+      let valid: boolean
+      try {
+        valid = await deps.verifyPasskey(
+          user.address,
+          challenge as `0x${string}`,
+          signature as `0x${string}`,
+        )
+      } catch (e) {
+        console.error('[wallet-blob] dm-write on-chain verify failed (infra):', e)
+        res.status(503).json({ error: 'Could not verify passkey right now. Please try again.' })
+        return
+      }
+      if (!valid) {
+        res.status(401).json({ error: 'Passkey signature did not validate for this account.' })
+        return
+      }
+
+      const data: { dmBlob?: string; dmPrfBlob?: string } = {}
+      if (dmBlob !== undefined) data.dmBlob = dmBlob
+      if (dmPrfBlob !== undefined) data.dmPrfBlob = dmPrfBlob
+      try {
+        await deps.updateWalletBlob(addr, data)
+      } catch {
+        res.status(404).json({ error: 'No backup stored for this account yet.' })
+        return
+      }
+      res.json({ ok: true })
+    } catch (error) {
+      console.error('POST /api/wallet/blob/dm error:', error)
+      res.status(500).json({ error: 'Failed to store DM backup' })
+    }
+  }
+}
+
+router.post('/blob/dm', blobWriteLimit, createPostDmBlobHandler())
+
 /**
  * POST /api/wallet/blob/challenge
  * Issue a server-generated challenge for passkey-gated blob retrieval. The blob
@@ -405,14 +583,28 @@ router.post('/blob/retrieve', blobReadLimit, async (req, res) => {
       res.status(404).json({ error: 'No backup stored for this account.' })
       return
     }
-    // Return the PRF-wrapped blob too when present. Both are ciphertext keyed by
-    // address (the server can decrypt neither); the FE prefers the PRF blob for a
-    // no-password Face ID unlock and falls back to the password blob otherwise.
-    res.json({ blob: row.blob, prfBlob: row.prfBlob ?? null, sessionPrfBlob: row.sessionPrfBlob ?? null })
+    // Return the PRF-wrapped blob and decoupled DM blobs too when present.
+    res.json(formatWalletBlobRetrieveResponse(row))
   } catch (error) {
     console.error('POST /api/wallet/blob/retrieve error:', error)
     res.status(500).json({ error: 'Failed to retrieve backup' })
   }
 })
+
+export function formatWalletBlobRetrieveResponse(row: {
+  blob: string
+  prfBlob?: string | null
+  sessionPrfBlob?: string | null
+  dmBlob?: string | null
+  dmPrfBlob?: string | null
+}) {
+  return {
+    blob: row.blob,
+    prfBlob: row.prfBlob ?? null,
+    sessionPrfBlob: row.sessionPrfBlob ?? null,
+    dmBlob: row.dmBlob ?? null,
+    dmPrfBlob: row.dmPrfBlob ?? null,
+  }
+}
 
 export default router
