@@ -277,20 +277,25 @@ export function makePollLoop(opts: {
 }): { stop: () => void; start: () => void; pollOnce: () => Promise<void> } {
   let timer: ReturnType<typeof setTimeout> | null = null
   let lastBlock: number | null = opts.startBlock
+  let pendingAnchor: number | null = null
+  let persistedBlock: number | null = opts.startBlock
 
   const poll = async () => {
     if (!opts.alive()) return
     try {
       const current = await opts.provider.getBlockNumber()
       if (lastBlock === null) {
-        // Startup RPC failed and no checkpoint existed; anchor at the first
-        // live head block without scanning from genesis (block 0).
-        // Persist checkpoint BEFORE updating in-memory lastBlock so a Redis
-        // write failure leaves lastBlock null and retries anchoring next tick.
-        await saveCheckpoint(opts.redis, opts.cpKey, current)
-        lastBlock = current
-        opts.heartbeat(opts.label)
-        return
+        // Startup RPC failed and no checkpoint existed; anchor at current - 1
+        // on the first observed block (retained across consecutive Redis
+        // failures so no events in the outage window are skipped) without
+        // scanning from genesis (block 0).
+        if (pendingAnchor === null) {
+          pendingAnchor = Math.max(0, current - 1)
+        }
+        await saveCheckpoint(opts.redis, opts.cpKey, pendingAnchor)
+        lastBlock = pendingAnchor
+        persistedBlock = pendingAnchor
+        pendingAnchor = null
       }
       if (current > lastBlock) {
         const from = lastBlock + 1
@@ -327,6 +332,12 @@ export function makePollLoop(opts: {
 
         lastBlock = to
         await saveCheckpoint(opts.redis, opts.cpKey, to)
+        persistedBlock = to
+      } else if (lastBlock !== null && (persistedBlock === null || persistedBlock < lastBlock)) {
+        // Previous tick processed events and advanced in-memory lastBlock, but
+        // saveCheckpoint failed. Retry persistence even if chain head is idle.
+        await saveCheckpoint(opts.redis, opts.cpKey, lastBlock)
+        persistedBlock = lastBlock
       }
       opts.heartbeat(opts.label)
     } catch (err: any) {

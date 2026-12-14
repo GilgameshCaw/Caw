@@ -237,17 +237,18 @@ describe('SponsorRepayIndexer replay idempotency & startup startBlock', () => {
     })
 
     try {
-      // First successful poll after RPC recovery: anchor at 50_000, NO queryFilter calls
+      // First successful poll after RPC recovery: anchors at 49_999 (current - 1)
+      // without scanning from block 0, and scans [50_000, 50_000] immediately.
       await loop.pollOnce()
-      expect(queriedRanges).to.deep.equal([])
-      expect(savedCheckpoints).to.deep.equal([50_000])
+      expect(queriedRanges).to.deep.equal([[50_000, 50_000]])
+      expect(savedCheckpoints).to.deep.equal([49_999, 50_000])
       expect(heartbeats).to.equal(1)
 
       // Next poll with head advanced to 50_005: scans [50_001, 50_005]
       currentHead = 50_005
       await loop.pollOnce()
-      expect(queriedRanges).to.deep.equal([[50_001, 50_005]])
-      expect(savedCheckpoints).to.deep.equal([50_000, 50_005])
+      expect(queriedRanges).to.deep.equal([[50_000, 50_000], [50_001, 50_005]])
+      expect(savedCheckpoints).to.deep.equal([49_999, 50_000, 50_005])
       expect(heartbeats).to.equal(2)
     } finally {
       alive = false
@@ -255,10 +256,11 @@ describe('SponsorRepayIndexer replay idempotency & startup startBlock', () => {
     }
   })
 
-  it('keeps lastBlock null when redis.set fails on initial null-anchor tick, then anchors on retry before scanning', async () => {
+  it('retains initial anchor across consecutive Redis failures and processes all events in the outage window on recovery', async () => {
     const queriedRanges: Array<[number, number]> = []
     const savedCheckpoints: number[] = []
-    let currentHead = 60_000
+    const processedBlockNumbers: number[] = []
+    let currentHead = 100
     let setCalls = 0
     let heartbeats = 0
     let alive = true
@@ -274,13 +276,17 @@ describe('SponsorRepayIndexer replay idempotency & startup startBlock', () => {
         } as any,
         queryFilter: async (_filter: any, from: any, to: any) => {
           queriedRanges.push([Number(from), Number(to)])
-          return []
+          return [
+            { blockNumber: 100, index: 0 },
+            { blockNumber: 103, index: 0 },
+            { blockNumber: 105, index: 0 },
+          ] as unknown as ethers.EventLog[]
         },
       },
       redis: {
         set: async (_k: string, v: string) => {
           setCalls++
-          if (setCalls === 1) {
+          if (setCalls <= 2) {
             throw new Error('Redis connection lost')
           }
           savedCheckpoints.push(Number(v))
@@ -292,30 +298,96 @@ describe('SponsorRepayIndexer replay idempotency & startup startBlock', () => {
       maxBlocks: 10_000,
       pollMs: 60_000,
       heartbeat: () => { heartbeats++ },
-      processEvents: async () => {},
+      processEvents: async (events) => {
+        for (const ev of events) processedBlockNumbers.push(ev.blockNumber)
+      },
       alive: () => alive,
     })
 
     try {
-      // Tick 1: redis.set throws -> lastBlock must stay null, no queryFilter
+      // Tick 1 (block 100): redis.set throws -> lastBlock stays null, pendingAnchor=99 retained
       await loop.pollOnce()
       expect(setCalls).to.equal(1)
       expect(savedCheckpoints).to.deep.equal([])
       expect(queriedRanges).to.deep.equal([])
 
-      // Tick 2: head advanced to 60_002, redis.set succeeds -> anchors at 60_002 without scanning
-      currentHead = 60_002
+      // Tick 2 (block 102): redis.set throws again -> lastBlock still null, pendingAnchor still 99
+      currentHead = 102
       await loop.pollOnce()
       expect(setCalls).to.equal(2)
-      expect(savedCheckpoints).to.deep.equal([60_002])
+      expect(savedCheckpoints).to.deep.equal([])
       expect(queriedRanges).to.deep.equal([])
 
-      // Tick 3: head advanced to 60_005 -> now scans [60_003, 60_005]
-      currentHead = 60_005
+      // Tick 3 (block 105): redis.set recovers -> anchors at 99 and immediately scans [100, 105]
+      currentHead = 105
       await loop.pollOnce()
-      expect(queriedRanges).to.deep.equal([[60_003, 60_005]])
-      expect(savedCheckpoints).to.deep.equal([60_002, 60_005])
-      expect(heartbeats).to.be.greaterThanOrEqual(2)
+      expect(savedCheckpoints).to.deep.equal([99, 105])
+      expect(queriedRanges).to.deep.equal([[100, 105]])
+      expect(processedBlockNumbers).to.deep.equal([100, 103, 105])
+      expect(heartbeats).to.equal(1)
+    } finally {
+      alive = false
+      loop.stop()
+    }
+  })
+
+  it('retries stale checkpoint write on next tick even when chain head does not advance', async () => {
+    const queriedRanges: Array<[number, number]> = []
+    const savedCheckpoints: number[] = []
+    let setCalls = 0
+    let heartbeats = 0
+    let alive = true
+
+    const loop = makePollLoop({
+      label: 'SponsorRepayIndexer:TestStaleCheckpoint',
+      provider: {
+        getBlockNumber: async () => 205, // chain head stays idle at 205
+      },
+      contract: {
+        filters: {
+          SponsorRepayRegistered: () => ({}),
+        } as any,
+        queryFilter: async (_filter: any, from: any, to: any) => {
+          queriedRanges.push([Number(from), Number(to)])
+          return []
+        },
+      },
+      redis: {
+        set: async (_k: string, v: string) => {
+          setCalls++
+          if (setCalls === 1) {
+            throw new Error('Redis write timeout')
+          }
+          savedCheckpoints.push(Number(v))
+          return 'OK' as any
+        },
+      },
+      cpKey: 'test:cp:stale-retry',
+      startBlock: 200,
+      maxBlocks: 10_000,
+      pollMs: 60_000,
+      heartbeat: () => { heartbeats++ },
+      processEvents: async () => {},
+      alive: () => alive,
+    })
+
+    try {
+      // Tick 1: scans [201, 205], advances in-memory lastBlock=205, but saveCheckpoint throws
+      await loop.pollOnce()
+      expect(queriedRanges).to.deep.equal([[201, 205]])
+      expect(savedCheckpoints).to.deep.equal([])
+      expect(heartbeats).to.equal(0)
+
+      // Tick 2: head is still 205 (idle) -> retries saveCheckpoint(205) and heartbeats
+      await loop.pollOnce()
+      expect(queriedRanges).to.deep.equal([[201, 205]])
+      expect(savedCheckpoints).to.deep.equal([205])
+      expect(heartbeats).to.equal(1)
+
+      // Tick 3: head still 205, checkpoint already persisted -> no redundant redis.set
+      await loop.pollOnce()
+      expect(setCalls).to.equal(2)
+      expect(heartbeats).to.equal(2)
     } finally {
       alive = false
       loop.stop()
