@@ -15,6 +15,7 @@ import { refreshUserFromChain, reconcileUsernameDrift, StaleTokenError } from '.
 import { getNetworkId } from '../../utils/networkId'
 import { countManager } from '../CountManager'
 import { NotificationService } from '../NotificationService'
+import { rollbackFailedFollowFromTxQueue } from './failedFollowRollback'
 
 // Lazy-initialized L2 read provider for the pending-mint-deposit watcher.
 // Reused across ticks so we don't churn sockets.
@@ -644,31 +645,9 @@ async function cleanupFailedTxQueue() {
           // Note: like rollback is owned by markTxQueueFailed → cleanupOptimisticRows.
           // A second pass here used to race with confirmed-between-sweeps Likes
           // and skew likeCount (RC-2).
-        } else if (data.actionType === 4 || data.actionType === 'follow') {
-          // Delete the pending follow record (only if still pending — a prior successful tx may have confirmed it)
-          logger.log(` Removing failed pending follow for user ${data.senderId} -> ${data.receiverId}`)
-
-          await prisma.follow.deleteMany({
-            where: {
-              followerId: data.senderId,
-              followingId: data.receiverId,
-              status: 'PENDING'
-            }
-          })
-        } else if (data.actionType === 5 || data.actionType === 'unfollow') {
-          // Unfollow failed — revert the follow back to SUCCESS (only if still pending)
-          logger.log(` Reverting failed unfollow for user ${data.senderId} -> ${data.receiverId}`)
-
-          await prisma.follow.updateMany({
-            where: {
-              followerId: data.senderId,
-              followingId: data.receiverId,
-              status: 'PENDING'
-            },
-            data: {
-              status: 'SUCCESS',
-              action: 'FOLLOW'
-            }
+        } else if (data.actionType === 4 || data.actionType === 'follow' || data.actionType === 5 || data.actionType === 'unfollow') {
+          await rollbackFailedFollowFromTxQueue(txRecord, data, {
+            log: (msg) => logger.log(msg),
           })
         } else if ((data.actionType === 7 || data.actionType === 'other') && data.text?.startsWith('tip:')) {
           // Remove the pending tip
