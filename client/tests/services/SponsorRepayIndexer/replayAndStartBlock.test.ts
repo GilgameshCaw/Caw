@@ -679,5 +679,93 @@ describe('SponsorRepayIndexer replay idempotency & startup startBlock', () => {
         loop.stop()
       }
     })
+
+    it('5. does not delete newer ChainData backup when Redis succeeds with a smaller block, and deletes once Redis reaches >= backup', async () => {
+      const cd = createInMemoryChainData()
+      const cpKey = 'test:cp:cd-guard'
+      // Pre-populate ChainData with a newer block (200)
+      await cd.chainData.upsert({
+        where: { key: cpKey },
+        create: { key: cpKey, value: { block: 200 } },
+        update: { value: { block: 200 } },
+      })
+
+      let head = 150
+      let alive = true
+      const loop = makePollLoop({
+        label: 'SponsorRepayIndexer:CDGuard',
+        provider: { getBlockNumber: async () => head },
+        contract: {
+          filters: { SponsorRepayRegistered: () => ({}) } as any,
+          queryFilter: async () => [],
+        },
+        redis: {
+          set: async () => 'OK' as any,
+        },
+        cpKey,
+        startBlock: 100,
+        maxBlocks: 10_000,
+        pollMs: 60_000,
+        heartbeat: () => {},
+        processEvents: async () => {},
+        alive: () => alive,
+        chainData: cd.chainData,
+      })
+
+      try {
+        // Tick 1: Redis succeeds with block 150 (< 200) -> ChainData must NOT be deleted
+        await loop.pollOnce()
+        expect(cd.get(cpKey)).to.deep.equal({ block: 200 })
+        expect(cd.getDeleteCalls()).to.equal(0)
+
+        // Tick 2: Redis succeeds with block 200 (>= 200) -> ChainData IS deleted
+        head = 200
+        await loop.pollOnce()
+        expect(cd.get(cpKey)).to.equal(undefined)
+        expect(cd.getDeleteCalls()).to.equal(1)
+      } finally {
+        alive = false
+        loop.stop()
+      }
+    })
+
+    it('6. safely ignores invalid/corrupted ChainData and Redis checkpoint values in resolveStartBlock', async () => {
+      const cpKey = 'test:cp:cd-invalid'
+      const badChainDataValues: any[] = [
+        null,
+        { block: -1 },
+        { block: 12.5 },
+        { block: '100' },
+        [],
+      ]
+      const badRedisValues = ['-5', 'not-a-number', '12.5']
+
+      for (const badCd of badChainDataValues) {
+        const cd = createInMemoryChainData()
+        await cd.chainData.upsert({
+          where: { key: cpKey },
+          create: { key: cpKey, value: badCd },
+          update: { value: badCd },
+        })
+        const resolved = await resolveStartBlock({
+          redis: { get: async () => null },
+          cpKey,
+          configuredStartBlock: 777,
+          getBlockNumber: async () => 999,
+          chainData: cd.chainData,
+        })
+        expect(resolved).to.equal(777)
+      }
+
+      for (const badRedis of badRedisValues) {
+        const resolved = await resolveStartBlock({
+          redis: { get: async () => badRedis },
+          cpKey,
+          configuredStartBlock: 888,
+          getBlockNumber: async () => 999,
+        })
+        expect(resolved).to.equal(888)
+      }
+    })
   })
 })

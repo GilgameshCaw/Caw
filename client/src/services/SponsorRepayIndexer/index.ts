@@ -86,8 +86,10 @@ async function saveCheckpoint(redis: Pick<Redis, 'set'>, key: string, block: num
 
 async function loadBackupCheckpoint(chainData: ChainDataCheckpointStore, key: string): Promise<number | null> {
   const row = await chainData.findUnique({ where: { key }, select: { value: true } })
-  const block = (row?.value as { block?: unknown } | null | undefined)?.block
-  return typeof block === 'number' && Number.isInteger(block) && block >= 0 ? block : null
+  const val = row?.value
+  if (val === null || typeof val !== 'object' || Array.isArray(val)) return null
+  const block = (val as { block?: unknown }).block
+  return typeof block === 'number' && Number.isSafeInteger(block) && block >= 0 ? block : null
 }
 
 async function saveBackupCheckpoint(chainData: ChainDataCheckpointStore, key: string, block: number): Promise<void> {
@@ -98,8 +100,21 @@ async function saveBackupCheckpoint(chainData: ChainDataCheckpointStore, key: st
   })
 }
 
-async function clearBackupCheckpoint(chainData: ChainDataCheckpointStore, key: string): Promise<void> {
+async function clearBackupCheckpoint(
+  chainData: ChainDataCheckpointStore,
+  key: string,
+  savedBlock: number,
+): Promise<boolean> {
+  const existingBackup = await loadBackupCheckpoint(chainData, key)
+  if (existingBackup !== null && existingBackup > savedBlock) {
+    console.warn(
+      `[SponsorRepayIndexer] Preserving newer ChainData backup checkpoint block=${existingBackup} ` +
+      `(savedBlock=${savedBlock}) for ${key}`,
+    )
+    return false
+  }
   await chainData.deleteMany({ where: { key } })
+  return true
 }
 
 export async function resolveStartBlock(opts: {
@@ -112,9 +127,12 @@ export async function resolveStartBlock(opts: {
   let redisBlock: number | null = null
   try {
     const stored = await opts.redis.get(opts.cpKey)
-    if (stored !== null && stored !== '') {
-      const parsed = parseInt(stored, 10)
-      if (Number.isInteger(parsed) && parsed >= 0) redisBlock = parsed
+    if (stored !== null) {
+      const trimmed = stored.trim()
+      if (/^\d+$/.test(trimmed)) {
+        const parsed = Number(trimmed)
+        if (Number.isSafeInteger(parsed) && parsed >= 0) redisBlock = parsed
+      }
     }
   } catch (err: any) {
     console.warn(`[SponsorRepayIndexer] Redis checkpoint read failed for ${opts.cpKey}:`, err?.message || err)
@@ -325,10 +343,11 @@ export function makePollLoop(opts: {
     try {
       await saveCheckpoint(opts.redis, opts.cpKey, block)
       if (opts.chainData && backupNeedsCleanup) {
-        await clearBackupCheckpoint(opts.chainData, opts.cpKey).catch((err: any) => {
+        const cleared = await clearBackupCheckpoint(opts.chainData, opts.cpKey, block).catch((err: any) => {
           console.warn(`[${opts.label}] Failed to clear ChainData backup checkpoint:`, err?.message || err)
+          return false
         })
-        backupNeedsCleanup = false
+        if (cleared) backupNeedsCleanup = false
       }
       return 'redis'
     } catch (redisErr: any) {
