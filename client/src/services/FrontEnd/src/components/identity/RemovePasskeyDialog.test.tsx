@@ -24,10 +24,18 @@
  */
 
 import React from 'react'
-import { describe, it, expect, vi, beforeEach } from 'vitest'
-import { render, screen, fireEvent, waitFor } from '@testing-library/react'
+import { describe, it, expect, vi } from 'vitest'
+import { render, screen, waitFor } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
-import { RemovePasskeyDialog, type BackupBlob, type RemovePasskeyDialogProps } from './RemovePasskeyDialog'
+import { bytesToHex } from 'viem'
+import { privateKeyToAccount } from 'viem/accounts'
+import { encryptBackupBlob } from '~/services/identity/backupBlob'
+import {
+  RemovePasskeyDialog,
+  verifyRemovePasskeyVaultBackup,
+  type BackupBlob,
+  type RemovePasskeyDialogProps,
+} from './RemovePasskeyDialog'
 
 // ─── Mock external dependencies ──────────────────────────────────────────────
 
@@ -61,15 +69,21 @@ const FALLBACK_ADDR = '0xDeAdBeEfDeAdBeEfDeAdBeEfDeAdBeEfDeAdBeEf' as `0x${strin
 const TARGET_HASH   = '0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa' as `0x${string}`
 
 const VALID_BLOB: BackupBlob = {
-  encryptedKey: 'deadbeef',
-  ecdsaFallbackAddress: FALLBACK_ADDR,
-  version: 'argon2id-v1',
+  version: 1,
+  argon2: { memorySize: 65536, iterations: 3, parallelism: 1 },
+  salt: ('0x' + '11'.repeat(16)) as `0x${string}`,
+  iv: ('0x' + '22'.repeat(12)) as `0x${string}`,
+  ciphertext: ('0x' + '33'.repeat(48)) as `0x${string}`,
+  pubkeyAddress: FALLBACK_ADDR,
 }
 
 const WRONG_ADDR_BLOB: BackupBlob = {
-  encryptedKey: 'cafecafe',
-  ecdsaFallbackAddress: '0x1111111111111111111111111111111111111111',
-  version: 'argon2id-v1',
+  version: 1,
+  argon2: { memorySize: 65536, iterations: 3, parallelism: 1 },
+  salt: ('0x' + '44'.repeat(16)) as `0x${string}`,
+  iv: ('0x' + '55'.repeat(12)) as `0x${string}`,
+  ciphertext: ('0x' + '66'.repeat(48)) as `0x${string}`,
+  pubkeyAddress: '0x1111111111111111111111111111111111111111',
 }
 
 function blobToFile(blob: BackupBlob, name = 'backup.json'): File {
@@ -351,5 +365,177 @@ describe('RemovePasskeyDialog — accessibility', () => {
     render(<RemovePasskeyDialog {...buildProps()} />)
     const input = screen.getByTestId('file-input')
     expect(input).toHaveAttribute('accept', '.json')
+  })
+})
+
+describe('RemovePasskeyDialog — canonical BackupBlob validation & real-crypto verification', () => {
+  const REAL_KEY_A = new Uint8Array(32).fill(0x1a)
+  const REAL_KEY_B = new Uint8Array(32).fill(0x2b)
+  const REAL_ADDR_A = privateKeyToAccount(bytesToHex(REAL_KEY_A)).address
+  const REAL_ADDR_B = privateKeyToAccount(bytesToHex(REAL_KEY_B)).address
+  const PASSWORD = 'SuperSecurePassphrase!99'
+
+  it('rejects legacy stub format (encryptedKey / ecdsaFallbackAddress only) as bad_json', async () => {
+    render(<RemovePasskeyDialog {...buildProps()} />)
+    const legacyStubFile = new File(
+      [JSON.stringify({ encryptedKey: 'deadbeef', ecdsaFallbackAddress: FALLBACK_ADDR })],
+      'legacy-stub.json',
+      { type: 'application/json' },
+    )
+    await uploadFile(legacyStubFile)
+
+    await waitFor(() => {
+      expect(screen.getByRole('alert')).toHaveTextContent('identity.remove_passkey.error_bad_json')
+    })
+    expect(screen.getByTestId('vault-remove-btn')).toBeDisabled()
+  })
+
+  it('real crypto: valid password + matching ecdsaFallbackAddr passes recoveryPrivateKey to onConfirm and zeroes buffer in finally', async () => {
+    const blob = await encryptBackupBlob(REAL_KEY_A, PASSWORD, REAL_ADDR_A)
+    let capturedKeyRef: Uint8Array | undefined
+    let keyBytesDuringConfirm: number[] = []
+    const onConfirm = vi.fn().mockImplementation(async (params: { unlocked: boolean; recoveryPrivateKey?: Uint8Array }) => {
+      capturedKeyRef = params.recoveryPrivateKey
+      keyBytesDuringConfirm = params.recoveryPrivateKey ? Array.from(params.recoveryPrivateKey) : []
+    })
+
+    render(
+      <RemovePasskeyDialog
+        {...buildProps({
+          ecdsaFallbackAddr: REAL_ADDR_A,
+          verifyVaultPassword: (pw, b) => verifyRemovePasskeyVaultBackup(pw, b, REAL_ADDR_A),
+          onConfirm,
+        })}
+      />,
+    )
+
+    await uploadFile(blobToFile(blob))
+    await userEvent.type(screen.getByTestId('vault-password-input'), PASSWORD)
+    await userEvent.click(screen.getByTestId('vault-remove-btn'))
+
+    await waitFor(() => {
+      expect(onConfirm).toHaveBeenCalledWith(
+        expect.objectContaining({ unlocked: true, recoveryPrivateKey: expect.any(Uint8Array) }),
+      )
+    }, { timeout: 15_000 })
+
+    // Key was intact during onConfirm and zeroed immediately after in finally
+    expect(keyBytesDuringConfirm).toEqual(Array.from(REAL_KEY_A))
+    expect(capturedKeyRef).toBeDefined()
+    expect(Array.from(capturedKeyRef!).every(b => b === 0)).toBe(true)
+  }, 20_000)
+
+  it('real crypto: wrong password shows wrong_password and does not call onConfirm', async () => {
+    const blob = await encryptBackupBlob(REAL_KEY_A, PASSWORD, REAL_ADDR_A)
+    const onConfirm = vi.fn().mockResolvedValue(undefined)
+
+    render(
+      <RemovePasskeyDialog
+        {...buildProps({
+          ecdsaFallbackAddr: REAL_ADDR_A,
+          verifyVaultPassword: (pw, b) => verifyRemovePasskeyVaultBackup(pw, b, REAL_ADDR_A),
+          onConfirm,
+        })}
+      />,
+    )
+
+    await uploadFile(blobToFile(blob))
+    await userEvent.type(screen.getByTestId('vault-password-input'), 'WrongPassword!123')
+    await userEvent.click(screen.getByTestId('vault-remove-btn'))
+
+    await waitFor(() => {
+      expect(screen.getByRole('alert')).toHaveTextContent('identity.remove_passkey.error_wrong_password')
+    }, { timeout: 15_000 })
+    expect(onConfirm).not.toHaveBeenCalled()
+  }, 20_000)
+
+  it('real crypto: valid password for a different keypair shows wrong_address and does not call onConfirm', async () => {
+    // Even if JSON pubkeyAddress were spoofed to REAL_ADDR_A, derived key is REAL_ADDR_B -> must reject
+    const blob = await encryptBackupBlob(REAL_KEY_B, PASSWORD, REAL_ADDR_A)
+    const onConfirm = vi.fn().mockResolvedValue(undefined)
+
+    render(
+      <RemovePasskeyDialog
+        {...buildProps({
+          ecdsaFallbackAddr: REAL_ADDR_A,
+          verifyVaultPassword: (pw, b) => verifyRemovePasskeyVaultBackup(pw, b, REAL_ADDR_A),
+          onConfirm,
+        })}
+      />,
+    )
+
+    await uploadFile(blobToFile(blob))
+    await userEvent.type(screen.getByTestId('vault-password-input'), PASSWORD)
+    await userEvent.click(screen.getByTestId('vault-remove-btn'))
+
+    await waitFor(() => {
+      expect(screen.getByRole('alert')).toHaveTextContent('identity.remove_passkey.error_wrong_address')
+    }, { timeout: 15_000 })
+    expect(onConfirm).not.toHaveBeenCalled()
+  }, 20_000)
+
+  it('real crypto: zero expectedEcdsaFallbackAddr returns addressMatches: false and blocks removal', async () => {
+    const blob = await encryptBackupBlob(REAL_KEY_A, PASSWORD, REAL_ADDR_A)
+    const res = await verifyRemovePasskeyVaultBackup(
+      PASSWORD,
+      blob,
+      '0x0000000000000000000000000000000000000000',
+    )
+    expect(res).toEqual({ valid: true, addressMatches: false })
+  }, 20_000)
+
+  it('does not misreport onConfirm error as wrong_password and zeroes recoveryPrivateKey even when onConfirm rejects', async () => {
+    const keyBuf = new Uint8Array(32).fill(0x7f)
+    const verifyVaultPassword = vi.fn().mockResolvedValue({
+      valid: true,
+      addressMatches: true,
+      privateKey: keyBuf,
+    })
+    const onConfirm = vi.fn().mockRejectedValue(new Error('Tx reverted'))
+
+    render(
+      <RemovePasskeyDialog
+        {...buildProps({ verifyVaultPassword, onConfirm })}
+      />,
+    )
+
+    await uploadFile(blobToFile(VALID_BLOB))
+    await userEvent.type(screen.getByTestId('vault-password-input'), PASSWORD)
+    await userEvent.click(screen.getByTestId('vault-remove-btn'))
+
+    await waitFor(() => {
+      expect(onConfirm).toHaveBeenCalledTimes(1)
+      expect(screen.getByTestId('vault-remove-btn')).not.toBeDisabled()
+    })
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument()
+    expect(Array.from(keyBuf).every(b => b === 0)).toBe(true)
+  })
+
+  it('disables upload-backup-btn, file-input, and vault-password-input while async verification is in flight', async () => {
+    let resolveVerify!: (v: { valid: boolean; addressMatches: boolean }) => void
+    const verifyVaultPassword = vi.fn().mockImplementation(
+      () => new Promise((resolve) => { resolveVerify = resolve }),
+    )
+
+    render(
+      <RemovePasskeyDialog
+        {...buildProps({ verifyVaultPassword })}
+      />,
+    )
+
+    await uploadFile(blobToFile(VALID_BLOB))
+    await userEvent.type(screen.getByTestId('vault-password-input'), PASSWORD)
+    await userEvent.click(screen.getByTestId('vault-remove-btn'))
+
+    expect(screen.getByTestId('upload-backup-btn')).toBeDisabled()
+    expect(screen.getByTestId('file-input')).toBeDisabled()
+    expect(screen.getByTestId('vault-password-input')).toBeDisabled()
+
+    resolveVerify({ valid: false, addressMatches: false })
+    await waitFor(() => {
+      expect(screen.getByTestId('upload-backup-btn')).not.toBeDisabled()
+      expect(screen.getByTestId('file-input')).not.toBeDisabled()
+      expect(screen.getByTestId('vault-password-input')).not.toBeDisabled()
+    })
   })
 })

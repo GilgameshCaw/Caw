@@ -48,7 +48,7 @@ import { useSmartEoaManagement } from '~/hooks/useSmartEoaManagement'
 import AddPasskeyDialog, { type PendingPasskeyRow } from './AddPasskeyDialog'
 import RotateEcdsaFallbackDialog from './RotateEcdsaFallbackDialog'
 import ReDownloadBackupDialog from './ReDownloadBackupDialog'
-import RemovePasskeyDialog from './RemovePasskeyDialog'
+import RemovePasskeyDialog, { verifyRemovePasskeyVaultBackup } from './RemovePasskeyDialog'
 
 interface SponsorExecuteQuote {
   relayer: Address
@@ -690,7 +690,10 @@ function IdentitySectionInner({
           ecdsaFallbackAddr={
             ecdsaFallbackAddress ?? '0x0000000000000000000000000000000000000000'
           }
-          onConfirm={async ({ unlocked }) => {
+          verifyVaultPassword={(password, blob) =>
+            verifyRemovePasskeyVaultBackup(password, blob, ecdsaFallbackAddress)
+          }
+          onConfirm={async ({ unlocked, recoveryPrivateKey }) => {
             if (!eoaAccount) throw new Error('No passkey wallet connected.')
 
             // 1. Fetch the execute fee quote.
@@ -712,7 +715,7 @@ function IdentitySectionInner({
             //    unlocked=false → active passkey (WebAuthn) → co-signer removal
             //                     (contract requires N>=2 and signer != target).
             const mgmtSig = unlocked
-              ? await signManagementWithRecoveryKey('removePasskey', params)
+              ? await signManagementWithRecoveryKey('removePasskey', params, 0, recoveryPrivateKey)
               : await signManagement('removePasskey', params)
 
             // 4. Build the batch mirroring handleRotate exactly.

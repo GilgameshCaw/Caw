@@ -8,6 +8,7 @@
 import React from 'react'
 import { describe, it, expect, vi, beforeEach } from 'vitest'
 import { render, screen } from '@testing-library/react'
+import userEvent from '@testing-library/user-event'
 import { IdentitySection } from './IdentitySection'
 
 // ─── Mocks ────────────────────────────────────────────────────────────────────
@@ -49,6 +50,44 @@ vi.mock('~/i18n/I18nProvider', () => ({
   useT: () => (key: string) => key,
 }))
 
+const { mockApiFetch, mockSmartEoaExecute, mockSignManagementWithRecoveryKey } = vi.hoisted(() => ({
+  mockApiFetch: vi.fn(),
+  mockSmartEoaExecute: vi.fn(),
+  mockSignManagementWithRecoveryKey: vi.fn(),
+}))
+
+let capturedVerifyVaultPassword: unknown
+let capturedRemoveOnConfirm:
+  | ((params: { unlocked: boolean; recoveryPrivateKey?: Uint8Array }) => Promise<void>)
+  | undefined
+
+vi.mock('react-router-dom', () => ({
+  useSearchParams: () => [new URLSearchParams(), vi.fn()],
+}))
+
+vi.mock('~/hooks/useHasActiveSession', () => ({
+  useHasActiveSession: () => false,
+}))
+
+vi.mock('~/components/modals/QuickSignModal', () => ({
+  useQuickSignPromptStore: () => ({ openPrompt: vi.fn() }),
+}))
+
+vi.mock('~/api/client', () => ({
+  apiFetch: (...args: unknown[]) => mockApiFetch(...args),
+}))
+
+vi.mock('~/hooks/useSmartEoaExecute', () => ({
+  useSmartEoaExecute: () => ({ execute: mockSmartEoaExecute, account: WALLET_ADDR }),
+}))
+
+vi.mock('~/hooks/useSmartEoaManagement', () => ({
+  useSmartEoaManagement: () => ({
+    signManagement: vi.fn(),
+    signManagementWithRecoveryKey: mockSignManagementWithRecoveryKey,
+  }),
+}))
+
 // Mock child dialogs so they don't explode without full wagmi context.
 vi.mock('./AddPasskeyDialog', () => ({
   default: () => null,
@@ -63,8 +102,23 @@ vi.mock('./ReDownloadBackupDialog', () => ({
   ReDownloadBackupDialog: () => null,
 }))
 vi.mock('./RemovePasskeyDialog', () => ({
-  default: () => null,
-  RemovePasskeyDialog: () => null,
+  default: (props: {
+    verifyVaultPassword?: unknown
+    onConfirm?: typeof capturedRemoveOnConfirm
+  }) => {
+    capturedVerifyVaultPassword = props.verifyVaultPassword
+    capturedRemoveOnConfirm = props.onConfirm
+    return null
+  },
+  RemovePasskeyDialog: (props: {
+    verifyVaultPassword?: unknown
+    onConfirm?: typeof capturedRemoveOnConfirm
+  }) => {
+    capturedVerifyVaultPassword = props.verifyVaultPassword
+    capturedRemoveOnConfirm = props.onConfirm
+    return null
+  },
+  verifyRemovePasskeyVaultBackup: vi.fn(),
 }))
 
 // ─── Helpers ──────────────────────────────────────────────────────────────────
@@ -207,5 +261,60 @@ describe('IdentitySection — enrolled passkey list', () => {
 
     expect(screen.getByTestId('rotate-fallback-btn')).toBeInTheDocument()
     expect(screen.getByTestId('redownload-btn')).toBeInTheDocument()
+  })
+
+  it('passes verifyVaultPassword to RemovePasskeyDialog when removing an enrolled passkey', async () => {
+    capturedVerifyVaultPassword = undefined
+    const pubkeyHash = '0xdeadbeef01234567deadbeef01234567deadbeef01234567deadbeef01234567' as `0x${string}`
+    mockQueryResult = {
+      data: {
+        enrolled: [{ pubkeyHash, isThisDevice: true }],
+        pending: [],
+        ecdsaFallbackAddress: '0x2222222222222222222222222222222222222222' as `0x${string}`,
+      },
+      isLoading: false,
+    }
+
+    renderSection()
+    await userEvent.click(screen.getByTestId('remove-passkey-btn-deadbeef'))
+
+    expect(typeof capturedVerifyVaultPassword).toBe('function')
+  })
+
+  it('forwards recoveryPrivateKey from RemovePasskeyDialog onConfirm to signManagementWithRecoveryKey and smartEoaExecute', async () => {
+    vi.clearAllMocks()
+    capturedRemoveOnConfirm = undefined
+    const pubkeyHash = '0xdeadbeef01234567deadbeef01234567deadbeef01234567deadbeef01234567' as `0x${string}`
+    const recoveryPrivateKey = new Uint8Array(32).fill(0x5a)
+    mockQueryResult = {
+      data: {
+        enrolled: [{ pubkeyHash, isThisDevice: true }],
+        pending: [],
+        ecdsaFallbackAddress: '0x2222222222222222222222222222222222222222' as `0x${string}`,
+      },
+      isLoading: false,
+    }
+    mockApiFetch.mockResolvedValueOnce({
+      relayer: '0x3333333333333333333333333333333333333333',
+      minFeeCawWei: '1000',
+      priceAvailable: true,
+      cawAddress: '0x4444444444444444444444444444444444444444',
+    })
+    mockSignManagementWithRecoveryKey.mockResolvedValueOnce('0x' + '11'.repeat(65))
+    mockSmartEoaExecute.mockResolvedValueOnce(undefined)
+
+    renderSection()
+    await userEvent.click(screen.getByTestId('remove-passkey-btn-deadbeef'))
+    expect(capturedRemoveOnConfirm).toBeDefined()
+
+    await capturedRemoveOnConfirm!({ unlocked: true, recoveryPrivateKey })
+
+    expect(mockSignManagementWithRecoveryKey).toHaveBeenCalledWith(
+      'removePasskey',
+      expect.stringMatching(/^0x/),
+      0,
+      recoveryPrivateKey,
+    )
+    expect(mockSmartEoaExecute).toHaveBeenCalledTimes(1)
   })
 })

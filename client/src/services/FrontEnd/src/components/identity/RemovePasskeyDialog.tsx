@@ -17,28 +17,59 @@
 
 import React, { useState, useRef, useCallback, useEffect } from 'react'
 import { HiKey, HiExclamation, HiLockClosed, HiUpload } from 'react-icons/hi'
+import { bytesToHex } from 'viem'
+import { privateKeyToAccount } from 'viem/accounts'
 import ModalWrapper from '~/components/modals/ModalWrapper'
 import ModalHeader from '~/components/modals/ModalHeader'
 import { useTheme } from '~/hooks/useTheme'
 import { useT } from '~/i18n/I18nProvider'
+import {
+  decryptBackupBlob,
+  validateBackupBlobShape,
+  type BackupBlob,
+} from '~/services/identity/backupBlob'
 
-// ─── BackupBlob type ─────────────────────────────────────────────────────────
-// TODO: replace with the canonical import once Step 4c's cloudBackup service
-// is merged:
-//   import type { BackupBlob } from '~/services/identity/cloudBackup'
-//
-// This stub must remain structurally compatible with the real BackupBlob
-// (both need `encryptedKey: string` and `ecdsaFallbackAddress: string`).
+export type { BackupBlob }
 
-export interface BackupBlob {
-  /** Argon2id-encrypted secp256k1 private key (base64 or hex). */
-  encryptedKey: string
-  /** Ethereum address of the ecdsaFallback key encoded in this blob. */
-  ecdsaFallbackAddress: string
-  /** Opaque version tag for the encryption scheme, e.g. "argon2id-v1". */
-  version?: string
-  /** Any additional fields from Step 4c's real format are passed through. */
-  [key: string]: unknown
+const ZERO_ADDRESS = '0x0000000000000000000000000000000000000000'
+
+/**
+ * Client-side verification helper for the N=1 last-passkey removal safety gate.
+ * Decrypts the uploaded BackupBlob under `password`, derives the Ethereum
+ * address directly from the decrypted private key bytes (never trusting the
+ * unauthenticated JSON address field), compares it case-insensitively against
+ * `expectedEcdsaFallbackAddr`, and zeroes the private key buffer in `finally`.
+ */
+export async function verifyRemovePasskeyVaultBackup(
+  password: string,
+  blob: BackupBlob,
+  expectedEcdsaFallbackAddr?: `0x${string}` | null,
+): Promise<{ valid: boolean; addressMatches: boolean; privateKey?: Uint8Array }> {
+  let privateKey: Uint8Array | null = null
+  let keepKey = false
+  try {
+    privateKey = await decryptBackupBlob(blob, password)
+    if (
+      !expectedEcdsaFallbackAddr ||
+      expectedEcdsaFallbackAddr.toLowerCase() === ZERO_ADDRESS
+    ) {
+      return { valid: true, addressMatches: false }
+    }
+    const derivedAddress = privateKeyToAccount(bytesToHex(privateKey)).address
+    const addressMatches =
+      derivedAddress.toLowerCase() === expectedEcdsaFallbackAddr.toLowerCase()
+    if (addressMatches) {
+      keepKey = true
+      return { valid: true, addressMatches: true, privateKey }
+    }
+    return { valid: true, addressMatches: false }
+  } catch {
+    return { valid: false, addressMatches: false }
+  } finally {
+    if (!keepKey) {
+      privateKey?.fill(0)
+    }
+  }
 }
 
 // ─── Public interface ─────────────────────────────────────────────────────────
@@ -66,14 +97,15 @@ export interface RemovePasskeyDialogProps {
   verifyVaultPassword?: (
     password: string,
     blob: BackupBlob,
-  ) => Promise<{ valid: boolean; addressMatches: boolean }>
+  ) => Promise<{ valid: boolean; addressMatches: boolean; privateKey?: Uint8Array }>
   /**
    * Called after the user has satisfied all guards.
    *
-   * unlocked=true  – user proved vault access (N=1 path)
+   * unlocked=true  – user proved vault access (N=1 path); `recoveryPrivateKey`
+   *                  is zeroed by the dialog in `finally` once onConfirm settles.
    * unlocked=false – simple confirmation only (N>=2 path)
    */
-  onConfirm: (params: { unlocked: boolean }) => Promise<void>
+  onConfirm: (params: { unlocked: boolean; recoveryPrivateKey?: Uint8Array }) => Promise<void>
 }
 
 // ─── Internal state ───────────────────────────────────────────────────────────
@@ -124,6 +156,7 @@ export function RemovePasskeyDialog({
   // ── File upload handler ──
   const handleFileChange = useCallback(
     async (e: React.ChangeEvent<HTMLInputElement>) => {
+      if (isSubmitting) return
       const file = e.target.files?.[0]
       if (!file) return
 
@@ -142,22 +175,15 @@ export function RemovePasskeyDialog({
         return
       }
 
-      // Minimal structural validation — Step 4c's real BackupBlob type may
-      // add stricter checks when the import is unified.
-      if (
-        typeof parsed !== 'object' ||
-        parsed === null ||
-        typeof (parsed as Record<string, unknown>)['encryptedKey'] !== 'string' ||
-        typeof (parsed as Record<string, unknown>)['ecdsaFallbackAddress'] !== 'string'
-      ) {
+      if (!validateBackupBlobShape(parsed)) {
         setVerifyState({ status: 'bad_json' })
         return
       }
 
-      setBlob(parsed as BackupBlob)
+      setBlob(parsed)
       setBlobFileName(file.name)
     },
-    [],
+    [isSubmitting],
   )
 
   // ── Vault verify + confirm (N=1 path) ──
@@ -167,27 +193,39 @@ export function RemovePasskeyDialog({
     setVerifyState({ status: 'loading' })
     setIsSubmitting(true)
 
+    let result: { valid: boolean; addressMatches: boolean; privateKey?: Uint8Array }
     try {
-      const result = await verifyVaultPassword(password, blob)
-
-      if (!result.valid) {
-        setVerifyState({ status: 'wrong_password' })
-        setIsSubmitting(false)
-        return
-      }
-
-      if (!result.addressMatches) {
-        setVerifyState({ status: 'wrong_address' })
-        setIsSubmitting(false)
-        return
-      }
-
-      setVerifyState({ status: 'verified' })
-      await onConfirm({ unlocked: true })
-      onClose()
+      result = await verifyVaultPassword(password, blob)
     } catch {
       setVerifyState({ status: 'wrong_password' })
       setIsSubmitting(false)
+      return
+    }
+
+    if (!result.valid) {
+      result.privateKey?.fill(0)
+      setVerifyState({ status: 'wrong_password' })
+      setIsSubmitting(false)
+      return
+    }
+
+    if (!result.addressMatches) {
+      result.privateKey?.fill(0)
+      setVerifyState({ status: 'wrong_address' })
+      setIsSubmitting(false)
+      return
+    }
+
+    setVerifyState({ status: 'verified' })
+    try {
+      await onConfirm({ unlocked: true, recoveryPrivateKey: result.privateKey })
+      onClose()
+    } catch {
+      // Do not misreport an onConfirm / tx failure as wrong_password.
+      setVerifyState({ status: 'idle' })
+      setIsSubmitting(false)
+    } finally {
+      result.privateKey?.fill(0)
     }
   }, [blob, password, verifyVaultPassword, isSubmitting, onConfirm, onClose])
 
@@ -314,8 +352,9 @@ export function RemovePasskeyDialog({
           <button
             type="button"
             data-testid="upload-backup-btn"
+            disabled={isSubmitting}
             onClick={() => fileInputRef.current?.click()}
-            className={`w-full flex items-center gap-2 px-3 py-2.5 rounded-lg border text-sm transition-colors cursor-pointer ${
+            className={`w-full flex items-center gap-2 px-3 py-2.5 rounded-lg border text-sm transition-colors cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed ${
               blob
                 ? isDark
                   ? 'border-green-500/50 bg-green-900/20 text-green-400'
@@ -339,6 +378,7 @@ export function RemovePasskeyDialog({
             accept=".json"
             className="hidden"
             data-testid="file-input"
+            disabled={isSubmitting}
             onChange={handleFileChange}
           />
         </div>
@@ -351,11 +391,12 @@ export function RemovePasskeyDialog({
           <input
             type="password"
             data-testid="vault-password-input"
+            disabled={isSubmitting}
             value={password}
             onChange={e => {
               setPassword(e.target.value)
               // Clear stale error when user starts re-typing
-              if (verifyState.status === 'wrong_password' || verifyState.status === 'wrong_address') {
+              if (verifyState.status !== 'idle' && verifyState.status !== 'loading') {
                 setVerifyState({ status: 'idle' })
               }
             }}
