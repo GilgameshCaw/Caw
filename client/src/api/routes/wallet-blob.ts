@@ -597,6 +597,7 @@ export function formatWalletBlobRetrieveResponse(row: {
   sessionPrfBlob?: string | null
   dmBlob?: string | null
   dmPrfBlob?: string | null
+  version?: number
 }) {
   return {
     blob: row.blob,
@@ -604,7 +605,285 @@ export function formatWalletBlobRetrieveResponse(row: {
     sessionPrfBlob: row.sessionPrfBlob ?? null,
     dmBlob: row.dmBlob ?? null,
     dmPrfBlob: row.dmPrfBlob ?? null,
+    version: row.version ?? 1,
   }
 }
+
+export interface PutWalletBlobTx {
+  walletBlob: {
+    findUnique: (args: {
+      where: { address: string }
+      select: { blob: true; prfBlob: true; dmBlob: true; dmPrfBlob: true; version: true }
+    }) => Promise<{
+      blob: string
+      prfBlob: string | null
+      dmBlob: string | null
+      dmPrfBlob: string | null
+      version: number
+    } | null>
+    create: (args: {
+      data: { address: string; blob: string; dmBlob?: string; version: number; email: null }
+    }) => Promise<unknown>
+    updateMany: (args: {
+      where: {
+        address: string
+        blob: string
+        dmBlob: string | null
+        dmPrfBlob: string | null
+        version: number
+      }
+      data: {
+        blob: string
+        email: null
+        version: number
+        dmBlob?: string
+        dmPrfBlob?: string
+      }
+    }) => Promise<{ count: number }>
+  }
+}
+
+export interface PutWalletBlobDeps {
+  findUser: (address: string) => Promise<{ tokenId: number; address: string } | null>
+  consumeChallenge: (tokenId: number, challenge: string) => Promise<boolean>
+  verifyPasskey: (ownerAddress: string, challenge: `0x${string}`, signature: `0x${string}`) => Promise<boolean>
+  runTransaction: <T>(fn: (tx: PutWalletBlobTx) => Promise<T>) => Promise<T>
+}
+
+class WalletBlobConflictError extends Error {
+  readonly code?: string
+  readonly currentVersion?: number
+
+  constructor(
+    message = 'Wallet backup was modified concurrently. Please retry.',
+    code?: string,
+    currentVersion?: number,
+  ) {
+    super(message)
+    this.name = 'WalletBlobConflictError'
+    this.code = code
+    this.currentVersion = currentVersion
+  }
+}
+
+const defaultPutWalletBlobDeps: PutWalletBlobDeps = {
+  findUser: (address) =>
+    prisma.user.findFirst({
+      where: { address: { equals: address, mode: 'insensitive' } },
+      select: { tokenId: true, address: true },
+    }),
+  consumeChallenge: consumePasskeyChallenge,
+  verifyPasskey: verifyPasskeyAssertionOnChain,
+  runTransaction: (fn) => prisma.$transaction((tx) => fn(tx)),
+}
+
+/**
+ * PUT /api/wallet/blob
+ * Passkey-gated overwrite of the encrypted password backup blob (e.g. after
+ * SmartEOA.rotateEcdsaFallback). Atomically preserves legacy DM E2EE root seed
+ * envelopes (dmBlob / dmPrfBlob) if not yet migrated, using a single
+ * transaction with compare-and-swap (CAS) semantics.
+ * Body: { address, blob, challenge, signature }
+ */
+export function createPutWalletBlobHandler(deps: PutWalletBlobDeps = defaultPutWalletBlobDeps) {
+  return async (req: Request, res: Response): Promise<void> => {
+    try {
+      const { address, blob, dmBlob, expectedVersion, challenge, signature } = req.body || {}
+      if (typeof address !== 'string' || !ADDR_RE.test(address)) {
+        res.status(400).json({ error: 'Invalid address' })
+        return
+      }
+      if (
+        typeof expectedVersion !== 'number' ||
+        !Number.isSafeInteger(expectedVersion) ||
+        expectedVersion < 0
+      ) {
+        res.status(400).json({ error: 'expectedVersion must be a non-negative integer' })
+        return
+      }
+      const validateBackupEnvelope = (raw: unknown): string | null => {
+        if (typeof raw !== 'string' || raw.length < 2 || raw.length > 100_000) {
+          return 'Invalid blob'
+        }
+        try {
+          const parsed = JSON.parse(raw)
+          if (
+            !parsed ||
+            typeof parsed.ciphertext !== 'string' ||
+            typeof parsed.pubkeyAddress !== 'string' ||
+            !ADDR_RE.test(parsed.pubkeyAddress)
+          ) {
+            return 'Blob is not a valid encrypted backup envelope'
+          }
+          return null
+        } catch {
+          return 'Blob must be JSON'
+        }
+      }
+      const blobErr = validateBackupEnvelope(blob)
+      if (blobErr) {
+        res.status(400).json({ error: blobErr })
+        return
+      }
+      if (dmBlob !== undefined) {
+        const dmBlobErr = validateBackupEnvelope(dmBlob)
+        if (dmBlobErr) {
+          res.status(400).json({ error: dmBlobErr })
+          return
+        }
+      }
+      if (typeof challenge !== 'string' || !HEX32_RE.test(challenge)) {
+        res.status(400).json({ error: 'Invalid challenge' })
+        return
+      }
+      if (typeof signature !== 'string' || !/^0x[0-9a-fA-F]+$/.test(signature)) {
+        res.status(400).json({ error: 'Invalid signature' })
+        return
+      }
+
+      const user = await deps.findUser(address)
+      if (!user) {
+        res.status(404).json({ error: 'No account found for this address.' })
+        return
+      }
+
+      const fresh = await deps.consumeChallenge(user.tokenId, challenge)
+      if (!fresh) {
+        res.status(400).json({ error: 'Challenge expired or not found. Request a new one.' })
+        return
+      }
+
+      let valid: boolean
+      try {
+        valid = await deps.verifyPasskey(
+          user.address,
+          challenge as `0x${string}`,
+          signature as `0x${string}`,
+        )
+      } catch (e) {
+        console.error('[wallet-blob] blob-update on-chain verify failed (infra):', e)
+        res.status(503).json({ error: 'Could not verify passkey right now. Please try again.' })
+        return
+      }
+      if (!valid) {
+        res.status(401).json({ error: 'Passkey signature did not validate for this account.' })
+        return
+      }
+
+      const addr = address.toLowerCase()
+      let txResult: { version: number; alreadySynced: boolean }
+      try {
+        txResult = await deps.runTransaction(async (tx) => {
+          const existing = await tx.walletBlob.findUnique({
+            where: { address: addr },
+            select: { blob: true, prfBlob: true, dmBlob: true, dmPrfBlob: true, version: true },
+          })
+
+          if (!existing) {
+            if (expectedVersion !== 0) {
+              throw new WalletBlobConflictError(
+                'Stale backup version. Expected an existing backup version on the server.',
+                'STALE_BACKUP_VERSION',
+                0,
+              )
+            }
+            try {
+              await tx.walletBlob.create({
+                data: {
+                  address: addr,
+                  blob,
+                  version: 1,
+                  email: null,
+                  ...(dmBlob !== undefined ? { dmBlob } : {}),
+                },
+              })
+            } catch (err: unknown) {
+              const code = (err as { code?: string } | null)?.code
+              if (code === 'P2002') {
+                throw new WalletBlobConflictError()
+              }
+              throw err
+            }
+            return { version: 1, alreadySynced: false }
+          }
+
+          if (existing.version !== expectedVersion) {
+            // Same-payload idempotency: if the server already holds this exact
+            // rotated backup (e.g. previous PUT succeeded but response was lost),
+            // return 200 without mutating the row.
+            if (
+              existing.blob === blob &&
+              (dmBlob === undefined || existing.dmBlob === dmBlob)
+            ) {
+              return { version: existing.version, alreadySynced: true }
+            }
+            throw new WalletBlobConflictError(
+              'Stale backup version. A newer backup already exists on the server.',
+              'STALE_BACKUP_VERSION',
+              existing.version,
+            )
+          }
+
+          const nextVersion = existing.version + 1
+          const updateData: {
+            blob: string
+            email: null
+            version: number
+            dmBlob?: string
+            dmPrfBlob?: string
+          } = {
+            blob,
+            email: null,
+            version: nextVersion,
+          }
+          if (dmBlob !== undefined) {
+            updateData.dmBlob = dmBlob
+          } else if (existing.dmBlob === null) {
+            updateData.dmBlob = existing.blob
+          }
+          if (existing.dmPrfBlob === null && existing.prfBlob !== null) {
+            updateData.dmPrfBlob = existing.prfBlob
+          }
+
+          const updated = await tx.walletBlob.updateMany({
+            where: {
+              address: addr,
+              blob: existing.blob,
+              dmBlob: existing.dmBlob,
+              dmPrfBlob: existing.dmPrfBlob,
+              version: existing.version,
+            },
+            data: updateData,
+          })
+          if (updated.count === 0) {
+            throw new WalletBlobConflictError()
+          }
+          return { version: nextVersion, alreadySynced: false }
+        })
+      } catch (err) {
+        if (err instanceof WalletBlobConflictError) {
+          res.status(409).json({
+            error: err.message,
+            ...(err.code ? { code: err.code } : {}),
+            ...(err.currentVersion !== undefined ? { currentVersion: err.currentVersion } : {}),
+          })
+          return
+        }
+        throw err
+      }
+
+      if (txResult.alreadySynced) {
+        res.json({ ok: true, version: txResult.version, alreadySynced: true })
+        return
+      }
+      res.json({ ok: true, version: txResult.version })
+    } catch (error) {
+      console.error('PUT /api/wallet/blob error:', error)
+      res.status(500).json({ error: 'Failed to update backup' })
+    }
+  }
+}
+
+router.put('/blob', blobWriteLimit, createPutWalletBlobHandler())
 
 export default router

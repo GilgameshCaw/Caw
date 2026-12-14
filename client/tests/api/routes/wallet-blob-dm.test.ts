@@ -188,6 +188,7 @@ describe('POST /api/wallet/blob/dm & retrieve dmBlob/dmPrfBlob', () => {
       sessionPrfBlob: null,
       dmBlob: VALID_DM_BLOB,
       dmPrfBlob: VALID_DM_PRF_BLOB,
+      version: 1,
     })
   })
 })

@@ -6,14 +6,20 @@
  * (blob / prfBlob), plus server public-key mismatch guards.
  */
 
+import { bytesToHex } from 'viem'
+import { privateKeyToAccount } from 'viem/accounts'
 import {
+  decryptBackupBlob,
+  decryptBackupBlobWithKey,
+  encryptBackupBlob,
   validateBackupBlobShape,
   validatePrfBackupBlobShape,
   type BackupBlob,
   type PrfBackupBlob,
 } from './backupBlob'
+import { prfSecretToAesKey } from './prf'
 import { apiFetch } from '~/api/client'
-import { clearKeyCache } from '~/services/DmCryptoService'
+import { clearKeyCache, deriveKeyPair } from '~/services/DmCryptoService'
 
 export interface WalletBlobRetrievePayload {
   blob?: string | null
@@ -21,6 +27,7 @@ export interface WalletBlobRetrievePayload {
   sessionPrfBlob?: string | null
   dmBlob?: string | null
   dmPrfBlob?: string | null
+  version?: number
 }
 
 export class DmKeyMismatchError extends Error {
@@ -116,5 +123,93 @@ export async function fetchServerDmPublicKey(tokenId: number): Promise<string | 
     return res?.publicKey && res.publicKey.trim().length > 0 ? res.publicKey.trim() : null
   } catch {
     return null
+  }
+}
+
+export type DmReencryptResult =
+  | { status: 'reencrypted'; dmBlob: string }
+  | { status: 'preserved_old_password'; dmBlob: undefined; reason: string }
+
+/**
+ * Attempt to re-encrypt the existing DM E2EE root seed under `newPassword`
+ * during an ECDSA fallback key rotation, entirely client-side.
+ *
+ * Never throws: if decryption fails, public-key verification fails, or any
+ * error occurs, returns `{ status: 'preserved_old_password', dmBlob: undefined }`
+ * so the caller proceeds with rotation without destroying the existing DM backup.
+ * Always zeroes the decrypted seed buffer in `finally`.
+ */
+export async function tryReencryptDmBlobForRotation(opts: {
+  existingBlobs: WalletBlobRetrievePayload
+  newPassword: string
+  ownerAddress: `0x${string}`
+  tokenId: number
+  username: string
+  currentPassword?: string
+  prfSecret?: Uint8Array
+  fetchServerDmPublicKey?: (tokenId: number) => Promise<string | null>
+}): Promise<DmReencryptResult> {
+  let dmSeed: Uint8Array | null = null
+  try {
+    // 1. Prefer PRF decryption when prfSecret is available (works even without currentPassword).
+    if (opts.prfSecret) {
+      const prfEnvelope = selectDmPrfBlob(opts.existingBlobs)
+      if (prfEnvelope) {
+        try {
+          const aesKey = await prfSecretToAesKey(opts.prfSecret)
+          dmSeed = await decryptBackupBlobWithKey(prfEnvelope, aesKey)
+        } catch {
+          dmSeed = null
+        }
+      }
+    }
+
+    // 2. Fallback to currentPassword decryption of dmBlob ?? blob.
+    if (!dmSeed && opts.currentPassword) {
+      const pwEnvelope = selectDmPasswordBlob(opts.existingBlobs)
+      if (pwEnvelope) {
+        try {
+          dmSeed = await decryptBackupBlob(pwEnvelope.blob, opts.currentPassword)
+        } catch {
+          return { status: 'preserved_old_password', dmBlob: undefined, reason: 'wrong_current_password' }
+        }
+      }
+    }
+
+    if (!dmSeed) {
+      return { status: 'preserved_old_password', dmBlob: undefined, reason: 'unable_to_decrypt' }
+    }
+
+    // 3. Derive DM public key and verify against server DmIdentity (or ownerAddress if unregistered).
+    const acct = privateKeyToAccount(bytesToHex(dmSeed))
+    const dmSign = (msg: string): Promise<string> =>
+      acct.signMessage({ message: msg }).then(sig => sig as string)
+    const derived = await deriveKeyPair(dmSign, opts.tokenId, opts.username)
+
+    const fetchPubKey = opts.fetchServerDmPublicKey ?? fetchServerDmPublicKey
+    const serverPubKey = await fetchPubKey(opts.tokenId)
+    if (serverPubKey) {
+      assertDmPublicKeyMatchesServer({
+        tokenId: opts.tokenId,
+        derivedPublicKeyHex: derived.publicKeyHex,
+        serverPublicKey: serverPubKey,
+      })
+    } else if (acct.address.toLowerCase() !== opts.ownerAddress.toLowerCase()) {
+      return { status: 'preserved_old_password', dmBlob: undefined, reason: 'owner_address_mismatch' }
+    }
+
+    // 4. Verified: re-encrypt DM root seed under newPassword.
+    const reencrypted = await encryptBackupBlob(dmSeed, opts.newPassword, acct.address)
+    return {
+      status: 'reencrypted',
+      dmBlob: JSON.stringify(reencrypted, null, 2),
+    }
+  } catch (err) {
+    if (err instanceof DmKeyMismatchError) {
+      return { status: 'preserved_old_password', dmBlob: undefined, reason: 'public_key_mismatch' }
+    }
+    return { status: 'preserved_old_password', dmBlob: undefined, reason: 'reencrypt_error' }
+  } finally {
+    dmSeed?.fill(0)
   }
 }

@@ -6,7 +6,7 @@
  */
 
 import { describe, it, expect, vi, beforeEach } from 'vitest'
-import { bytesToHex } from 'viem'
+import { bytesToHex, recoverMessageAddress } from 'viem'
 import { privateKeyToAccount } from 'viem/accounts'
 import {
   encryptBackupBlob,
@@ -21,6 +21,7 @@ import {
   selectDmPrfBlob,
   assertDmPublicKeyMatchesServer,
   DmKeyMismatchError,
+  tryReencryptDmBlobForRotation,
   type WalletBlobRetrievePayload,
 } from './dmKeyResolution'
 
@@ -139,4 +140,130 @@ describe('dmKeyResolution — real crypto parity & mismatch guards', () => {
     expect(hasCachedKeyPair(TOKEN_ID)).toBe(false)
     expect(maybeEnrollPrf).not.toHaveBeenCalled()
   })
+
+  it('Integration regression: unmigrated user rotates before ever opening DM, then first DM unlock via password and PRF both match and recover initial owner address', async () => {
+    const aesKey = await prfSecretToAesKey(PRF_SECRET)
+
+    // Initial onboarding state (unmigrated: dmBlob=null, dmPrfBlob=null)
+    const initialBlobJson = JSON.stringify(
+      await encryptBackupBlob(ORIGINAL_DM_SEED, VAULT_PASSWORD, ORIGINAL_ADDR),
+    )
+    const initialPrfBlobJson = JSON.stringify(
+      await encryptBackupBlobWithKey(ORIGINAL_DM_SEED, aesKey, ORIGINAL_ADDR),
+    )
+
+    // User rotates recovery key BEFORE ever opening DM.
+    // Atomic PUT /api/wallet/blob state transition:
+    //   blob      -> new rotated key
+    //   dmBlob    -> preserved initial blob
+    //   dmPrfBlob -> preserved initial prfBlob
+    const rotatedBlobJson = JSON.stringify(
+      await encryptBackupBlob(ROTATED_FALLBACK_KEY, VAULT_PASSWORD, ROTATED_ADDR),
+    )
+    const postRotationPayload: WalletBlobRetrievePayload = {
+      blob: rotatedBlobJson,
+      prfBlob: initialPrfBlobJson,
+      dmBlob: initialBlobJson,
+      dmPrfBlob: initialPrfBlobJson,
+    }
+
+    // 1. First DM open via password path
+    const selectedPw = selectDmPasswordBlob(postRotationPayload)
+    expect(selectedPw).not.toBeNull()
+    expect(selectedPw!.usedLegacyBlob).toBe(false)
+    const pwSeed = await decryptBackupBlob(selectedPw!.blob, VAULT_PASSWORD)
+    clearKeyCache(TOKEN_ID)
+    const pwDerived = await deriveFromSeed(pwSeed, TOKEN_ID, USERNAME)
+
+    // 2. First DM open via PRF path
+    const selectedPrf = selectDmPrfBlob(postRotationPayload)
+    expect(selectedPrf).not.toBeNull()
+    const prfSeed = await decryptBackupBlobWithKey(selectedPrf!, aesKey)
+    clearKeyCache(TOKEN_ID)
+    const prfDerived = await deriveFromSeed(prfSeed, TOKEN_ID, USERNAME)
+
+    // Both unlock paths produce the exact same DM public key
+    expect(pwDerived.publicKeyHex).toBe(prfDerived.publicKeyHex)
+    expect(Array.from(pwDerived.privateKey)).toEqual(Array.from(prfDerived.privateKey))
+
+    // 3. Initial DM registration (/api/auth/verify-dm equivalent):
+    //    rawSignature recovers the ORIGINAL SmartEOA owner address, NOT the rotated key address
+    expect(pwDerived.rawSignature).toBeTruthy()
+    expect(pwDerived.sigMessage).toBeTruthy()
+    const recoveredAddr = await recoverMessageAddress({
+      message: pwDerived.sigMessage!,
+      signature: pwDerived.rawSignature! as `0x${string}`,
+    })
+    expect(recoveredAddr.toLowerCase()).toBe(ORIGINAL_ADDR.toLowerCase())
+    expect(recoveredAddr.toLowerCase()).not.toBe(ROTATED_ADDR.toLowerCase())
+  }, 30_000)
+
+  it('tryReencryptDmBlobForRotation: re-encrypts DM seed under newPassword via currentPassword or prfSecret, and preserves old password non-blockingly on failure/mismatch', async () => {
+    const NEW_PASSWORD = 'BrandNewVaultPassword!2026'
+    const aesKey = await prfSecretToAesKey(PRF_SECRET)
+    const originalDmKeyPair = await deriveFromSeed(ORIGINAL_DM_SEED, TOKEN_ID, USERNAME)
+    clearKeyCache(TOKEN_ID)
+
+    const existingBlobs: WalletBlobRetrievePayload = {
+      blob: JSON.stringify(await encryptBackupBlob(ORIGINAL_DM_SEED, VAULT_PASSWORD, ORIGINAL_ADDR)),
+      prfBlob: JSON.stringify(await encryptBackupBlobWithKey(ORIGINAL_DM_SEED, aesKey, ORIGINAL_ADDR)),
+      dmBlob: null,
+      dmPrfBlob: null,
+    }
+
+    // 1. Re-encrypt using currentPassword
+    const pwReencrypt = await tryReencryptDmBlobForRotation({
+      existingBlobs,
+      newPassword: NEW_PASSWORD,
+      ownerAddress: ORIGINAL_ADDR,
+      tokenId: TOKEN_ID,
+      username: USERNAME,
+      currentPassword: VAULT_PASSWORD,
+      fetchServerDmPublicKey: async () => originalDmKeyPair.publicKeyHex,
+    })
+    expect(pwReencrypt.status).toBe('reencrypted')
+    expect(pwReencrypt.dmBlob).toBeTruthy()
+    const decryptedNew = await decryptBackupBlob(JSON.parse(pwReencrypt.dmBlob!), NEW_PASSWORD)
+    clearKeyCache(TOKEN_ID)
+    const derivedAfterReencrypt = await deriveFromSeed(decryptedNew, TOKEN_ID, USERNAME)
+    expect(derivedAfterReencrypt.publicKeyHex).toBe(originalDmKeyPair.publicKeyHex)
+
+    // 2. Re-encrypt using prfSecret even without currentPassword
+    const prfReencrypt = await tryReencryptDmBlobForRotation({
+      existingBlobs,
+      newPassword: NEW_PASSWORD,
+      ownerAddress: ORIGINAL_ADDR,
+      tokenId: TOKEN_ID,
+      username: USERNAME,
+      prfSecret: PRF_SECRET,
+      fetchServerDmPublicKey: async () => originalDmKeyPair.publicKeyHex,
+    })
+    expect(prfReencrypt.status).toBe('reencrypted')
+
+    // 3. Wrong currentPassword (no PRF) -> non-blocking fallback preserving old password
+    const wrongPwRes = await tryReencryptDmBlobForRotation({
+      existingBlobs,
+      newPassword: NEW_PASSWORD,
+      ownerAddress: ORIGINAL_ADDR,
+      tokenId: TOKEN_ID,
+      username: USERNAME,
+      currentPassword: 'WrongPassword!123',
+      fetchServerDmPublicKey: async () => originalDmKeyPair.publicKeyHex,
+    })
+    expect(wrongPwRes.status).toBe('preserved_old_password')
+    expect(wrongPwRes.dmBlob).toBeUndefined()
+
+    // 4. Server public-key mismatch -> refuses destructive re-encrypt
+    const mismatchRes = await tryReencryptDmBlobForRotation({
+      existingBlobs,
+      newPassword: NEW_PASSWORD,
+      ownerAddress: ORIGINAL_ADDR,
+      tokenId: TOKEN_ID,
+      username: USERNAME,
+      currentPassword: VAULT_PASSWORD,
+      fetchServerDmPublicKey: async () => '0x' + 'ff'.repeat(32),
+    })
+    expect(mismatchRes.status).toBe('preserved_old_password')
+    expect(mismatchRes.dmBlob).toBeUndefined()
+  }, 30_000)
 })
