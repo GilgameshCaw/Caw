@@ -1,12 +1,17 @@
 import { expect } from 'chai'
+import { keccak256 } from 'ethers'
 import {
   rebuildSubmitterView,
   resolveReplicationChainMeta,
   resolveChallengeGasLimit,
   resolveArchiveEventFilter,
   reconcileUncertainRelayTx,
+  sendRelayChallengeWithPrecomputedHash,
 } from '../../../src/services/ValidatorService/index'
-import { releaseChallengeLock } from '../../../src/utils/challengeLock'
+import {
+  releaseChallengeLock,
+  tryClaimChallengeLockWithState,
+} from '../../../src/utils/challengeLock'
 import { packActions, bytesToHex } from '../../../src/utils/packActions'
 import { foldCheckpointHashes } from '../../../src/utils/foldCheckpointHashes'
 import { buildCheckpointMerkleTree } from '../../../src/utils/checkpointMerkle'
@@ -305,6 +310,7 @@ describe('ValidatorService slashing monitor fixes', () => {
       submissionId: 55,
       holder: '0xholder',
       releaseLock: mockRelease,
+      cacheBypassDelayMs: 0,
     })
     expect(confirmed.outcome).to.equal('confirmed_success')
     expect(calls[1]).to.deep.equal({ outcome: 'success', txHash: '0xconfirmed_tx', preserveExpiry: undefined })
@@ -316,6 +322,7 @@ describe('ValidatorService slashing monitor fixes', () => {
       submissionId: 55,
       holder: '0xholder',
       releaseLock: mockRelease,
+      cacheBypassDelayMs: 0,
     })
     expect(reverted.outcome).to.equal('reverted_released')
     expect(calls[2]).to.deep.equal({ outcome: 'error', txHash: '0xreverted_tx', preserveExpiry: undefined })
@@ -327,6 +334,7 @@ describe('ValidatorService slashing monitor fixes', () => {
       submissionId: 55,
       holder: '0xholder',
       releaseLock: mockRelease,
+      cacheBypassDelayMs: 0,
     })
     expect(pending.outcome).to.equal('pending_preserved')
     expect(calls[3]).to.deep.equal({ outcome: 'error', txHash: '0xpending_tx', preserveExpiry: true })
@@ -337,8 +345,224 @@ describe('ValidatorService slashing monitor fixes', () => {
       submissionId: 55,
       holder: '0xholder',
       releaseLock: mockRelease,
+      cacheBypassDelayMs: 0,
     })
     expect(rpcErr.outcome).to.equal('pending_preserved')
     expect(calls[4]).to.deep.equal({ outcome: 'error', txHash: '0xunknown_tx', preserveExpiry: true })
+  })
+
+  it('waits cacheBypassDelayMs before querying getTransactionReceipt to bypass ethers v6 250ms cache (602-R02-F01)', async () => {
+    const start = Date.now()
+    let queriedAt = 0
+    const mockRelease: any = async () => true
+
+    const res = await reconcileUncertainRelayTx({
+      provider: {
+        getTransactionReceipt: async () => {
+          queriedAt = Date.now()
+          return { status: 1 }
+        },
+      },
+      sentTxHash: '0xdelayed_confirmed_tx',
+      submissionId: 77,
+      holder: '0xholder',
+      releaseLock: mockRelease,
+      cacheBypassDelayMs: 30,
+    })
+
+    expect(res.outcome).to.equal('confirmed_success')
+    expect(res.dbUpdated).to.equal(true)
+    expect(queriedAt - start).to.be.at.least(20)
+  })
+
+  it('precomputes keccak256(signedTx) before broadcastTransaction so lost broadcast responses reconcile as confirmed_success, while pre-sign errors release immediately (602-R01B-F01 Part A)', async () => {
+    const fakeSignedTx = '0x02f8650180843b9aca00843b9aca008252089411111111111111111111111111111111111111118080c080a0' + 'aa'.repeat(32) + 'a0' + 'bb'.repeat(32)
+    const expectedHash = keccak256(fakeSignedTx)
+    const releaseCalls: Array<{ outcome: string; txHash?: string }> = []
+    const mockRelease: any = async (
+      _k: string,
+      _s: any,
+      _c: any,
+      outcome: string,
+      txHash?: string,
+    ) => {
+      releaseCalls.push({ outcome, txHash })
+      return true
+    }
+
+    // (1) signTransaction succeeds, broadcastTransaction drops HTTP response -> sentTxHash is preserved
+    let sentTxHash: string | undefined
+    const relayFn: any = async () => { throw new Error('should not use fallback') }
+    relayFn.populateTransaction = async () => ({ to: '0xRelay', data: '0x1234' })
+
+    let broadcastErr: any = null
+    try {
+      await sendRelayChallengeWithPrecomputedHash({
+        relayContract: { relayChallengeBatch: relayFn },
+        signer: {
+          populateTransaction: async (req) => ({ ...req, nonce: 1 }),
+          signTransaction: async () => fakeSignedTx,
+        },
+        provider: {
+          broadcastTransaction: async () => { throw new Error('socket hang up') },
+        },
+        destEid: 40231,
+        submissionId: 88,
+        networkId: 1,
+        checkpointIds: [2],
+        overrides: { value: 1000n, gasLimit: 260_000n },
+        onTxHashComputed: (h) => { sentTxHash = h },
+      })
+    } catch (e) {
+      broadcastErr = e
+    }
+
+    expect(broadcastErr).to.be.an('error')
+    expect(sentTxHash).to.equal(expectedHash)
+
+    const reconciled = await reconcileUncertainRelayTx({
+      provider: { getTransactionReceipt: async (h) => (h === expectedHash ? { status: 1 } : null) },
+      sentTxHash,
+      submissionId: 88,
+      holder: '0xholder',
+      releaseLock: mockRelease,
+      cacheBypassDelayMs: 0,
+    })
+    expect(reconciled.outcome).to.equal('confirmed_success')
+    expect(releaseCalls[0]).to.deep.equal({ outcome: 'success', txHash: expectedHash })
+
+    // (2) signTransaction throws before broadcast -> sentTxHash stays undefined -> immediate error_released
+    let preSignHash: string | undefined
+    let signErr: any = null
+    try {
+      await sendRelayChallengeWithPrecomputedHash({
+        relayContract: { relayChallengeBatch: relayFn },
+        signer: {
+          populateTransaction: async (req) => req,
+          signTransaction: async () => { throw new Error('KMS signing failed') },
+        },
+        provider: {
+          broadcastTransaction: async () => { throw new Error('must not be called') },
+        },
+        destEid: 40231,
+        submissionId: 88,
+        networkId: 1,
+        checkpointIds: [2],
+        overrides: { value: 1000n, gasLimit: 260_000n },
+        onTxHashComputed: (h) => { preSignHash = h },
+      })
+    } catch (e) {
+      signErr = e
+    }
+
+    expect(signErr).to.be.an('error')
+    expect(preSignHash).to.equal(undefined)
+
+    const preSignReconciled = await reconcileUncertainRelayTx({
+      provider: { getTransactionReceipt: async () => null },
+      sentTxHash: preSignHash,
+      submissionId: 88,
+      holder: '0xholder',
+      releaseLock: mockRelease,
+      cacheBypassDelayMs: 0,
+    })
+    expect(preSignReconciled.outcome).to.equal('error_released')
+    expect(releaseCalls[1]).to.deep.equal({ outcome: 'error', txHash: undefined })
+  })
+
+  it('returns previousTxHash on expired lock takeover and reconciles confirmed, mempool-pending, and dropped txs (602-R01B-F01 Part B)', async () => {
+    const expiredRow = {
+      expiresAt: new Date(Date.now() - 60_000),
+      txHash: '0xprev_expired_tx',
+    }
+    const mockDb = {
+      challengeLock: {
+        create: async () => {
+          const err: any = new Error('Unique constraint')
+          err.code = 'P2002'
+          throw err
+        },
+        findUnique: async () => expiredRow,
+        updateMany: async () => ({ count: 1 }),
+      },
+    }
+
+    const claim = await tryClaimChallengeLockWithState(
+      'relayBatch',
+      99,
+      0,
+      '0xnew_holder',
+      600_000,
+      mockDb as any,
+    )
+    expect(claim).to.deep.equal({ claimed: true, previousTxHash: '0xprev_expired_tx' })
+
+    const mockRelease: any = async () => true
+
+    // (1) status=1 -> confirmed_success
+    const confirmed = await reconcileUncertainRelayTx({
+      provider: {
+        getTransactionReceipt: async () => ({ status: 1 }),
+        getTransaction: async () => null,
+      },
+      sentTxHash: claim.previousTxHash!,
+      submissionId: 99,
+      holder: '0xnew_holder',
+      releaseLock: mockRelease,
+      checkExpiredLock: true,
+      cacheBypassDelayMs: 0,
+    })
+    expect(confirmed.outcome).to.equal('confirmed_success')
+
+    // (2) receipt=null + getTransaction non-null (still in mempool) -> pending_preserved
+    const inMempool = await reconcileUncertainRelayTx({
+      provider: {
+        getTransactionReceipt: async () => null,
+        getTransaction: async () => ({ hash: claim.previousTxHash }),
+      },
+      sentTxHash: claim.previousTxHash!,
+      submissionId: 99,
+      holder: '0xnew_holder',
+      releaseLock: mockRelease,
+      checkExpiredLock: true,
+      cacheBypassDelayMs: 0,
+    })
+    expect(inMempool.outcome).to.equal('pending_preserved')
+
+    // (3) receipt=null + getTransaction=null (dropped / never reached) -> dropped_can_retry
+    const dropped = await reconcileUncertainRelayTx({
+      provider: {
+        getTransactionReceipt: async () => null,
+        getTransaction: async () => null,
+      },
+      sentTxHash: claim.previousTxHash!,
+      submissionId: 99,
+      holder: '0xnew_holder',
+      releaseLock: mockRelease,
+      checkExpiredLock: true,
+      cacheBypassDelayMs: 0,
+    })
+    expect(dropped.outcome).to.equal('dropped_can_retry')
+  })
+
+  it('returns true on releaseChallengeLock DB success and false on DB error', async () => {
+    const okDb = {
+      challengeLock: {
+        updateMany: async () => ({ count: 1 }),
+        update: async () => ({}),
+      },
+    }
+    const failDb = {
+      challengeLock: {
+        updateMany: async () => { throw new Error('DB connection lost') },
+        update: async () => { throw new Error('DB connection lost') },
+      },
+    }
+
+    const ok = await releaseChallengeLock('relayBatch', 101, 0, 'success', '0xtx', '0xholder', okDb as any)
+    expect(ok).to.equal(true)
+
+    const failed = await releaseChallengeLock('relayBatch', 101, 0, 'error', undefined, '0xholder', failDb as any)
+    expect(failed).to.equal(false)
   })
 })

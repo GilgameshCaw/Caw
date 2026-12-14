@@ -20,28 +20,34 @@ function lockKey(kind: string, submissionId: bigint | number, checkpointId: bigi
   return `${kind}:${submissionId}:${checkpointId}`
 }
 
+export interface ClaimChallengeLockResult {
+  claimed: boolean
+  previousTxHash?: string | null
+}
+
 /**
- * Try to claim a lock. Returns true if this caller now holds it, false if
- * another caller already holds a non-expired lock.
+ * Try to claim a lock and return whether an expired lock's previous txHash was
+ * present before takeover.
  *
  * The expired-lock takeover path uses `updateMany` with a `where` that
  * includes the old expiry — this makes the takeover atomic (two nodes
  * racing each other will collide on the key, and the second writer's
  * `where` will fail once the first has bumped `claimedAt`).
  */
-export async function tryClaimChallengeLock(
+export async function tryClaimChallengeLockWithState(
   kind: string,
   submissionId: bigint | number,
   checkpointId: bigint | number,
   holder: string,
   ttlMs: number = DEFAULT_TTL_MS,
-): Promise<boolean> {
+  db: Pick<typeof prisma, 'challengeLock'> = prisma,
+): Promise<ClaimChallengeLockResult> {
   const key = lockKey(kind, submissionId, checkpointId)
   const now = new Date()
   const expiresAt = new Date(now.getTime() + ttlMs)
 
   try {
-    await prisma.challengeLock.create({
+    await db.challengeLock.create({
       data: {
         key, kind,
         submissionId: BigInt(submissionId),
@@ -51,21 +57,45 @@ export async function tryClaimChallengeLock(
         expiresAt,
       },
     })
-    return true
+    return { claimed: true, previousTxHash: null }
   } catch (err: any) {
     // P2002 = Unique constraint violation — someone else has the key.
     // Check whether it's stale; if so, try to take it over.
     if (err?.code !== 'P2002') throw err
   }
 
+  const existing = await db.challengeLock.findUnique({
+    where: { key },
+    select: { expiresAt: true, txHash: true },
+  })
+  const previousTxHash = existing && existing.expiresAt < now ? existing.txHash : null
+
   // Expired takeover: only succeeds if the current holder's expiresAt is in
   // the past. The `where` condition ensures this is atomic vs another node
   // taking it at the same time.
-  const taken = await prisma.challengeLock.updateMany({
+  const taken = await db.challengeLock.updateMany({
     where: { key, expiresAt: { lt: now } },
     data: { holder, claimedAt: now, expiresAt, outcome: null, txHash: null },
   })
-  return taken.count === 1
+  if (taken.count === 1) {
+    return { claimed: true, previousTxHash }
+  }
+  return { claimed: false }
+}
+
+/**
+ * Try to claim a lock. Returns true if this caller now holds it, false if
+ * another caller already holds a non-expired lock.
+ */
+export async function tryClaimChallengeLock(
+  kind: string,
+  submissionId: bigint | number,
+  checkpointId: bigint | number,
+  holder: string,
+  ttlMs: number = DEFAULT_TTL_MS,
+): Promise<boolean> {
+  const { claimed } = await tryClaimChallengeLockWithState(kind, submissionId, checkpointId, holder, ttlMs)
+  return claimed
 }
 
 /**
@@ -85,7 +115,7 @@ export async function releaseChallengeLock(
   holder?: string,
   db: Pick<typeof prisma, 'challengeLock'> = prisma,
   options?: { preserveExpiry?: boolean },
-): Promise<void> {
+): Promise<boolean> {
   const key = lockKey(kind, submissionId, checkpointId)
   try {
     const data: { outcome: 'success' | 'error'; txHash: string | null; expiresAt?: Date } = {
@@ -106,7 +136,11 @@ export async function releaseChallengeLock(
         data,
       })
     }
-  } catch { /* lock was cleaned up or never existed — ignore */ }
+    return true
+  } catch (err: any) {
+    console.warn(`[ChallengeLock] Failed to release lock ${key} (outcome=${outcome}):`, err?.message || err)
+    return false
+  }
 }
 
 /** Look up whether a lock exists and is still valid. */
