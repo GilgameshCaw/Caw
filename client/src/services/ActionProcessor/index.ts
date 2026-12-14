@@ -83,7 +83,24 @@ export const actionProcessorService: Service = {
         if (verifyTimer) clearTimeout(verifyTimer)
         verifyTimer = setTimeout(() => {
           verifyTimer = null
-          if (!stopRequested) runVerifyMultiplier().catch(() => {})
+          if (stopRequested) return
+          // Run the check on the processing chain, never beside it: a timer
+          // that fires while a catch-up chunk is still being applied would
+          // compare a mid-block running state against the chain's
+          // block-final value and report a false DIVERGENCE. Skip it while
+          // stored rows are still waiting; the catch-up that applies them
+          // schedules the check again once it has drained.
+          processChain = processChain.then(async () => {
+            if (stopRequested) return
+            const waiting = await prisma.rawEvent.findFirst({
+              where: { id: { gt: lastId }, contractAddress: { in: LIVE_CONTRACTS } },
+              select: { id: true },
+            })
+            if (waiting) return
+            await runVerifyMultiplier()
+          }).catch(err => {
+            console.error('[ActionProcessor] Verify pass error:', err)
+          })
         }, VERIFY_DEBOUNCE_MS)
       }
 
@@ -99,35 +116,56 @@ export const actionProcessorService: Service = {
       if (CAW_ACTIONS_ERC1271_ADDRESS) LIVE_CONTRACTS.push(CAW_ACTIONS_ERC1271_ADDRESS as string)
       const LIVE_CHUNK = 1000
       const catchUpLive = async () => {
-        while (!stopRequested) {
-          const rows = await prisma.rawEvent.findMany({
-            where: { id: { gt: lastId }, contractAddress: { in: LIVE_CONTRACTS } },
-            orderBy: { id: 'asc' },
-            take: LIVE_CHUNK,
-          })
-          if (rows.length === 0) return
-          for (const raw of rows) {
-            if (stopRequested) return
-            try {
-              // Defer the multiplier check to the debounced boundary, not per-event.
-              await handleRawEvent(raw, /* skipVerify */ true)
-            } catch (err) {
-              if (err instanceof StaleTokenError) {
-                console.warn(`[ActionProcessor] Skipping stale event ${raw.id}: ${(err as Error).message}`)
-              } else {
-                console.error(`[ActionProcessor] Failed to process event ${raw.id} (queued for retry):`, err)
-                await noteFailedEvent(raw.id, err)
+        let applied = false
+        try {
+          while (!stopRequested) {
+            const rows = await prisma.rawEvent.findMany({
+              where: { id: { gt: lastId }, contractAddress: { in: LIVE_CONTRACTS } },
+              orderBy: { id: 'asc' },
+              take: LIVE_CHUNK,
+            })
+            if (rows.length === 0) return
+            for (const raw of rows) {
+              if (stopRequested) return
+              try {
+                // Defer the multiplier check until the catch-up has drained
+                // (see scheduleVerify), not per event or per chunk: a chunk
+                // boundary can fall in the middle of a block.
+                await handleRawEvent(raw, /* skipVerify */ true)
+              } catch (err) {
+                if (err instanceof StaleTokenError) {
+                  console.warn(`[ActionProcessor] Skipping stale event ${raw.id}: ${(err as Error).message}`)
+                } else {
+                  console.error(`[ActionProcessor] Failed to process event ${raw.id} (queued for retry):`, err)
+                  if (!(await noteFailedEvent(raw.id, err))) {
+                    // Not durably registered: keep lastId before this row so
+                    // the next pass (next message or the 60s timer) retries it.
+                    console.error(`[ActionProcessor] Could not register event ${raw.id} for retry; holding the live cursor at ${lastId}`)
+                    return
+                  }
+                }
               }
+              lastId = raw.id
+              applied = true
+              ctx.heartbeat('listen')
             }
-            lastId = raw.id
-            ctx.heartbeat('listen')
+            if (rows.length < LIVE_CHUNK) return
           }
-          scheduleVerify()
-          if (rows.length < LIVE_CHUNK) return
+        } finally {
+          if (applied) scheduleVerify()
         }
       }
+      // Coalesce wake-ups: one queued catch-up already reads every row stored
+      // after lastId, so a burst of messages (or duplicate publishes) must not
+      // queue one empty query each. The flag is cleared when the queued pass
+      // starts, so a message that arrives while it runs still queues exactly
+      // one more pass for rows stored after its query.
+      let catchUpQueued = false
       const enqueueCatchUp = () => {
+        if (catchUpQueued) return
+        catchUpQueued = true
         processChain = processChain.then(async () => {
+          catchUpQueued = false
           if (!stopRequested) await catchUpLive()
         }).catch(err => {
           // A rejection here would poison the chain tail for all subsequent
@@ -151,7 +189,8 @@ export const actionProcessorService: Service = {
         // Page through the backlog in chunks so restart after a large gap doesn't
         // load everything into memory at once. At 1M raw events this would OOM.
         const BACKLOG_CHUNK = 1000
-        while (!stopRequested) {
+        let holdBacklog = false
+        while (!stopRequested && !holdBacklog) {
           const backlog = await prisma.rawEvent.findMany({
             where: {
               id: { gt: lastId },
@@ -166,13 +205,17 @@ export const actionProcessorService: Service = {
             const raw = backlog[i]
             if (stopRequested) break
             // Only verify the reward multiplier at a block boundary: when the
-            // next event in the backlog belongs to a different block (or this is
-            // the last event in the chunk). Verifying mid-block reads a chain
-            // value that already reflects later same-block events our running
-            // state hasn't applied yet → false-positive DIVERGENCE. (zinsanjp,
-            // cross-node confirmed.)
+            // next event in the backlog belongs to a different block. Verifying
+            // mid-block reads a chain value that already reflects later
+            // same-block events our running state hasn't applied yet →
+            // false-positive DIVERGENCE. (zinsanjp, cross-node confirmed.)
+            // The last row of a FULL chunk is not a boundary: the block can
+            // continue in the next chunk, so leave the check to the next
+            // boundary (or to the catch-up's drained check after the backlog).
             const next = backlog[i + 1]
-            const atBlockBoundary = !next || next.blockNumber !== raw.blockNumber
+            const atBlockBoundary = next
+              ? next.blockNumber !== raw.blockNumber
+              : backlog.length < BACKLOG_CHUNK
             try {
               await handleRawEvent(raw, /* skipVerify */ !atBlockBoundary)
               lastId = raw.id
@@ -187,7 +230,14 @@ export const actionProcessorService: Service = {
                 // bring it back with backoff. Nothing halts, nothing is
                 // silently dropped.
                 console.error(`[ActionProcessor] Failed to process backlog event ${raw.id} (queued for retry):`, err)
-                await noteFailedEvent(raw.id, err)
+                if (!(await noteFailedEvent(raw.id, err))) {
+                  // Not durably registered: stop the backlog with lastId
+                  // still before this row. The live catch-up that runs after
+                  // the backlog resumes from here and retries it.
+                  console.error(`[ActionProcessor] Could not register backlog event ${raw.id} for retry; holding the cursor at ${lastId}`)
+                  holdBacklog = true
+                  break
+                }
                 lastId = raw.id
               }
             }
@@ -195,7 +245,7 @@ export const actionProcessorService: Service = {
           }
           // Defensive: lastId always advances above, but keep the guard so a
           // future edit can't turn this into a tight re-fetch loop.
-          if (lastId === startOfChunk) {
+          if (!holdBacklog && lastId === startOfChunk) {
             console.warn('[ActionProcessor] Backlog stuck — no events processed in chunk, bailing out')
             break
           }
@@ -275,31 +325,51 @@ let retryTimer: NodeJS.Timeout | null = null
 type FailedEventEntry = { attempts: number; nextRetryAt: number; lastError: string; firstFailedAt: number }
 type FailedEventRegistry = Record<string, FailedEventEntry>
 
+async function readFailedEvents(): Promise<FailedEventRegistry> {
+  const row = await prisma.chainData.findUnique({ where: { key: FAILED_EVENTS_KEY } })
+  const v = row?.value
+  return v && typeof v === 'object' && !Array.isArray(v) ? (v as FailedEventRegistry) : {}
+}
+
 async function loadFailedEvents(): Promise<FailedEventRegistry> {
   try {
-    const row = await prisma.chainData.findUnique({ where: { key: FAILED_EVENTS_KEY } })
-    const v = row?.value
-    return v && typeof v === 'object' && !Array.isArray(v) ? (v as FailedEventRegistry) : {}
+    return await readFailedEvents()
   } catch (err: any) {
     console.warn('[ActionProcessor] Could not load failed-event registry:', err?.message ?? err)
     return {}
   }
 }
 
-async function saveFailedEvents(reg: FailedEventRegistry): Promise<void> {
+/** Returns false when the registry could not be written. */
+async function saveFailedEvents(reg: FailedEventRegistry): Promise<boolean> {
   try {
     await prisma.chainData.upsert({
       where: { key: FAILED_EVENTS_KEY },
       update: { value: reg },
       create: { key: FAILED_EVENTS_KEY, value: reg },
     })
+    return true
   } catch (err: any) {
     console.warn('[ActionProcessor] Could not save failed-event registry:', err?.message ?? err)
+    return false
   }
 }
 
-async function noteFailedEvent(rawEventId: number, err: unknown): Promise<void> {
-  const reg = await loadFailedEvents()
+/**
+ * Record a failed event in the durable retry registry. Returns true only
+ * when the entry was written. Callers must not move their cursor past the
+ * event otherwise: nothing else would ever bring it back.
+ */
+async function noteFailedEvent(rawEventId: number, err: unknown): Promise<boolean> {
+  let reg: FailedEventRegistry
+  try {
+    // Strict read: a registry we could not read must not be overwritten
+    // with a fresh one holding only this entry.
+    reg = await readFailedEvents()
+  } catch (loadErr: any) {
+    console.warn('[ActionProcessor] Could not load failed-event registry:', loadErr?.message ?? loadErr)
+    return false
+  }
   const prev = reg[String(rawEventId)]
   const attempts = (prev?.attempts ?? 0) + 1
   const delay = Math.min(RETRY_BASE_MS * 2 ** (attempts - 1), RETRY_MAX_MS)
@@ -309,7 +379,7 @@ async function noteFailedEvent(rawEventId: number, err: unknown): Promise<void> 
     lastError: String((err as any)?.message ?? err).slice(0, 300),
     firstFailedAt: prev?.firstFailedAt ?? Date.now(),
   }
-  await saveFailedEvents(reg)
+  return await saveFailedEvents(reg)
 }
 
 /** One retry pass. Returns true when at least one event was re-processed. */
