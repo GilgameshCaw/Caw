@@ -45,6 +45,7 @@ import { formatDistanceToNow } from 'date-fns'
 import MessageSearch from '~/components/MessageSearch'
 import GifPicker from '~/components/GifPicker'
 import EncryptedImage from '~/components/EncryptedImage'
+import { createSafeDownloadBlob } from '~/utils/safeMediaMime'
 import { useDmFileUpload } from '~/hooks/useDmFileUpload'
 import {
   getCachedPrivateKey,
@@ -1392,7 +1393,7 @@ const MessagesPage: React.FC = () => {
           throw new Error('Encrypted attachment URL has unexpected shape')
         }
 
-        const { sealedKey, senderTokenId, senderPublicKey, legacySharedSecret, mimeType } = encryptedMeta
+        const { sealedKey, senderTokenId, senderPublicKey, legacySharedSecret } = encryptedMeta
         const hasNewPath = !!(sealedKey && senderPublicKey && senderTokenId)
         const hasLegacyPath = !!legacySharedSecret
 
@@ -1403,7 +1404,7 @@ const MessagesPage: React.FC = () => {
           // least has the raw file; a toast would be out of scope here.
           const res = await fetch(url, { credentials: 'omit' })
           if (!res.ok) throw new Error('fetch failed')
-          const blob = await res.blob()
+          const blob = createSafeDownloadBlob(await res.arrayBuffer())
           const objectUrl = URL.createObjectURL(blob)
           const a = document.createElement('a')
           a.href = objectUrl
@@ -1429,7 +1430,7 @@ const MessagesPage: React.FC = () => {
         if (!res.ok) throw new Error('fetch failed')
         const encrypted = new Uint8Array(await res.arrayBuffer())
         const decrypted = await decryptBinary(encrypted, attachmentKey)
-        const blob = new Blob([decrypted], { type: mimeType })
+        const blob = createSafeDownloadBlob(decrypted)
         const objectUrl = URL.createObjectURL(blob)
         const a = document.createElement('a')
         a.href = objectUrl
@@ -1444,7 +1445,7 @@ const MessagesPage: React.FC = () => {
       // --- Plain (non-encrypted) download path ---
       const res = await fetch(url, { credentials: 'omit' })
       if (!res.ok) throw new Error('fetch failed')
-      const blob = await res.blob()
+      const blob = createSafeDownloadBlob(await res.arrayBuffer())
       const objectUrl = URL.createObjectURL(blob)
       const a = document.createElement('a')
       a.href = objectUrl
