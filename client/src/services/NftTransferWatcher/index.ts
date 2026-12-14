@@ -17,6 +17,7 @@ import { CAW_NAMES_ADDRESS } from '../../abi/addresses'
 import { findOrCreateUser, StaleTokenError } from '../UserService'
 import { pruneTokenIdFromAllSessions } from '../../api/sessionStore'
 import dmWebSocketService from '../DmService/websocket'
+import { processTransferEventsBatch } from './transferProcessor'
 
 const Config = z.object({
   l1RpcUrl:            z.string().optional(),
@@ -45,6 +46,7 @@ type Config = z.infer<typeof Config>
 const TRANSFER_ABI = [
   'event Transfer(address indexed from, address indexed to, uint256 indexed tokenId)',
   'function nextId() view returns (uint32)',
+  'function ownerOf(uint256 tokenId) view returns (address)',
 ]
 
 // Throttle the historical backfill so we don't blast the L1 RPC. Each
@@ -83,52 +85,6 @@ const checkpointKey = (chainId: number, contract: string) =>
  * Burned tokens (ownerOf reverts) are caught by findOrCreateUser as
  * StaleTokenError; we log + skip them.
  */
-/**
- * Reconcile tentative DmIdentity rows for a tokenId after its on-chain
- * owner address is now known.
- *
- * When an identity-relay arrives while the local User row is absent
- * (indexer lag), the relay receiver writes the relayed walletAddress into
- * DmIdentity.relayedWalletAddress and marks the row tentative. Once
- * NftTransferWatcher writes User.address from a real Transfer event, this
- * function checks whether the recorded relayedWalletAddress matches the
- * now-authoritative address. Mismatches tombstone the row (revoked=true)
- * so future message-encrypt calls don't use a potentially-forged public key.
- *
- * Non-fatal: failures log but do not surface to the caller.
- *
- * Audit: 2026-05-22 DM-2
- */
-async function reconcileDmIdentity(tokenId: number, canonicalAddress: string): Promise<void> {
-  try {
-    const identity = await prisma.dmIdentity.findUnique({
-      where: { userId: tokenId },
-      select: { relayedWalletAddress: true, revoked: true },
-    })
-    if (!identity || identity.revoked) return
-    if (!identity.relayedWalletAddress) return // canonical local registration — no reconcile needed
-
-    if (identity.relayedWalletAddress.toLowerCase() !== canonicalAddress.toLowerCase()) {
-      await prisma.dmIdentity.update({
-        where: { userId: tokenId },
-        data: { revoked: true },
-      })
-      console.warn(
-        `[NftTransferWatcher] DmIdentity reconcile: tokenId=${tokenId} REVOKED` +
-        ` — relayed wallet ${identity.relayedWalletAddress} ≠ on-chain ${canonicalAddress}`,
-      )
-    } else {
-      // Addresses match: clear the tentative flag so future re-reconciles are no-ops.
-      await prisma.dmIdentity.update({
-        where: { userId: tokenId },
-        data: { relayedWalletAddress: null },
-      })
-    }
-  } catch (err: any) {
-    console.warn(`[NftTransferWatcher] DmIdentity reconcile failed for tokenId=${tokenId}:`, err?.message)
-  }
-}
-
 // Re-entrancy guard. A backfill can take tens of seconds on a large
 // gap (per-token ownerOf + usernameById RPC calls, throttled). If the
 // 1-hour timer ticks before the previous backfill finishes we used to
@@ -340,97 +296,17 @@ export const nftTransferWatcherService: Service = {
               console.log(`[NftTransferWatcher] Processing ${events.length} Transfer event(s) in blocks ${fromBlock}..${toBlock}`)
             }
 
-            let anyFailed = false
-            for (const ev of events) {
-              const args = (ev as ethers.EventLog).args
-              if (!args) continue
-              const fromAddr = (args[0] as string).toLowerCase()
-              const toAddr = (args[1] as string).toLowerCase()
-              const tokenId = Number(args[2])
-
-              // Tier 3 of the "RPC out of API request handlers" refactor:
-              // /api/users/by-token, /api/auth/verify, etc. now return 202 on
-              // a DB miss instead of falling back to RPC. That means THIS
-              // service is the authoritative path for getting fresh-mint and
-              // post-transfer User rows into the DB. If we skip rows that
-              // don't yet exist, the API loops forever on 202.
-              //
-              // For Transfer-from-zero (mint), call findOrCreateUser to read
-              // the L1 metadata (owner + username) and create the row. For
-              // a regular transfer, update the address; if the row is missing
-              // (we joined the chain late), fall back to findOrCreateUser to
-              // backfill it.
-              try {
-                const isMint = fromAddr === '0x0000000000000000000000000000000000000000'
-                const user = await prisma.user.findUnique({ where: { tokenId } })
-
-                if (!user) {
-                  if (isMint) {
-                    console.log(`[NftTransferWatcher] Mint detected — creating User row for tokenId=${tokenId} owner=${toAddr}`)
-                  } else {
-                    console.log(`[NftTransferWatcher] Transfer for unindexed tokenId=${tokenId} (joined late) — backfilling`)
-                  }
-                  try {
-                    // For fresh mints, start at onboardingStep=0 so the
-                    // operator goes through the welcome stepper. Without
-                    // this, findOrCreateUser defaults to step=5 (complete)
-                    // and the watcher races ahead of /api/users/ensure to
-                    // create the row, which then makes WelcomePage redirect
-                    // straight to /home. Late-join transfers stay at the
-                    // default — the user is established, no welcome flow.
-                    await findOrCreateUser(tokenId, isMint ? { onboardingStep: 0 } : {})
-                  } catch (err: any) {
-                    if (err instanceof StaleTokenError) {
-                      // Token doesn't exist on the L1 contract this watcher is
-                      // pointed at — old deployment, ignore.
-                      console.warn(`[NftTransferWatcher] tokenId=${tokenId} not on current L1 contract — skipping`)
-                      continue
-                    }
-                    throw err
-                  }
-                  // findOrCreateUser writes the L1 owner; if the latest event
-                  // says someone else now owns it, apply that on top.
-                  const refreshed = await prisma.user.findUnique({ where: { tokenId } })
-                  if (refreshed && refreshed.address.toLowerCase() !== toAddr) {
-                    await prisma.user.update({
-                      where: { tokenId },
-                      data: { address: toAddr },
-                    })
-                    // Reconcile any tentative DmIdentity row now that we have
-                    // a canonical address. Fire-and-forget — non-fatal.
-                    reconcileDmIdentity(tokenId, toAddr).catch(() => {})
-                    // Prune stale session authorizations: any session that
-                    // signed in as the previous owner still has this tokenId
-                    // in authorizedTokenIds and would otherwise be allowed
-                    // through token-scoped requireAuth checks. Failures
-                    // here are non-fatal — the per-route owner re-check
-                    // (where present) is the second line of defense.
-                  }
-                } else if (user.address.toLowerCase() !== toAddr) {
-                  console.log(`[NftTransferWatcher] tokenId=${tokenId} transferred: ${user.address} → ${toAddr}`)
-                  await prisma.user.update({
-                    where: { tokenId },
-                    data: { address: toAddr },
-                  })
-                  // Reconcile any tentative DmIdentity row now that address changed.
-                  reconcileDmIdentity(tokenId, toAddr).catch(() => {})
-                }
-                // Unconditional, idempotent prune: runs even when the address guard above
-                // skips the update (e.g. a previous attempt committed the address update
-                // but failed inside prune). prune is a safe no-op delete on already-pruned
-                // tokens, so re-running it on rescans is harmless.
-                try {
-                  const n = await pruneTokenIdFromAllSessions(tokenId)
-                  if (n > 0) console.log(`[NftTransferWatcher] Pruned tokenId=${tokenId} from ${n} stale session(s)`)
-                  dmWebSocketService.disconnectUser(tokenId, 'token transferred')
-                } catch (err: any) {
-                  console.warn(`[NftTransferWatcher] Session prune failed for tokenId=${tokenId}:`, err?.message)
-                }
-              } catch (err: any) {
-                anyFailed = true
-                console.warn(`[NftTransferWatcher] Failed to apply transfer for tokenId=${tokenId}:`, err?.message)
-              }
-            }
+            const { anyFailed } = await processTransferEventsBatch(events as ethers.EventLog[], {
+              findUserByTokenId: (tokenId) => prisma.user.findUnique({ where: { tokenId } }),
+              findOrCreateUser: (tokenId, opts) => findOrCreateUser(tokenId, opts),
+              isStaleTokenError: (err) => err instanceof StaleTokenError,
+              resolveCanonicalOwner: async (tokenId) => String(await contract.ownerOf(tokenId)),
+              updateUserAddress: (tokenId, address) =>
+                prisma.user.update({ where: { tokenId }, data: { address } }),
+              dmIdentity: prisma.dmIdentity,
+              pruneTokenIdFromAllSessions,
+              disconnectUser: (tokenId, reason) => dmWebSocketService.disconnectUser(tokenId, reason),
+            })
 
             if (anyFailed) {
               console.warn(`[NftTransferWatcher] Holding checkpoint at block ${fromBlock - 1} — event(s) failed to apply, will retry`)
