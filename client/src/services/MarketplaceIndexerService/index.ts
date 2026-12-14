@@ -7,6 +7,7 @@ import { Service } from '../../Service'
 import { prisma } from '../../prismaClient'
 import { CAW_NAME_MARKETPLACE_ADDRESS, CAW_NAMES_ADDRESS } from '../../abi/addresses'
 import { createNotificationWithGroup } from '../NotificationService'
+import { recordPayoutQueued, advanceCheckpointIfClean, createCheckpointHoldObserver } from './payoutCheckpoint'
 
 const Config = z.object({
   l1RpcUrl:            z.string().optional(),
@@ -101,6 +102,7 @@ export const marketplaceIndexerService: Service = {
 
       // Track last processed block
       let lastBlock = await getLastProcessedBlock()
+      const holdObserver = createCheckpointHoldObserver()
       if (lastBlock === 0) {
         // On first run, look back 10000 blocks to catch any existing listings
         const currentBlock = await provider.getBlockNumber()
@@ -795,34 +797,19 @@ export const marketplaceIndexerService: Service = {
           // Process PayoutQueued events (V2 H-15 pull-pattern)
           // Each event inserts a new pending MarketplacePayout row. The seller
           // calls withdrawPayouts() separately; we only write the fact here.
+          let payoutQueuedFailed = false
           for (const event of payoutsQueued) {
             const ev = event as ethers.EventLog
             const seller = String(ev.args[0]).toLowerCase()
             const amount = BigInt(ev.args[1].toString())
-            try {
-              // Idempotency: MarketplaceIndexer holds the checkpoint and
-              // re-scans the WHOLE 2000-block range whenever ANY handler
-              // in this poll fails (e.g. PayoutWithdrawn below) — a plain
-              // .create() duplicated this row on every retry and directly
-              // inflated a seller's pending-payout total in the UI.
-              // @@unique([queuedTxHash, seller]) makes this an upsert: one
-              // tx can queue multiple sellers (so queuedTxHash alone isn't
-              // unique), but (queuedTxHash, seller) is — a single
-              // PayoutQueued log for a given seller is one event. A retry
-              // hits the no-op `update` branch instead of duplicating.
-              await prisma.marketplacePayout.upsert({
-                where: { queuedTxHash_seller: { queuedTxHash: ev.transactionHash, seller } },
-                update: {},
-                create: {
-                  seller,
-                  amount,
-                  status: 'pending',
-                  queuedTxHash: ev.transactionHash,
-                },
-              })
-              console.log(`[MarketplaceIndexer] PayoutQueued: seller=${seller.slice(0, 10)}... amount=${amount.toString()} tx=${ev.transactionHash.slice(0, 10)}...`)
-            } catch (err: any) {
-              console.warn(`[MarketplaceIndexer] PayoutQueued upsert error:`, err.message?.slice(0, 100))
+            const res = await recordPayoutQueued({
+              seller,
+              amount,
+              queuedTxHash: ev.transactionHash,
+              blockNumber: Number(ev.blockNumber),
+            })
+            if (!res.ok) {
+              payoutQueuedFailed = true
             }
           }
 
@@ -880,15 +867,16 @@ export const marketplaceIndexerService: Service = {
             }
           }
 
-          if (payoutWithdrawnFailed) {
-            console.warn(
-              `[MarketplaceIndexer] Holding checkpoint at block ${lastBlock} (not advancing to ${toBlock}): ` +
-              `one or more PayoutWithdrawn events failed to record; blocks ${fromBlock}..${toBlock} will be retried next poll.`
-            )
-          } else {
-            lastBlock = toBlock
-            await saveLastProcessedBlock(toBlock)
-          }
+          const checkpoint = await advanceCheckpointIfClean({
+            lastBlock,
+            fromBlock,
+            toBlock,
+            payoutQueuedFailed,
+            payoutWithdrawnFailed,
+            saveCheckpoint: saveLastProcessedBlock,
+            holdObserver,
+          })
+          lastBlock = checkpoint.nextLastBlock
 
         } catch (err) {
           console.error('[MarketplaceIndexer] Poll error:', err)
