@@ -19,6 +19,11 @@ import {
   signSenderEnvelope,
   type SenderEnvelope,
 } from '~/services/DmCryptoService'
+import {
+  buildGroupParticipants,
+  resolveHistoricalSenderKey,
+  type GroupMemberKey,
+} from '~/services/dm/groupParticipants'
 import { useDmUnreadStore } from '~/store/dmUnreadStore'
 import { decryptBackupBlob, validateBackupBlobShape, decryptBackupBlobWithKey, encryptBackupBlobWithKey, validatePrfBackupBlobShape } from '~/services/identity/backupBlob'
 import { signWithPasskey } from '~/services/identity/passkey'
@@ -56,6 +61,9 @@ type UiConversation = {
   avatarUrl?: string | null
   myRole?: 'OWNER' | 'MEMBER'
   participants: UiParticipant[]
+  /** All participants including departed/removed members — used ONLY for
+   *  historical message/attachment decryption and past sender display. */
+  allParticipants?: UiParticipant[]
   lastMessageAt?: string
   lastMessagePreview?: string // decrypted preview of last message
   lastMessageSenderId?: number
@@ -289,29 +297,11 @@ export function useDmClient(tokenId?: number, username?: string) {
             }
           }
 
-          // For groups, surface ALL active participants (incl. self) so
-          // the members panel + sender-username row can resolve names
-          // without a follow-up fetch. For DMs, keep the legacy
-          // "others only" shape.
-          const visibleParticipants: UiParticipant[] = (isGroup
-            ? (conv.participants || []).filter((p: any) => p.leftAt == null)
-            : otherParticipants
-          ).map((p: any) => ({
-            userId: p.userId,
-            publicKey: p.identity?.publicKey ?? null,
-            role: (p.role as 'OWNER' | 'MEMBER') ?? 'MEMBER',
-            identity: {
-              user: {
-                username: p.identity?.user?.username || 'Unknown',
-                displayName: p.identity?.user?.displayName,
-                image: p.identity?.user?.avatarUrl ?? p.identity?.user?.image,
-                avatarUrl: p.identity?.user?.avatarUrl ?? null,
-                defaultAvatarId: p.identity?.user?.defaultAvatarId ?? null,
-                address: p.identity?.user?.address,
-                tokenId: p.userId,
-              },
-            },
-          }))
+          // For groups, separate active participants (leftAt == null) from
+          // allParticipants (including departed/removed members for historical
+          // decryption and sender display). For 1:1 DMs, keep otherParticipants.
+          const { activeParticipants: visibleParticipants, allParticipants } =
+            buildGroupParticipants(conv.participants || [], isGroup, otherParticipants)
 
           return {
             id: conv.id,
@@ -320,6 +310,7 @@ export function useDmClient(tokenId?: number, username?: string) {
             avatarUrl: isGroup ? (conv.avatarUrl || null) : null,
             myRole: conv.myRole as 'OWNER' | 'MEMBER' | undefined,
             participants: visibleParticipants,
+            allParticipants,
             lastMessageAt: conv.lastMessageAt,
             lastMessagePreview,
             lastMessageSenderId,
@@ -1103,7 +1094,10 @@ export type DmMessagesGroupContext = {
   isGroup: boolean
   /** Active members (incl. self), with publicKey. Sender uses these to
    *  fan out sealed-per-recipient ciphertext on POST /api/dm/messages. */
-  members: Array<{ userId: number; publicKey: string }>
+  members: GroupMemberKey[]
+  /** All historical + active members with publicKey — used ONLY for
+   *  decrypting stored message history and loadOlderMessages. */
+  decryptMembers?: GroupMemberKey[]
 }
 
 export function useDmMessages(
@@ -1207,7 +1201,7 @@ export function useDmMessages(
           // single conversation key for DMs.
           let key: CryptoKey | null = sharedSecret
           if (groupContext?.isGroup && privateKeyRef) {
-            const sender = groupContext.members.find(m => m.userId === msg.senderId)
+            const sender = resolveHistoricalSenderKey(groupContext, msg.senderId)
             if (sender) {
               key = await computeSharedSecretForPeer(privateKeyRef, sender.userId, sender.publicKey)
             } else {
@@ -1554,7 +1548,7 @@ export function useDmMessages(
 
         let key: CryptoKey | null = sharedSecret
         if (groupContext?.isGroup && privateKeyRef) {
-          const sender = groupContext.members.find(m => m.userId === msg.senderId)
+          const sender = resolveHistoricalSenderKey(groupContext, msg.senderId)
           key = sender ? await computeSharedSecretForPeer(privateKeyRef, sender.userId, sender.publicKey) : null
         }
 

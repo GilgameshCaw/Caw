@@ -45,6 +45,10 @@ import { formatDistanceToNow } from 'date-fns'
 import MessageSearch from '~/components/MessageSearch'
 import GifPicker from '~/components/GifPicker'
 import EncryptedImage from '~/components/EncryptedImage'
+import {
+  buildGroupContext,
+  resolveSenderParticipant,
+} from '~/services/dm/groupParticipants'
 import { useDmFileUpload } from '~/hooks/useDmFileUpload'
 import {
   getCachedPrivateKey,
@@ -296,11 +300,7 @@ const MessagesPage: React.FC = () => {
   })()
   const groupContext = useMemo(() => {
     const c = conversations.find(cv => cv.id === selectedConversationId)
-    if (!c || c.type !== 'GROUP') return undefined
-    const members = c.participants
-      .filter(p => !!p.publicKey)
-      .map(p => ({ userId: p.userId, publicKey: p.publicKey as string }))
-    return { isGroup: true, members }
+    return buildGroupContext(c)
   }, [conversations, selectedConversationId])
   const { messages, isLoadingOlder, hasMoreMessages, loadOlderMessages, sendMessage: dmSendMessage, editMessage: dmEditMessage, deleteForMe: dmDeleteForMe, deleteForEveryone: dmDeleteForEveryone, isSending, markAsRead, addIncomingMessage, peerLastReadAt, getSharedSecret, toggleReaction: dmToggleReaction, applyReactionEvent } = useDmMessages(selectedConversationId || '', currentUser?.id, selectedPeerUserId, groupContext)
   const { uploadEncryptedFile, isUploading, uploadProgress } = useDmFileUpload()
@@ -2017,8 +2017,8 @@ const MessagesPage: React.FC = () => {
                   // gets the human stub directly via lastMessagePreview.
                   && false
                 void isSystem
-                const senderUsername = isGroup
-                  ? conversation.participants.find(p => p.userId === conversation.lastMessageSenderId)?.identity.user.username
+                const senderUsername = isGroup && conversation.lastMessageSenderId != null
+                  ? resolveSenderParticipant(conversation, conversation.lastMessageSenderId)?.identity.user.username
                   : undefined
 
                 return (
@@ -2527,7 +2527,7 @@ const MessagesPage: React.FC = () => {
                                   // so we fall back to our own cached pubkey. Without this, every
                                   // image the current user sends shows "Failed to decrypt" on
                                   // their own client even though peers can read it fine.
-                                  const senderParticipant = selectedConversation?.participants.find(p => p.userId === message.senderId)
+                                  const senderParticipant = resolveSenderParticipant(selectedConversation, message.senderId)
                                   const senderPub = senderParticipant?.publicKey
                                     || (message.senderId === currentUser?.id ? getCachedPublicKeyHex() : null)
                                     || null
@@ -2971,8 +2971,9 @@ const MessagesPage: React.FC = () => {
                               const parsed = JSON.parse(msg.content)
                               if (parsed?.msgType === 'encrypted-attachment' && parsed?.url === item.url) {
                                 const sealedKey: string | undefined = parsed.sealedKeys?.[currentUser?.id ?? -1]
-                                const senderParticipant = selectedConversation?.participants.find(
-                                  p => p.userId === msg.senderId,
+                                const senderParticipant = resolveSenderParticipant(
+                                  selectedConversation,
+                                  msg.senderId,
                                 )
                                 const senderPublicKey: string | null | undefined =
                                   senderParticipant?.publicKey
