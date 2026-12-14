@@ -285,8 +285,10 @@ export function makePollLoop(opts: {
       if (lastBlock === null) {
         // Startup RPC failed and no checkpoint existed; anchor at the first
         // live head block without scanning from genesis (block 0).
-        lastBlock = current
+        // Persist checkpoint BEFORE updating in-memory lastBlock so a Redis
+        // write failure leaves lastBlock null and retries anchoring next tick.
         await saveCheckpoint(opts.redis, opts.cpKey, current)
+        lastBlock = current
         opts.heartbeat(opts.label)
         return
       }

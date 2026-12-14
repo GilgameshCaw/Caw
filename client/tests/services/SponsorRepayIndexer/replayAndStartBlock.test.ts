@@ -255,6 +255,73 @@ describe('SponsorRepayIndexer replay idempotency & startup startBlock', () => {
     }
   })
 
+  it('keeps lastBlock null when redis.set fails on initial null-anchor tick, then anchors on retry before scanning', async () => {
+    const queriedRanges: Array<[number, number]> = []
+    const savedCheckpoints: number[] = []
+    let currentHead = 60_000
+    let setCalls = 0
+    let heartbeats = 0
+    let alive = true
+
+    const loop = makePollLoop({
+      label: 'SponsorRepayIndexer:TestRedisFail',
+      provider: {
+        getBlockNumber: async () => currentHead,
+      },
+      contract: {
+        filters: {
+          SponsorRepayRegistered: () => ({}),
+        } as any,
+        queryFilter: async (_filter: any, from: any, to: any) => {
+          queriedRanges.push([Number(from), Number(to)])
+          return []
+        },
+      },
+      redis: {
+        set: async (_k: string, v: string) => {
+          setCalls++
+          if (setCalls === 1) {
+            throw new Error('Redis connection lost')
+          }
+          savedCheckpoints.push(Number(v))
+          return 'OK' as any
+        },
+      },
+      cpKey: 'test:cp:redis-fail',
+      startBlock: null,
+      maxBlocks: 10_000,
+      pollMs: 60_000,
+      heartbeat: () => { heartbeats++ },
+      processEvents: async () => {},
+      alive: () => alive,
+    })
+
+    try {
+      // Tick 1: redis.set throws -> lastBlock must stay null, no queryFilter
+      await loop.pollOnce()
+      expect(setCalls).to.equal(1)
+      expect(savedCheckpoints).to.deep.equal([])
+      expect(queriedRanges).to.deep.equal([])
+
+      // Tick 2: head advanced to 60_002, redis.set succeeds -> anchors at 60_002 without scanning
+      currentHead = 60_002
+      await loop.pollOnce()
+      expect(setCalls).to.equal(2)
+      expect(savedCheckpoints).to.deep.equal([60_002])
+      expect(queriedRanges).to.deep.equal([])
+
+      // Tick 3: head advanced to 60_005 -> now scans [60_003, 60_005]
+      currentHead = 60_005
+      await loop.pollOnce()
+      expect(queriedRanges).to.deep.equal([[60_003, 60_005]])
+      expect(savedCheckpoints).to.deep.equal([60_002, 60_005])
+      expect(heartbeats).to.be.greaterThanOrEqual(2)
+    } finally {
+      alive = false
+      loop.stop()
+    }
+  })
+
   it('recovers from P2002 race on create by re-reading and updating the concurrent L1 SponsorRepaySet row', async () => {
     const store = createInMemorySponsorRepayDb([])
     const origCreate = store.db.sponsorRepay.create
