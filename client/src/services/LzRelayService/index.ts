@@ -107,8 +107,13 @@ const DEFAULT_L2_RECEIVER = CAW_NAMES_L2_ADDRESS      // CawProfileLedger (L2)
 const SRC_EID = 40161  // Sepolia
 const DST_EID = 40245  // Base Sepolia
 
-// State file for cursor persistence across restarts
-const STATE_FILE = path.join('/tmp', 'lz-relay-state.json')
+// Default state file path for cursor + pending packet persistence across restarts
+const DEFAULT_STATE_FILE = path.join('/tmp', 'lz-relay-state.json')
+
+export function resolveStateFilePath(env: NodeJS.ProcessEnv = process.env): string {
+  const configured = env.LZ_RELAY_STATE_FILE?.trim()
+  return configured && configured.length > 0 ? configured : DEFAULT_STATE_FILE
+}
 
 // ============================================================================
 // Pathway config
@@ -143,7 +148,7 @@ const PATHWAYS: Pathway[] = [
 // Packet parsing helpers
 // ============================================================================
 
-interface ParsedPacket {
+export interface ParsedPacket {
   /** Raw 81-byte header */
   header: Uint8Array
   /** 32-byte guid */
@@ -229,27 +234,180 @@ function parsePacketBytes(encodedPacket: Uint8Array, blockNumber: number, blockT
 }
 
 // ============================================================================
-// State persistence (flat file, /tmp — restart-safe, not DB)
+// State persistence (atomic file write — cursor + pending packets)
 // ============================================================================
 
-interface RelayState {
-  lastScannedBlock: number
+export interface SerializedPacket {
+  header: string
+  guid: string
+  message: string
+  payloadHash: string
+  nonce: string
+  srcEid: number
+  sender32: string
+  dstEid: number
+  receiver32: string
+  receiverAddress: string
+  senderAddress: string
+  blockNumber: number
+  blockTimestamp: number
 }
 
-function loadState(): RelayState {
+export interface RelayState {
+  lastScannedBlock: number
+  packets?: SerializedPacket[]
+}
+
+export function getPacketMapKey(
+  packet: Pick<ParsedPacket, 'srcEid' | 'sender32' | 'receiverAddress' | 'nonce'>,
+): string {
+  return `${packet.srcEid}:${packet.sender32}:${packet.receiverAddress}:${packet.nonce}`
+}
+
+export function serializePacket(packet: ParsedPacket): SerializedPacket {
+  return {
+    header: '0x' + Buffer.from(packet.header).toString('hex'),
+    guid: '0x' + Buffer.from(packet.guid).toString('hex'),
+    message: '0x' + Buffer.from(packet.message).toString('hex'),
+    payloadHash: packet.payloadHash,
+    nonce: packet.nonce.toString(10),
+    srcEid: packet.srcEid,
+    sender32: packet.sender32,
+    dstEid: packet.dstEid,
+    receiver32: packet.receiver32,
+    receiverAddress: packet.receiverAddress,
+    senderAddress: packet.senderAddress,
+    blockNumber: packet.blockNumber,
+    blockTimestamp: packet.blockTimestamp,
+  }
+}
+
+export function deserializePacket(raw: unknown): ParsedPacket | null {
+  if (!raw || typeof raw !== 'object') return null
+  const obj = raw as Record<string, unknown>
+  if (
+    typeof obj.header !== 'string' ||
+    typeof obj.guid !== 'string' ||
+    typeof obj.message !== 'string' ||
+    typeof obj.payloadHash !== 'string' ||
+    typeof obj.nonce !== 'string' ||
+    !/^\d+$/.test(obj.nonce) ||
+    typeof obj.srcEid !== 'number' ||
+    typeof obj.sender32 !== 'string' ||
+    typeof obj.dstEid !== 'number' ||
+    typeof obj.receiver32 !== 'string' ||
+    typeof obj.receiverAddress !== 'string' ||
+    typeof obj.senderAddress !== 'string' ||
+    typeof obj.blockNumber !== 'number' ||
+    !Number.isFinite(obj.blockNumber) ||
+    typeof obj.blockTimestamp !== 'number' ||
+    !Number.isFinite(obj.blockTimestamp)
+  ) {
+    return null
+  }
   try {
-    const raw = fs.readFileSync(STATE_FILE, 'utf8')
-    return JSON.parse(raw) as RelayState
+    return {
+      header: getBytes(obj.header),
+      guid: getBytes(obj.guid),
+      message: getBytes(obj.message),
+      payloadHash: obj.payloadHash,
+      nonce: BigInt(obj.nonce),
+      srcEid: obj.srcEid,
+      sender32: obj.sender32,
+      dstEid: obj.dstEid,
+      receiver32: obj.receiver32,
+      receiverAddress: obj.receiverAddress,
+      senderAddress: obj.senderAddress,
+      blockNumber: obj.blockNumber,
+      blockTimestamp: obj.blockTimestamp,
+    }
+  } catch {
+    return null
+  }
+}
+
+export function serializePackets(packetMap: Map<string, ParsedPacket>): SerializedPacket[] {
+  return [...packetMap.values()].map(serializePacket)
+}
+
+export function computeSafeCheckpoint(
+  scannedBlock: number,
+  packetMap: Map<string, ParsedPacket>,
+): number {
+  if (packetMap.size === 0) return scannedBlock
+  let minPendingBlock = Infinity
+  for (const packet of packetMap.values()) {
+    if (packet.blockNumber < minPendingBlock) {
+      minPendingBlock = packet.blockNumber
+    }
+  }
+  if (!Number.isFinite(minPendingBlock)) return scannedBlock
+  return Math.min(scannedBlock, Math.max(0, minPendingBlock - 1))
+}
+
+export function restorePendingPackets(
+  state: RelayState,
+  pathways: Pathway[],
+  packetMap: Map<string, ParsedPacket>,
+): number {
+  if (!state.packets || state.packets.length === 0) return 0
+  let restored = 0
+  for (const rawPkt of state.packets) {
+    const pkt = deserializePacket(rawPkt)
+    if (!pkt) continue
+    if (!matchPathway(pathways, pkt)) continue
+    const mapKey = getPacketMapKey(pkt)
+    if (!packetMap.has(mapKey)) {
+      packetMap.set(mapKey, pkt)
+      restored++
+    }
+  }
+  return restored
+}
+
+export function loadState(stateFilePath: string = resolveStateFilePath()): RelayState {
+  try {
+    const raw = fs.readFileSync(stateFilePath, 'utf8')
+    const parsed = JSON.parse(raw) as Record<string, unknown>
+    const lastScannedBlock =
+      typeof parsed?.lastScannedBlock === 'number' &&
+      Number.isFinite(parsed.lastScannedBlock) &&
+      parsed.lastScannedBlock >= 0
+        ? parsed.lastScannedBlock
+        : 0
+    const packets: SerializedPacket[] = []
+    if (Array.isArray(parsed?.packets)) {
+      for (const item of parsed.packets) {
+        const valid = deserializePacket(item)
+        if (valid) packets.push(serializePacket(valid))
+      }
+    }
+    return packets.length > 0 ? { lastScannedBlock, packets } : { lastScannedBlock }
   } catch {
     return { lastScannedBlock: 0 }
   }
 }
 
-function saveState(state: RelayState): void {
+export function saveState(
+  state: RelayState,
+  stateFilePath: string = resolveStateFilePath(),
+): void {
+  const dir = path.dirname(stateFilePath)
+  const tmpPath = path.join(
+    dir,
+    `.${path.basename(stateFilePath)}.tmp.${process.pid}.${Date.now()}.${Math.random().toString(16).slice(2)}`,
+  )
   try {
-    fs.writeFileSync(STATE_FILE, JSON.stringify(state), 'utf8')
+    fs.mkdirSync(dir, { recursive: true })
+    fs.writeFileSync(tmpPath, JSON.stringify(state), 'utf8')
+    fs.renameSync(tmpPath, stateFilePath)
   } catch (err: any) {
-    console.warn(`[LzRelay] Could not save state to ${STATE_FILE}: ${err?.message}`)
+    try {
+      if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath)
+    } catch {
+      // Ignore cleanup error
+    }
+    console.warn(`[LzRelay] Could not save state to ${stateFilePath}: ${err?.message}`)
   }
 }
 
@@ -333,8 +491,22 @@ export const lzRelayService: Service = {
       const l1Endpoint = new Contract(LZ_ENDPOINT_ADDRESS, L1_ENDPOINT_ABI, l1Provider)
       const l2Endpoint = new Contract(LZ_ENDPOINT_ADDRESS, L2_ENDPOINT_ABI, l2Signer)
 
-      // Load cursor from disk, apply startup margin
-      const state = loadState()
+      // Resolve durable state file path and warn if falling back to ephemeral tmp path
+      const stateFilePath = resolveStateFilePath()
+      if (stateFilePath === DEFAULT_STATE_FILE) {
+        console.warn(
+          '[LzRelay] LZ_RELAY_STATE_FILE is not set; using default ephemeral path. ' +
+          'Configure LZ_RELAY_STATE_FILE to a persistent directory for crash/reboot durability.',
+        )
+      }
+
+      // Load cursor + pending packets from disk, apply startup margin
+      const state = loadState(stateFilePath)
+      const restored = restorePendingPackets(state, PATHWAYS, packetMap)
+      if (restored > 0) {
+        console.log(`[LzRelay] Restored ${restored} pending packet(s) from state file`)
+      }
+
       const headBlock = await l1Provider.getBlockNumber()
       let lastScannedBlock: number
 
@@ -359,93 +531,21 @@ export const lzRelayService: Service = {
             return
           }
 
-          const currentBlock = await l1Provider.getBlockNumber()
-          if (currentBlock <= lastScannedBlock) {
-            ctx.heartbeat('poll')
-            return
-          }
-
-          const fromBlock = lastScannedBlock + 1
-          const toBlock = Math.min(currentBlock, fromBlock + cfg.maxBlocksPerPoll - 1)
-
-          // Scan L1 endpoint for PacketSent events in this window
-          const logs = await scanLogsForward(
+          lastScannedBlock = await runRelayPollCycle({
             l1Provider,
-            LZ_ENDPOINT_ADDRESS,
-            [PACKET_SENT_TOPIC],
-            fromBlock,
-            toBlock,
-          )
-
-          if (logs.length > 0) {
-            console.log(`[LzRelay] Discovered ${logs.length} PacketSent log(s) from L1 block ${fromBlock}..${toBlock}`)
-          }
-
-          // Decode each log; keep only packets for our configured pathways
-          let newPackets = 0
-          for (const log of logs) {
-            // PacketSent ABI: (bytes encodedPacket, bytes options, address sendLibrary)
-            // encodedPacket is the first dynamic arg (ABI-decoded)
-            let encodedPacketHex: string
-            try {
-              const iface = l1Endpoint.interface
-              const decoded = iface.parseLog({ topics: log.topics as string[], data: log.data })
-              if (!decoded) continue
-              encodedPacketHex = decoded.args[0] as string
-            } catch (decodeErr: any) {
-              console.warn(`[LzRelay] Failed to decode PacketSent log at block ${log.blockNumber}: ${decodeErr?.message}`)
-              continue
-            }
-
-            // Fetch block timestamp for grace period calculation
-            let blockTimestamp = Math.floor(Date.now() / 1000)
-            try {
-              const block = await l1Provider.getBlock(log.blockNumber)
-              if (block) blockTimestamp = Number(block.timestamp)
-            } catch {
-              // Non-fatal — grace period will be approximate
-            }
-
-            const packetBytes = getBytes(encodedPacketHex)
-            const packet = parsePacketBytes(packetBytes, log.blockNumber, blockTimestamp)
-            if (!packet) continue
-
-            // Filter to known pathways
-            const pathway = PATHWAYS.find(p =>
-              p.senderL1 === packet.senderAddress.toLowerCase() &&
-              p.srcEid === packet.srcEid &&
-              p.dstEid === packet.dstEid,
-            )
-            if (!pathway) continue
-
-            const mapKey = `${packet.srcEid}:${packet.sender32}:${packet.receiverAddress}:${packet.nonce}`
-            if (!packetMap.has(mapKey)) {
-              packetMap.set(mapKey, packet)
-              newPackets++
-            }
-          }
-
-          if (newPackets > 0) {
-            console.log(`[LzRelay] Stored ${newPackets} new pathway-matched packet(s) (${packetMap.size} total in memory)`)
-          }
-
-          lastScannedBlock = toBlock
-          saveState({ lastScannedBlock })
-
-          // MILESTONE: commit + lzReceive logic
-
-          // Process each pathway: find next expected nonce, commit + execute in order.
-          for (const pathway of PATHWAYS) {
-            await processPathway(
-              pathway,
-              l2Provider,
-              l2Endpoint,
-              l2Signer,
-              packetMap,
-              receiveLibCache,
-              graceMs,
-            )
-          }
+            l1Endpoint,
+            l2Provider,
+            l2Endpoint,
+            l2Signer,
+            pathways: PATHWAYS,
+            packetMap,
+            receiveLibCache,
+            lastScannedBlock,
+            maxBlocksPerPoll: cfg.maxBlocksPerPoll,
+            graceMs,
+            scanLogs: scanLogsForward,
+            onStateSaved: (nextState) => saveState(nextState, stateFilePath),
+          })
 
           ctx.heartbeat('poll')
         } catch (err: any) {
@@ -483,7 +583,174 @@ export const lzRelayService: Service = {
 // Per-pathway relay logic
 // ============================================================================
 
-async function processPathway(
+export const MIN_LZ_RECEIVE_GAS_LIMIT = 500_000n
+export const MAX_LZ_RECEIVE_GAS_LIMIT = 5_000_000n
+export const FALLBACK_LZ_RECEIVE_GAS_LIMIT = 4_500_000n
+
+export async function resolveLzReceiveGasLimit(
+  l2Endpoint: Contract,
+  origin: { srcEid: number; sender: string; nonce: bigint },
+  receiver: string,
+  guidHex: string,
+  messageHex: string,
+): Promise<bigint> {
+  const estimateFn = (l2Endpoint.lzReceive as any)?.estimateGas
+  if (typeof estimateFn !== 'function') {
+    return FALLBACK_LZ_RECEIVE_GAS_LIMIT
+  }
+  const estimated = BigInt(
+    await estimateFn(origin, receiver, guidHex, messageHex, '0x'),
+  )
+  if (estimated > MAX_LZ_RECEIVE_GAS_LIMIT) {
+    throw new Error(
+      `estimated gas ${estimated} exceeds MAX_LZ_RECEIVE_GAS_LIMIT (${MAX_LZ_RECEIVE_GAS_LIMIT})`,
+    )
+  }
+  const withMargin = (estimated * 120n + 99n) / 100n
+  if (withMargin < MIN_LZ_RECEIVE_GAS_LIMIT) return MIN_LZ_RECEIVE_GAS_LIMIT
+  if (withMargin > MAX_LZ_RECEIVE_GAS_LIMIT) return MAX_LZ_RECEIVE_GAS_LIMIT
+  return withMargin
+}
+
+export function matchPathway(
+  pathways: Pathway[],
+  packet: Pick<ParsedPacket, 'senderAddress' | 'receiverAddress' | 'srcEid' | 'dstEid'>,
+): Pathway | undefined {
+  return pathways.find(p =>
+    p.senderL1.toLowerCase() === packet.senderAddress.toLowerCase() &&
+    p.receiverL2.toLowerCase() === packet.receiverAddress.toLowerCase() &&
+    p.srcEid === packet.srcEid &&
+    p.dstEid === packet.dstEid,
+  )
+}
+
+export interface RelayPollCycleDeps {
+  l1Provider: Pick<JsonRpcProvider, 'getBlockNumber' | 'getBlock'>
+  l1Endpoint: Pick<Contract, 'interface'>
+  l2Provider: JsonRpcProvider
+  l2Endpoint: Contract
+  l2Signer: any
+  pathways: Pathway[]
+  packetMap: Map<string, ParsedPacket>
+  receiveLibCache: Map<string, string>
+  lastScannedBlock: number
+  maxBlocksPerPoll: number
+  graceMs: number
+  scanLogs?: typeof scanLogsForward
+  onStateSaved?: (state: RelayState) => void
+}
+
+export async function runRelayPollCycle(deps: RelayPollCycleDeps): Promise<number> {
+  const {
+    l1Provider,
+    l1Endpoint,
+    l2Provider,
+    l2Endpoint,
+    l2Signer,
+    pathways,
+    packetMap,
+    receiveLibCache,
+    maxBlocksPerPoll,
+    graceMs,
+    scanLogs = scanLogsForward,
+    onStateSaved,
+  } = deps
+  let { lastScannedBlock } = deps
+
+  const initialPacketKeys = new Set(packetMap.keys())
+  let scannedNewBlocks = false
+
+  const currentBlock = await l1Provider.getBlockNumber()
+  if (currentBlock > lastScannedBlock) {
+    scannedNewBlocks = true
+    const fromBlock = lastScannedBlock + 1
+    const toBlock = Math.min(currentBlock, fromBlock + maxBlocksPerPoll - 1)
+
+    // Scan L1 endpoint for PacketSent events in this window
+    const logs = await scanLogs(
+      l1Provider as JsonRpcProvider,
+      LZ_ENDPOINT_ADDRESS,
+      [PACKET_SENT_TOPIC],
+      fromBlock,
+      toBlock,
+    )
+
+    if (logs.length > 0) {
+      console.log(`[LzRelay] Discovered ${logs.length} PacketSent log(s) from L1 block ${fromBlock}..${toBlock}`)
+    }
+
+    // Decode each log; keep only packets for our configured pathways
+    let newPackets = 0
+    for (const log of logs) {
+      let encodedPacketHex: string
+      try {
+        const iface = l1Endpoint.interface
+        const decoded = iface.parseLog({ topics: log.topics as string[], data: log.data })
+        if (!decoded) continue
+        encodedPacketHex = decoded.args[0] as string
+      } catch (decodeErr: any) {
+        console.warn(`[LzRelay] Failed to decode PacketSent log at block ${log.blockNumber}: ${decodeErr?.message}`)
+        continue
+      }
+
+      let blockTimestamp = Math.floor(Date.now() / 1000)
+      try {
+        const block = await l1Provider.getBlock(log.blockNumber)
+        if (block) blockTimestamp = Number(block.timestamp)
+      } catch {
+        // Non-fatal — grace period will be approximate
+      }
+
+      const packetBytes = getBytes(encodedPacketHex)
+      const packet = parsePacketBytes(packetBytes, log.blockNumber, blockTimestamp)
+      if (!packet) continue
+
+      // Filter to known pathways
+      const pathway = matchPathway(pathways, packet)
+      if (!pathway) continue
+
+      const mapKey = `${packet.srcEid}:${packet.sender32}:${packet.receiverAddress}:${packet.nonce}`
+      if (!packetMap.has(mapKey)) {
+        packetMap.set(mapKey, packet)
+        newPackets++
+      }
+    }
+
+    if (newPackets > 0) {
+      console.log(`[LzRelay] Stored ${newPackets} new pathway-matched packet(s) (${packetMap.size} total in memory)`)
+    }
+
+    lastScannedBlock = toBlock
+  }
+
+  // Process each pathway: find next expected nonce, commit + execute in order.
+  for (const pathway of pathways) {
+    await processPathway(
+      pathway,
+      l2Provider,
+      l2Endpoint,
+      l2Signer,
+      packetMap,
+      receiveLibCache,
+      graceMs,
+    )
+  }
+
+  const packetMapChanged =
+    packetMap.size !== initialPacketKeys.size ||
+    [...packetMap.keys()].some(k => !initialPacketKeys.has(k))
+
+  if (scannedNewBlocks || packetMapChanged) {
+    onStateSaved?.({
+      lastScannedBlock: computeSafeCheckpoint(lastScannedBlock, packetMap),
+      packets: serializePackets(packetMap),
+    })
+  }
+
+  return lastScannedBlock
+}
+
+export async function processPathway(
   pathway: Pathway,
   l2Provider: JsonRpcProvider,
   l2Endpoint: Contract,
@@ -516,6 +783,21 @@ async function processPathway(
   try {
     const lazy: bigint = await l2Endpoint.lazyInboundNonce(receiver, pathway.srcEid, sender32)
     nextNonce = lazy + 1n
+
+    // Prune already-delivered packets (nonce <= lazy) for this pathway so
+    // externally relayed packets cannot pin the durable watermark forever.
+    const receiverLower = receiver.toLowerCase()
+    const senderLower = sender32.toLowerCase()
+    for (const [key, pkt] of packetMap.entries()) {
+      if (
+        pkt.srcEid === pathway.srcEid &&
+        pkt.sender32.toLowerCase() === senderLower &&
+        pkt.receiverAddress.toLowerCase() === receiverLower &&
+        pkt.nonce <= lazy
+      ) {
+        packetMap.delete(key)
+      }
+    }
   } catch (err: any) {
     console.warn(`[LzRelay] ${pathway.label}: lazyInboundNonce query failed: ${err?.message} — skipping`)
     return
@@ -609,13 +891,21 @@ async function processPathway(
 
     console.log(`[LzRelay] ${pathway.label}: nonce ${nextNonce}: executing lzReceive...`)
     try {
+      const origin = { srcEid: pathway.srcEid, sender: sender32, nonce: nextNonce }
+      const gasLimit = await resolveLzReceiveGasLimit(
+        l2Endpoint,
+        origin,
+        receiver,
+        guidHex,
+        messageHex,
+      )
       const receiveTx = await l2Endpoint.lzReceive(
-        { srcEid: pathway.srcEid, sender: sender32, nonce: nextNonce },
+        origin,
         receiver,
         guidHex,
         messageHex,
         '0x', // extraData
-        { gasLimit: 500_000 },
+        { gasLimit },
       )
       const receiveReceipt = await receiveTx.wait()
       const gasUsed = receiveReceipt?.gasUsed?.toString() ?? 'unknown'
