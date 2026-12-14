@@ -84,6 +84,7 @@ export async function releaseChallengeLock(
   txHash?: string,
   holder?: string,
   db: Pick<typeof prisma, 'challengeLock'> = prisma,
+  options?: { preserveExpiry?: boolean },
 ): Promise<void> {
   const key = lockKey(kind, submissionId, checkpointId)
   try {
@@ -91,7 +92,7 @@ export async function releaseChallengeLock(
       outcome,
       txHash: txHash ?? null,
     }
-    if (outcome === 'error') {
+    if (outcome === 'error' && !options?.preserveExpiry) {
       data.expiresAt = new Date(0)
     }
     if (holder !== undefined) {

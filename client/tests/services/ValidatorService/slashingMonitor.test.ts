@@ -3,6 +3,8 @@ import {
   rebuildSubmitterView,
   resolveReplicationChainMeta,
   resolveChallengeGasLimit,
+  resolveArchiveEventFilter,
+  reconcileUncertainRelayTx,
 } from '../../../src/services/ValidatorService/index'
 import { releaseChallengeLock } from '../../../src/utils/challengeLock'
 import { packActions, bytesToHex } from '../../../src/utils/packActions'
@@ -237,5 +239,106 @@ describe('ValidatorService slashing monitor fixes', () => {
     await releaseChallengeLock('resolve', 10, 2, 'error', undefined, '0xmissing_holder', mockDb as any)
     expect(updateManys).to.have.lengthOf(2)
     expect(updateManys[1].where).to.deep.equal({ key: 'resolve:10:2', holder: '0xmissing_holder' })
+
+    // preserveExpiry: true keeps existing TTL intact even on outcome='error'
+    await releaseChallengeLock('relayBatch', 10, 0, 'error', '0xpending_tx', '0xholder_a', mockDb as any, {
+      preserveExpiry: true,
+    })
+    expect(updateManys).to.have.lengthOf(3)
+    expect(updateManys[2].data.outcome).to.equal('error')
+    expect(updateManys[2].data.txHash).to.equal('0xpending_tx')
+    expect('expiresAt' in updateManys[2].data).to.equal(false)
+  })
+
+  it('resolves ethers v6 DeferredTopicFilter via getTopicFilter() and preserves plain filter fallback', async () => {
+    const SUBMISSION_CREATED_TOPIC = '0x' + 'ab'.repeat(32)
+    const deferredFilter = {
+      getTopicFilter: async () => [SUBMISSION_CREATED_TOPIC],
+    }
+    const resolved = await resolveArchiveEventFilter('0xArchiveAddress', deferredFilter)
+    expect(resolved.address).to.equal('0xArchiveAddress')
+    expect(resolved.topics).to.deep.equal([SUBMISSION_CREATED_TOPIC])
+
+    // Plain { address, topics } fallback still works
+    const plain = await resolveArchiveEventFilter('0xArchiveAddress', {
+      address: '0xCustomArchive',
+      topics: [SUBMISSION_CREATED_TOPIC],
+    })
+    expect(plain.address).to.equal('0xCustomArchive')
+    expect(plain.topics).to.deep.equal([SUBMISSION_CREATED_TOPIC])
+  })
+
+  it('reconciles uncertain relayBatch txs across pre-send error, confirmed (status=1), reverted (status=0), and pending/null', async () => {
+    const calls: Array<{
+      outcome: 'success' | 'error'
+      txHash?: string
+      preserveExpiry?: boolean
+    }> = []
+    const mockRelease: any = async (
+      _kind: string,
+      _subId: any,
+      _cpId: any,
+      outcome: 'success' | 'error',
+      txHash?: string,
+      _holder?: string,
+      _db?: any,
+      options?: { preserveExpiry?: boolean },
+    ) => {
+      calls.push({ outcome, txHash, preserveExpiry: options?.preserveExpiry })
+    }
+
+    // (a) Pre-send error (no sentTxHash) -> immediate release
+    const preSend = await reconcileUncertainRelayTx({
+      provider: { getTransactionReceipt: async () => null },
+      sentTxHash: undefined,
+      submissionId: 55,
+      holder: '0xholder',
+      releaseLock: mockRelease,
+    })
+    expect(preSend.outcome).to.equal('error_released')
+    expect(calls[0]).to.deep.equal({ outcome: 'error', txHash: undefined, preserveExpiry: undefined })
+
+    // (b) Sent tx confirmed on-chain (status=1) -> mark success
+    const confirmed = await reconcileUncertainRelayTx({
+      provider: { getTransactionReceipt: async () => ({ status: 1 }) },
+      sentTxHash: '0xconfirmed_tx',
+      submissionId: 55,
+      holder: '0xholder',
+      releaseLock: mockRelease,
+    })
+    expect(confirmed.outcome).to.equal('confirmed_success')
+    expect(calls[1]).to.deep.equal({ outcome: 'success', txHash: '0xconfirmed_tx', preserveExpiry: undefined })
+
+    // (c) Sent tx reverted on-chain (status=0) -> immediate release for retry
+    const reverted = await reconcileUncertainRelayTx({
+      provider: { getTransactionReceipt: async () => ({ status: 0 }) },
+      sentTxHash: '0xreverted_tx',
+      submissionId: 55,
+      holder: '0xholder',
+      releaseLock: mockRelease,
+    })
+    expect(reverted.outcome).to.equal('reverted_released')
+    expect(calls[2]).to.deep.equal({ outcome: 'error', txHash: '0xreverted_tx', preserveExpiry: undefined })
+
+    // (d) Sent tx still pending (null receipt) or lookup error -> preserveExpiry: true
+    const pending = await reconcileUncertainRelayTx({
+      provider: { getTransactionReceipt: async () => null },
+      sentTxHash: '0xpending_tx',
+      submissionId: 55,
+      holder: '0xholder',
+      releaseLock: mockRelease,
+    })
+    expect(pending.outcome).to.equal('pending_preserved')
+    expect(calls[3]).to.deep.equal({ outcome: 'error', txHash: '0xpending_tx', preserveExpiry: true })
+
+    const rpcErr = await reconcileUncertainRelayTx({
+      provider: { getTransactionReceipt: async () => { throw new Error('RPC timeout') } },
+      sentTxHash: '0xunknown_tx',
+      submissionId: 55,
+      holder: '0xholder',
+      releaseLock: mockRelease,
+    })
+    expect(rpcErr.outcome).to.equal('pending_preserved')
+    expect(calls[4]).to.deep.equal({ outcome: 'error', txHash: '0xunknown_tx', preserveExpiry: true })
   })
 })

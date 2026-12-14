@@ -5199,16 +5199,20 @@ console.log("succeededKeys", succeededKeys)
       fromBlock: number,
       toBlock: number,
     ) {
-      const target = await filter
+      const { address, topics } = await resolveArchiveEventFilter(archive.target, filter)
+      const expectedTopic0 = typeof topics[0] === 'string' ? topics[0].toLowerCase() : null
       const rawLogs = await scanLogsForward(
         provider,
-        target.address ?? archive.target,
-        target.topics ?? [],
+        address,
+        topics,
         fromBlock,
         toBlock,
       )
       return rawLogs
         .map(log => {
+          if (expectedTopic0 && (!log.topics?.[0] || String(log.topics[0]).toLowerCase() !== expectedTopic0)) {
+            return null
+          }
           try {
             const parsed = archive.interface.parseLog({ topics: log.topics as string[], data: log.data })
             if (!parsed) return null
@@ -5470,6 +5474,7 @@ console.log("succeededKeys", succeededKeys)
 
           const submissionId = Number(args[0] || args.submissionId)
           const submitter = args[1] || args.submitter
+          if (typeof submitter !== 'string') continue
           const networkId = Number(args[2] || args.networkId)
           const startCp = Number(args[3] || args.startCheckpointId)
           const endCp = Number(args[4] || args.endCheckpointId)
@@ -5649,6 +5654,7 @@ console.log("succeededKeys", succeededKeys)
             const relaySigner = requireValidatorSigner({ provider: replicationHttpProvider })
             const relayContract = new Contract(CHALLENGE_RELAY_ADDRESS, relayAbi, relaySigner.asEthersSigner())
 
+            let sentTxHash: string | undefined
             try {
               const quote = await relayContract.quoteChallengeBatch(L2B_EID, submissionId, networkId, notYetDelivered, false)
               // Gas scales with cp count: ~100k base + ~40k per cp on the
@@ -5665,11 +5671,21 @@ console.log("succeededKeys", succeededKeys)
                 L2B_EID, submissionId, networkId, notYetDelivered,
                 { value: quote.nativeFee * 150n / 100n, gasLimit },
               )
+              sentTxHash = relayTx.hash
               const relayReceipt = await relayTx.wait()
               console.log(`[Monitor] Challenge batch relayed (${reason}) for submission ${submissionId} cps=[${notYetDelivered.join(',')}]. tx: ${relayReceipt?.hash}`)
               await releaseChallengeLock('relayBatch', submissionId, 0, 'success', relayReceipt?.hash, holder)
             } catch (e) {
-              await releaseChallengeLock('relayBatch', submissionId, 0, 'error', undefined, holder)
+              const reconciled = await reconcileUncertainRelayTx({
+                provider: replicationHttpProvider,
+                sentTxHash,
+                submissionId,
+                holder,
+              })
+              if (reconciled.outcome === 'confirmed_success') {
+                console.log(`[Monitor] Challenge batch tx ${sentTxHash} confirmed on-chain via receipt reconciliation for submission ${submissionId}`)
+                return
+              }
               throw e
             }
           }
@@ -6038,5 +6054,72 @@ export async function resolveChallengeGasLimit(
   if (withMargin < MIN_RESOLVE_CHALLENGE_GAS_LIMIT) return MIN_RESOLVE_CHALLENGE_GAS_LIMIT
   if (withMargin > MAX_RESOLVE_CHALLENGE_GAS_LIMIT) return MAX_RESOLVE_CHALLENGE_GAS_LIMIT
   return withMargin
+}
+
+/**
+ * Resolve an ethers v6 DeferredTopicFilter (which exposes `getTopicFilter()`)
+ * or a plain `{ address, topics }` filter object into `{ address, topics }`.
+ */
+export async function resolveArchiveEventFilter(
+  archiveTarget: unknown,
+  filter: any,
+): Promise<{ address: string; topics: (string | string[] | null)[] }> {
+  if (filter && typeof filter.getTopicFilter === 'function') {
+    const topics = await filter.getTopicFilter()
+    return {
+      address: String(filter.address ?? archiveTarget),
+      topics: Array.isArray(topics) ? topics : [],
+    }
+  }
+  const target = await filter
+  return {
+    address: String(target?.address ?? archiveTarget),
+    topics: Array.isArray(target?.topics) ? target.topics : [],
+  }
+}
+
+export type ReconciledRelayOutcome =
+  | 'error_released'
+  | 'confirmed_success'
+  | 'reverted_released'
+  | 'pending_preserved'
+
+/**
+ * Reconcile a relayBatch failure with on-chain receipt status so a timed-out
+ * `tx.wait()` does not release the lock and trigger duplicate relays.
+ */
+export async function reconcileUncertainRelayTx(opts: {
+  provider: { getTransactionReceipt: (txHash: string) => Promise<{ status?: number | null } | null> }
+  sentTxHash?: string
+  submissionId: bigint | number
+  holder: string
+  releaseLock?: typeof releaseChallengeLock
+}): Promise<{ outcome: ReconciledRelayOutcome }> {
+  const release = opts.releaseLock ?? releaseChallengeLock
+  if (!opts.sentTxHash) {
+    await release('relayBatch', opts.submissionId, 0, 'error', undefined, opts.holder)
+    return { outcome: 'error_released' }
+  }
+
+  let receipt: { status?: number | null } | null = null
+  try {
+    receipt = await opts.provider.getTransactionReceipt(opts.sentTxHash)
+  } catch {
+    receipt = null
+  }
+
+  if (receipt?.status === 1) {
+    await release('relayBatch', opts.submissionId, 0, 'success', opts.sentTxHash, opts.holder)
+    return { outcome: 'confirmed_success' }
+  }
+  if (receipt?.status === 0) {
+    await release('relayBatch', opts.submissionId, 0, 'error', opts.sentTxHash, opts.holder)
+    return { outcome: 'reverted_released' }
+  }
+  // Pending or receipt lookup failed: record txHash while preserving lock TTL.
+  await release('relayBatch', opts.submissionId, 0, 'error', opts.sentTxHash, opts.holder, undefined, {
+    preserveExpiry: true,
+  })
+  return { outcome: 'pending_preserved' }
 }
 
