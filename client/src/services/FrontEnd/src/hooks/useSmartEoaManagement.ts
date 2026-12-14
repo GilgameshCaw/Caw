@@ -106,7 +106,12 @@ export interface UseSmartEoaManagementResult {
    * @param params   ABI-encoded params (viem encodeAbiParameters output).
    * @returns        65-byte secp256k1 sig hex.
    */
-  signManagementWithRecoveryKey: (opName: string, params: Hex, nonceOffset?: number) => Promise<Hex>
+  signManagementWithRecoveryKey: (
+    opName: string,
+    params: Hex,
+    nonceOffset?: number,
+    overridePrivateKey?: Uint8Array,
+  ) => Promise<Hex>
   /** The user's EOA address, or undefined if not Population B. */
   account: Address | undefined
 }
@@ -164,9 +169,14 @@ export function useSmartEoaManagement(): UseSmartEoaManagementResult {
   // EACH management op (SmartEOA.sol), so op #k in the batch is verified against
   // (currentNonce + k). Pass k as the offset. Default 0 = the single-op case.
   const signManagementWithRecoveryKey = useCallback(
-    async (opName: string, params: Hex, nonceOffset = 0): Promise<Hex> => {
+    async (
+      opName: string,
+      params: Hex,
+      nonceOffset = 0,
+      overridePrivateKey?: Uint8Array,
+    ): Promise<Hex> => {
       if (!account) throw new Error('No passkey wallet connected.')
-      if (!recovery.privateKey) {
+      if (!overridePrivateKey && !recovery.privateKey) {
         throw new Error(
           'Your recovery key is not loaded. Load your backup file to authorise this operation.',
         )
@@ -177,13 +187,21 @@ export function useSmartEoaManagement(): UseSmartEoaManagementResult {
 
       // secp256k1 path — accepted by the contract's _verifyEcdsaFallback branch,
       // which does unconditional removal regardless of remaining passkey count.
-      const keyHex = recovery.privateKey
+      if (overridePrivateKey) {
+        return signDigestForOnChain(overridePrivateKey, digest)
+      }
+
+      const keyHex = recovery.privateKey!
       const keyBytes = new Uint8Array(
         (keyHex.startsWith('0x') ? keyHex.slice(2) : keyHex)
           .match(/.{2}/g)!
           .map((b: string) => parseInt(b, 16)),
       )
-      return signDigestForOnChain(keyBytes, digest)
+      try {
+        return await signDigestForOnChain(keyBytes, digest)
+      } finally {
+        keyBytes.fill(0)
+      }
     },
     [account, recovery.privateKey, readManagementNonce],
   )
