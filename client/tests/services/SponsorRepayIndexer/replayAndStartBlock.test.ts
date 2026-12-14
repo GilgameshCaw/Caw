@@ -3,6 +3,7 @@ import { ethers } from 'ethers'
 import {
   handleSponsorRepayRegistered,
   resolveStartBlock,
+  resolveStartBlockDetailed,
   makePollLoop,
 } from '../../../src/services/SponsorRepayIndexer/index'
 
@@ -765,6 +766,380 @@ describe('SponsorRepayIndexer replay idempotency & startup startBlock', () => {
           getBlockNumber: async () => 999,
         })
         expect(resolved).to.equal(888)
+      }
+    })
+
+    it('7. fails closed (rejects) when both Redis and ChainData reads throw, without falling back to RPC head', async () => {
+      let rpcCalls = 0
+      const failingChainData = {
+        findUnique: async () => { throw new Error('PostgreSQL down') },
+        upsert: async () => { throw new Error('PostgreSQL down') },
+        deleteMany: async () => { throw new Error('PostgreSQL down') },
+      } as any
+
+      let err: any = null
+      try {
+        await resolveStartBlock({
+          redis: { get: async () => { throw new Error('Redis down') } },
+          cpKey: 'test:cp:f01-both-err',
+          configuredStartBlock: 500,
+          getBlockNumber: async () => {
+            rpcCalls++
+            return 999
+          },
+          chainData: failingChainData,
+        })
+      } catch (e) {
+        err = e
+      }
+
+      expect(err).to.be.an('error')
+      expect(rpcCalls).to.equal(0)
+    })
+
+    it('8. fails closed (rejects) on single-store error + other-store absent', async () => {
+      const cd = createInMemoryChainData()
+      let rpcCalls = 0
+
+      // Redis error + ChainData absent
+      let err1: any = null
+      try {
+        await resolveStartBlock({
+          redis: { get: async () => { throw new Error('Redis timeout') } },
+          cpKey: 'test:cp:f01-redis-err-cd-absent',
+          configuredStartBlock: 500,
+          getBlockNumber: async () => {
+            rpcCalls++
+            return 999
+          },
+          chainData: cd.chainData,
+        })
+      } catch (e) {
+        err1 = e
+      }
+      expect(err1).to.be.an('error')
+
+      // Redis absent + ChainData error
+      const failingChainData = {
+        findUnique: async () => { throw new Error('PG timeout') },
+        upsert: async () => { throw new Error('PG timeout') },
+        deleteMany: async () => { throw new Error('PG timeout') },
+      } as any
+      let err2: any = null
+      try {
+        await resolveStartBlock({
+          redis: { get: async () => null },
+          cpKey: 'test:cp:f01-redis-absent-cd-err',
+          configuredStartBlock: 500,
+          getBlockNumber: async () => {
+            rpcCalls++
+            return 999
+          },
+          chainData: failingChainData,
+        })
+      } catch (e) {
+        err2 = e
+      }
+      expect(err2).to.be.an('error')
+      expect(rpcCalls).to.equal(0)
+    })
+
+    it('9. fails closed (rejects) on corrupted Redis or ChainData when configuredStartBlock is unset', async () => {
+      let rpcCalls = 0
+
+      // Corrupted Redis without configuredStartBlock
+      let errRedis: any = null
+      try {
+        await resolveStartBlock({
+          redis: { get: async () => 'corrupt-value' },
+          cpKey: 'test:cp:f01-corrupt-redis',
+          getBlockNumber: async () => {
+            rpcCalls++
+            return 999
+          },
+        })
+      } catch (e) {
+        errRedis = e
+      }
+      expect(errRedis).to.be.an('error')
+
+      // Corrupted ChainData without configuredStartBlock
+      const cd = createInMemoryChainData()
+      const cpKey = 'test:cp:f01-corrupt-cd'
+      await cd.chainData.upsert({
+        where: { key: cpKey },
+        create: { key: cpKey, value: { block: -42 } },
+        update: { value: { block: -42 } },
+      })
+      let errCd: any = null
+      try {
+        await resolveStartBlock({
+          redis: { get: async () => null },
+          cpKey,
+          getBlockNumber: async () => {
+            rpcCalls++
+            return 999
+          },
+          chainData: cd.chainData,
+        })
+      } catch (e) {
+        errCd = e
+      }
+      expect(errCd).to.be.an('error')
+      expect(rpcCalls).to.equal(0)
+    })
+
+    it('10. recovers from valid ChainData (315) when Redis read throws, reporting redisPersistedBlock=null', async () => {
+      const cd = createInMemoryChainData()
+      const cpKey = 'test:cp:f01-recover-cd'
+      await cd.chainData.upsert({
+        where: { key: cpKey },
+        create: { key: cpKey, value: { block: 315 } },
+        update: { value: { block: 315 } },
+      })
+
+      const detailed = await resolveStartBlockDetailed({
+        redis: { get: async () => { throw new Error('Redis still restarting') } },
+        cpKey,
+        getBlockNumber: async () => 999,
+        chainData: cd.chainData,
+      })
+
+      expect(detailed).to.deep.equal({ startBlock: 315, redisPersistedBlock: null })
+    })
+
+    it('11. promotes ChainData=108 to Redis and clears backup on first idle tick when Redis was missing', async () => {
+      const cd = createInMemoryChainData()
+      const cpKey = 'test:cp:f02-redis-missing'
+      await cd.chainData.upsert({
+        where: { key: cpKey },
+        create: { key: cpKey, value: { block: 108 } },
+        update: { value: { block: 108 } },
+      })
+
+      const resolution = await resolveStartBlockDetailed({
+        redis: { get: async () => null },
+        cpKey,
+        getBlockNumber: async () => 108,
+        chainData: cd.chainData,
+      })
+      expect(resolution).to.deep.equal({ startBlock: 108, redisPersistedBlock: null })
+
+      const savedRedis: number[] = []
+      let alive = true
+      const loop = makePollLoop({
+        label: 'SponsorRepayIndexer:F02Missing',
+        provider: { getBlockNumber: async () => 108 },
+        contract: {
+          filters: { SponsorRepayRegistered: () => ({}) } as any,
+          queryFilter: async () => [],
+        },
+        redis: {
+          set: async (_k: string, v: string) => {
+            savedRedis.push(Number(v))
+            return 'OK' as any
+          },
+        },
+        cpKey,
+        startBlock: resolution.startBlock,
+        initialPersistedBlock: resolution.redisPersistedBlock,
+        maxBlocks: 10_000,
+        pollMs: 60_000,
+        heartbeat: () => {},
+        processEvents: async () => {},
+        alive: () => alive,
+        chainData: cd.chainData,
+      })
+
+      try {
+        // Tick 1 (idle head=108): promotes 108 to Redis and deletes ChainData backup
+        await loop.pollOnce()
+        expect(savedRedis).to.deep.equal([108])
+        expect(cd.get(cpKey)).to.equal(undefined)
+        expect(cd.getDeleteCalls()).to.equal(1)
+
+        // Tick 2 (idle head=108): no redundant Redis SET
+        await loop.pollOnce()
+        expect(savedRedis).to.deep.equal([108])
+        expect(cd.getDeleteCalls()).to.equal(1)
+      } finally {
+        alive = false
+        loop.stop()
+      }
+    })
+
+    it('12. promotes ChainData=108 to Redis and clears backup on first idle tick when Redis lagged at 100', async () => {
+      const cd = createInMemoryChainData()
+      const cpKey = 'test:cp:f02-redis-lag'
+      await cd.chainData.upsert({
+        where: { key: cpKey },
+        create: { key: cpKey, value: { block: 108 } },
+        update: { value: { block: 108 } },
+      })
+
+      const resolution = await resolveStartBlockDetailed({
+        redis: { get: async () => '100' },
+        cpKey,
+        getBlockNumber: async () => 108,
+        chainData: cd.chainData,
+      })
+      expect(resolution).to.deep.equal({ startBlock: 108, redisPersistedBlock: 100 })
+
+      const savedRedis: number[] = []
+      let alive = true
+      const loop = makePollLoop({
+        label: 'SponsorRepayIndexer:F02Lag',
+        provider: { getBlockNumber: async () => 108 },
+        contract: {
+          filters: { SponsorRepayRegistered: () => ({}) } as any,
+          queryFilter: async () => [],
+        },
+        redis: {
+          set: async (_k: string, v: string) => {
+            savedRedis.push(Number(v))
+            return 'OK' as any
+          },
+        },
+        cpKey,
+        startBlock: resolution.startBlock,
+        initialPersistedBlock: resolution.redisPersistedBlock,
+        maxBlocks: 10_000,
+        pollMs: 60_000,
+        heartbeat: () => {},
+        processEvents: async () => {},
+        alive: () => alive,
+        chainData: cd.chainData,
+      })
+
+      try {
+        // Tick 1 (idle head=108): promotes 108 to Redis and deletes ChainData backup
+        await loop.pollOnce()
+        expect(savedRedis).to.deep.equal([108])
+        expect(cd.get(cpKey)).to.equal(undefined)
+        expect(cd.getDeleteCalls()).to.equal(1)
+
+        // Tick 2 (idle head=108): no redundant Redis SET
+        await loop.pollOnce()
+        expect(savedRedis).to.deep.equal([108])
+        expect(cd.getDeleteCalls()).to.equal(1)
+      } finally {
+        alive = false
+        loop.stop()
+      }
+    })
+
+    it('13. preserves newer backup (315) when conditional deleteIfAtMost runs with savedBlock=314 after concurrent update', async () => {
+      const cd = createInMemoryChainData()
+      const cpKey = 'test:cp:f03-atomic-delete'
+      await cd.chainData.upsert({
+        where: { key: cpKey },
+        create: { key: cpKey, value: { block: 314 } },
+        update: { value: { block: 314 } },
+      })
+
+      let deleteIfAtMostCalls = 0
+      const atomicStore = {
+        ...cd.chainData,
+        deleteIfAtMost: async (key: string, savedBlock: number) => {
+          deleteIfAtMostCalls++
+          // Simulate concurrent writer advancing ChainData to 315 right before atomic DELETE executes
+          if (deleteIfAtMostCalls === 1) {
+            await cd.chainData.upsert({
+              where: { key },
+              create: { key, value: { block: 315 } },
+              update: { value: { block: 315 } },
+            })
+          }
+          const cur = cd.get(key)?.block
+          if (typeof cur === 'number' && cur > savedBlock) {
+            return false
+          }
+          await cd.chainData.deleteMany({ where: { key } })
+          return true
+        },
+      }
+
+      let head = 314
+      let alive = true
+      const loop = makePollLoop({
+        label: 'SponsorRepayIndexer:F03AtomicDelete',
+        provider: { getBlockNumber: async () => head },
+        contract: {
+          filters: { SponsorRepayRegistered: () => ({}) } as any,
+          queryFilter: async () => [],
+        },
+        redis: { set: async () => 'OK' as any },
+        cpKey,
+        startBlock: 310,
+        maxBlocks: 10_000,
+        pollMs: 60_000,
+        heartbeat: () => {},
+        processEvents: async () => {},
+        alive: () => alive,
+        chainData: atomicStore,
+      })
+
+      try {
+        // Tick 1: Redis saves 314, concurrent writer advances ChainData to 315 -> must NOT delete 315
+        await loop.pollOnce()
+        expect(deleteIfAtMostCalls).to.equal(1)
+        expect(cd.get(cpKey)).to.deep.equal({ block: 315 })
+
+        // Tick 2: head advances to 315 -> Redis saves 315 -> deleteIfAtMost(315) deletes it
+        head = 315
+        await loop.pollOnce()
+        expect(deleteIfAtMostCalls).to.equal(2)
+        expect(cd.get(cpKey)).to.equal(undefined)
+      } finally {
+        alive = false
+        loop.stop()
+      }
+    })
+
+    it('14. prevents stale saveBackupCheckpoint(314) from regressing existing ChainData backup (315)', async () => {
+      const cd = createInMemoryChainData()
+      const cpKey = 'test:cp:f04-monotonic-save'
+      // Existing newer backup written by another instance
+      await cd.chainData.upsert({
+        where: { key: cpKey },
+        create: { key: cpKey, value: { block: 315 } },
+        update: { value: { block: 315 } },
+      })
+
+      let head = 314
+      let alive = true
+      const loop = makePollLoop({
+        label: 'SponsorRepayIndexer:F04Monotonic',
+        provider: { getBlockNumber: async () => head },
+        contract: {
+          filters: { SponsorRepayRegistered: () => ({}) } as any,
+          queryFilter: async () => [],
+        },
+        redis: {
+          set: async () => { throw new Error('Redis down') },
+        },
+        cpKey,
+        startBlock: 310,
+        maxBlocks: 10_000,
+        pollMs: 60_000,
+        heartbeat: () => {},
+        processEvents: async () => {},
+        alive: () => alive,
+        chainData: cd.chainData,
+      })
+
+      try {
+        // Tick 1: Redis fails at block 314 -> fallback saveBackupCheckpoint(314) must NOT regress 315
+        await loop.pollOnce()
+        expect(cd.get(cpKey)).to.deep.equal({ block: 315 })
+
+        // Tick 2: head advances to 316 -> fallback saveBackupCheckpoint(316) DOES advance to 316
+        head = 316
+        await loop.pollOnce()
+        expect(cd.get(cpKey)).to.deep.equal({ block: 316 })
+      } finally {
+        alive = false
+        loop.stop()
       }
     })
   })
