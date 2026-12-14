@@ -5714,6 +5714,7 @@ console.log("succeededKeys", succeededKeys)
                 checkpointIds: cpsToRelay,
                 overrides: { value: quote.nativeFee * 150n / 100n, gasLimit },
                 onTxHashComputed: (txHash) => { sentTxHash = txHash },
+                runWithWalletLock: (fn) => withWalletLock(relaySigner.getAddress(), fn),
               })
               console.log(`[Monitor] Challenge batch relayed (${reason}) for submission ${submissionId} cps=[${cpsToRelay.join(',')}]. tx: ${relayReceipt?.hash ?? sentTxHash}`)
               await releaseChallengeLock('relayBatch', submissionId, 0, 'success', relayReceipt?.hash ?? sentTxHash, holder)
@@ -6163,37 +6164,46 @@ export async function sendRelayChallengeWithPrecomputedHash(opts: {
   checkpointIds: number[]
   overrides: { value: bigint; gasLimit: bigint }
   onTxHashComputed?: (txHash: string) => void
+  runWithWalletLock?: <T>(fn: () => Promise<T>) => Promise<T>
 }): Promise<{ txHash: string; receipt: { hash?: string } | null }> {
+  const withLock = opts.runWithWalletLock ?? (<T>(fn: () => Promise<T>) => fn())
+
   if (
     typeof opts.relayContract.relayChallengeBatch.populateTransaction === 'function' &&
     typeof opts.signer.populateTransaction === 'function' &&
     typeof opts.signer.signTransaction === 'function' &&
     typeof opts.provider.broadcastTransaction === 'function'
   ) {
-    const populatedReq = await opts.relayContract.relayChallengeBatch.populateTransaction(
+    const { precomputedTxHash, relayTx } = await withLock(async () => {
+      const populatedReq = await opts.relayContract.relayChallengeBatch.populateTransaction!(
+        opts.destEid,
+        opts.submissionId,
+        opts.networkId,
+        opts.checkpointIds,
+        opts.overrides,
+      )
+      const fullTx = await opts.signer.populateTransaction!(populatedReq)
+      const signedTx = await opts.signer.signTransaction!(fullTx)
+      const txHash = keccak256(signedTx)
+      opts.onTxHashComputed?.(txHash)
+      const tx = await opts.provider.broadcastTransaction!(signedTx)
+      return { precomputedTxHash: txHash, relayTx: tx }
+    })
+    const receipt = await relayTx.wait()
+    return { txHash: precomputedTxHash, receipt }
+  }
+
+  const relayTx = await withLock(async () => {
+    const tx = await opts.relayContract.relayChallengeBatch(
       opts.destEid,
       opts.submissionId,
       opts.networkId,
       opts.checkpointIds,
       opts.overrides,
     )
-    const fullTx = await opts.signer.populateTransaction(populatedReq)
-    const signedTx = await opts.signer.signTransaction(fullTx)
-    const precomputedTxHash = keccak256(signedTx)
-    opts.onTxHashComputed?.(precomputedTxHash)
-    const relayTx = await opts.provider.broadcastTransaction(signedTx)
-    const receipt = await relayTx.wait()
-    return { txHash: precomputedTxHash, receipt }
-  }
-
-  const relayTx = await opts.relayContract.relayChallengeBatch(
-    opts.destEid,
-    opts.submissionId,
-    opts.networkId,
-    opts.checkpointIds,
-    opts.overrides,
-  )
-  opts.onTxHashComputed?.(relayTx.hash)
+    opts.onTxHashComputed?.(tx.hash)
+    return tx
+  })
   const receipt = await relayTx.wait()
   return { txHash: relayTx.hash, receipt }
 }

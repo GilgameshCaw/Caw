@@ -628,4 +628,68 @@ describe('ValidatorService slashing monitor fixes', () => {
     const failed = await releaseChallengeLock('relayBatch', 101, 0, 'error', undefined, '0xholder', failDb as any)
     expect(failed).to.equal(false)
   })
+
+  it('guards populate..broadcastTransaction inside runWithWalletLock and executes wait() outside the lock', async () => {
+    const fakeSignedTx = '0x02f8650180843b9aca00843b9aca008252089411111111111111111111111111111111111111118080c080a0' + 'cc'.repeat(32) + 'a0' + 'dd'.repeat(32)
+    const expectedHash = keccak256(fakeSignedTx)
+    const events: string[] = []
+    let lockHeld = false
+
+    const relayFn: any = async () => { throw new Error('should not use fallback') }
+    relayFn.populateTransaction = async () => {
+      events.push(`contract.populate:${lockHeld}`)
+      return { to: '0xRelay', data: '0x1234' }
+    }
+
+    const res = await sendRelayChallengeWithPrecomputedHash({
+      relayContract: { relayChallengeBatch: relayFn },
+      signer: {
+        populateTransaction: async (req) => {
+          events.push(`signer.populate:${lockHeld}`)
+          return { ...req, nonce: 42 }
+        },
+        signTransaction: async () => {
+          events.push(`signer.sign:${lockHeld}`)
+          return fakeSignedTx
+        },
+      },
+      provider: {
+        broadcastTransaction: async () => {
+          events.push(`provider.broadcast:${lockHeld}`)
+          return {
+            hash: expectedHash,
+            wait: async () => {
+              events.push(`tx.wait:${lockHeld}`)
+              return { hash: expectedHash }
+            },
+          }
+        },
+      },
+      destEid: 40231,
+      submissionId: 102,
+      networkId: 1,
+      checkpointIds: [2],
+      overrides: { value: 1000n, gasLimit: 260_000n },
+      onTxHashComputed: () => { events.push(`onTxHash:${lockHeld}`) },
+      runWithWalletLock: async (fn) => {
+        lockHeld = true
+        try {
+          return await fn()
+        } finally {
+          lockHeld = false
+        }
+      },
+    })
+
+    expect(res.txHash).to.equal(expectedHash)
+    expect(res.receipt?.hash).to.equal(expectedHash)
+    expect(events).to.deep.equal([
+      'contract.populate:true',
+      'signer.populate:true',
+      'signer.sign:true',
+      'onTxHash:true',
+      'provider.broadcast:true',
+      'tx.wait:false',
+    ])
+  })
 })
