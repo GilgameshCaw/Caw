@@ -1,8 +1,20 @@
 import { expect } from 'chai'
+import fs from 'fs'
+import os from 'os'
+import path from 'path'
 import {
+  computeSafeCheckpoint,
+  deserializePacket,
+  getPacketMapKey,
+  loadState,
   matchPathway,
   processPathway,
+  resolveStateFilePath,
+  restorePendingPackets,
   runRelayPollCycle,
+  saveState,
+  serializePacket,
+  type RelayState,
 } from '../../../src/services/LzRelayService/index'
 
 const SENDER_L1 = '0x1111111111111111111111111111111111111111'
@@ -26,19 +38,20 @@ function makePathway() {
   }
 }
 
-function makePacket(nonce: bigint = 1n, receiverAddress: string = RECEIVER_L2) {
+function makePacket(nonce: bigint = 1n, receiverAddress: string = RECEIVER_L2, blockNumber = 100) {
   return {
     nonce,
     srcEid: SRC_EID,
     sender32: addressToBytes32(SENDER_L1),
     senderAddress: SENDER_L1.toLowerCase(),
     dstEid: DST_EID,
+    receiver32: addressToBytes32(receiverAddress),
     receiverAddress: receiverAddress.toLowerCase(),
     guid: new Uint8Array(32).fill(0xaa),
     message: new Uint8Array([0xde, 0xad, 0xbe, 0xef]),
     header: new Uint8Array(81).fill(0x11),
     payloadHash: '0x' + '22'.repeat(32),
-    blockNumber: 100,
+    blockNumber,
     blockTimestamp: Math.floor(Date.now() / 1000) - 3600,
   }
 }
@@ -290,5 +303,263 @@ describe('LzRelayService gas limit, poll stall, and receiverL2 filter', () => {
       dstEid: DST_EID,
     })
     expect(matchingMixedCase).to.equal(pathway)
+  })
+})
+
+describe('LzRelayService durable state, watermark, and pruning', () => {
+  it('round-trips pending packets older than 1024 blocks, supports legacy state JSON, and handles corrupt JSON', () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'lz-relay-test-'))
+    try {
+      const stateFile = path.join(tmpDir, 'nested', 'state.json')
+      expect(resolveStateFilePath({ LZ_RELAY_STATE_FILE: stateFile })).to.equal(stateFile)
+
+      const oldPacket = makePacket(1n, RECEIVER_L2, 500)
+      saveState(
+        {
+          lastScannedBlock: 2000,
+          packets: [serializePacket(oldPacket)],
+        },
+        stateFile,
+      )
+
+      const loaded = loadState(stateFile)
+      expect(loaded.lastScannedBlock).to.equal(2000)
+      expect(loaded.packets).to.have.lengthOf(1)
+      const restored = deserializePacket(loaded.packets![0])
+      expect(restored).to.not.equal(null)
+      expect(restored!.nonce).to.equal(1n)
+      expect(restored!.blockNumber).to.equal(500)
+      expect(Array.from(restored!.guid)).to.deep.equal(Array.from(oldPacket.guid))
+      expect(Array.from(restored!.message)).to.deep.equal(Array.from(oldPacket.message))
+      expect(Array.from(restored!.header)).to.deep.equal(Array.from(oldPacket.header))
+
+      // Legacy format { lastScannedBlock } without packets
+      const legacyFile = path.join(tmpDir, 'legacy.json')
+      fs.writeFileSync(legacyFile, JSON.stringify({ lastScannedBlock: 1234 }), 'utf8')
+      expect(loadState(legacyFile)).to.deep.equal({ lastScannedBlock: 1234 })
+
+      // Corrupt JSON fallback
+      const corruptFile = path.join(tmpDir, 'corrupt.json')
+      fs.writeFileSync(corruptFile, '{not valid json', 'utf8')
+      expect(loadState(corruptFile)).to.deep.equal({ lastScannedBlock: 0 })
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true })
+    }
+  })
+
+  it('writes state atomically without leaving temporary files behind', () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'lz-relay-atomic-'))
+    try {
+      const stateFile = path.join(tmpDir, 'relay-state.json')
+      saveState({ lastScannedBlock: 100 }, stateFile)
+      saveState({ lastScannedBlock: 250, packets: [serializePacket(makePacket(2n, RECEIVER_L2, 240))] }, stateFile)
+
+      const entries = fs.readdirSync(tmpDir)
+      expect(entries).to.deep.equal(['relay-state.json'])
+      const loaded = loadState(stateFile)
+      expect(loaded.lastScannedBlock).to.equal(250)
+      expect(loaded.packets).to.have.lengthOf(1)
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true })
+    }
+  })
+
+  it('pins persisted watermark to minPendingBlock - 1 while advancing in-memory cursor, then advances to scannedBlock once drained', async () => {
+    const pathway = makePathway()
+    const pendingPacket = makePacket(1n, RECEIVER_L2, 500)
+    const packetMap = new Map([[getPacketMapKey(pendingPacket), pendingPacket]])
+    const savedStates: RelayState[] = []
+
+    // Cycle 1: packet not yet verifiable -> remains pending while L1 advances to 2000
+    const mockPending = createMockL2Endpoint({})
+    mockPending.endpoint.inboundPayloadHash = async () => '0x' + '00'.repeat(32)
+    mockPending.endpoint.verifiable = async () => false
+
+    const cursor1 = await runRelayPollCycle({
+      l1Provider: { getBlockNumber: async () => 2000, getBlock: async () => null } as any,
+      l1Endpoint: { interface: {} } as any,
+      l2Provider: {} as any,
+      l2Endpoint: mockPending.endpoint,
+      l2Signer: {} as any,
+      pathways: [pathway as any],
+      packetMap: packetMap as any,
+      receiveLibCache: new Map(),
+      lastScannedBlock: 1500,
+      maxBlocksPerPoll: 1000,
+      graceMs: 0,
+      scanLogs: async () => [],
+      onStateSaved: (s) => savedStates.push(s),
+    })
+
+    expect(cursor1).to.equal(2000)
+    expect(savedStates).to.have.lengthOf(1)
+    expect(savedStates[0].lastScannedBlock).to.equal(499)
+    expect(savedStates[0].packets).to.have.lengthOf(1)
+
+    // Cycle 2: packet becomes deliverable -> drains packetMap -> persisted watermark advances to 2000
+    const mockReady = createMockL2Endpoint({})
+    const cursor2 = await runRelayPollCycle({
+      l1Provider: { getBlockNumber: async () => 2000, getBlock: async () => null } as any,
+      l1Endpoint: { interface: {} } as any,
+      l2Provider: {} as any,
+      l2Endpoint: mockReady.endpoint,
+      l2Signer: {} as any,
+      pathways: [pathway as any],
+      packetMap: packetMap as any,
+      receiveLibCache: new Map(),
+      lastScannedBlock: cursor1,
+      maxBlocksPerPoll: 1000,
+      graceMs: 0,
+      scanLogs: async () => [],
+      onStateSaved: (s) => savedStates.push(s),
+    })
+
+    expect(cursor2).to.equal(2000)
+    expect(packetMap.size).to.equal(0)
+    expect(savedStates).to.have.lengthOf(2)
+    expect(savedStates[1].lastScannedBlock).to.equal(2000)
+    expect(savedStates[1].packets).to.deep.equal([])
+  })
+
+  it('recovers ordered pathway (nonce 1 -> nonce 2) across restart after block 2000', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'lz-relay-restart-'))
+    try {
+      const stateFile = path.join(tmpDir, 'state.json')
+      const pathway = makePathway()
+      const pkt1 = makePacket(1n, RECEIVER_L2, 500)
+      const pkt2 = makePacket(2n, RECEIVER_L2, 1950)
+      const mapBeforeRestart = new Map([
+        [getPacketMapKey(pkt1), pkt1],
+        [getPacketMapKey(pkt2), pkt2],
+      ])
+
+      // Persist durable state at block 2000 with nonce 1 still pending
+      saveState(
+        {
+          lastScannedBlock: computeSafeCheckpoint(2000, mapBeforeRestart),
+          packets: [serializePacket(pkt1), serializePacket(pkt2)],
+        },
+        stateFile,
+      )
+
+      // Simulate restart: load state and restore packetMap
+      const loaded = loadState(stateFile)
+      expect(loaded.lastScannedBlock).to.equal(499)
+      const mapAfterRestart = new Map<string, any>()
+      for (const raw of loaded.packets ?? []) {
+        const p = deserializePacket(raw)
+        if (p) mapAfterRestart.set(getPacketMapKey(p), p)
+      }
+
+      const deliveredNonces: bigint[] = []
+      const mock = createMockL2Endpoint({})
+      mock.endpoint.lzReceive = async (origin: { nonce: bigint }) => {
+        deliveredNonces.push(origin.nonce)
+        return { hash: `0xtx_${origin.nonce}`, wait: async () => ({ hash: `0xtx_${origin.nonce}`, gasUsed: 100_000n }) }
+      }
+
+      await processPathway(
+        pathway as any,
+        {} as any,
+        mock.endpoint,
+        {} as any,
+        mapAfterRestart,
+        new Map(),
+        0,
+      )
+
+      expect(deliveredNonces).to.deep.equal([1n, 2n])
+      expect(mapAfterRestart.size).to.equal(0)
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true })
+    }
+  })
+
+  it('prunes already-delivered packets (nonce <= lazyInboundNonce) and recovers watermark', async () => {
+    const pathway = makePathway()
+    const stalePkt1 = makePacket(1n, RECEIVER_L2, 500)
+    const packetMap = new Map([[getPacketMapKey(stalePkt1), stalePkt1]])
+    const savedStates: RelayState[] = []
+
+    const mock = createMockL2Endpoint({})
+    // External relayer already delivered nonce 1
+    mock.endpoint.lazyInboundNonce = async () => 1n
+
+    await runRelayPollCycle({
+      l1Provider: { getBlockNumber: async () => 2000, getBlock: async () => null } as any,
+      l1Endpoint: { interface: {} } as any,
+      l2Provider: {} as any,
+      l2Endpoint: mock.endpoint,
+      l2Signer: {} as any,
+      pathways: [pathway as any],
+      packetMap: packetMap as any,
+      receiveLibCache: new Map(),
+      lastScannedBlock: 2000,
+      maxBlocksPerPoll: 1000,
+      graceMs: 0,
+      scanLogs: async () => [],
+      onStateSaved: (s) => savedStates.push(s),
+    })
+
+    expect(packetMap.size).to.equal(0)
+    expect(mock.getLzReceiveCalls()).to.equal(0)
+    expect(savedStates).to.have.lengthOf(1)
+    expect(savedStates[0].lastScannedBlock).to.equal(2000)
+    expect(savedStates[0].packets).to.deep.equal([])
+  })
+
+  it('persists updated state when L1 is idle (currentBlock <= lastScannedBlock) but queued packets drain', async () => {
+    const pathway = makePathway()
+    const pkt = makePacket(1n, RECEIVER_L2, 400)
+    const packetMap = new Map([[getPacketMapKey(pkt), pkt]])
+    const savedStates: RelayState[] = []
+    const mock = createMockL2Endpoint({})
+
+    const nextCursor = await runRelayPollCycle({
+      l1Provider: { getBlockNumber: async () => 500, getBlock: async () => null } as any,
+      l1Endpoint: { interface: {} } as any,
+      l2Provider: {} as any,
+      l2Endpoint: mock.endpoint,
+      l2Signer: {} as any,
+      pathways: [pathway as any],
+      packetMap: packetMap as any,
+      receiveLibCache: new Map(),
+      lastScannedBlock: 500,
+      maxBlocksPerPoll: 100,
+      graceMs: 0,
+      scanLogs: async () => [],
+      onStateSaved: (s) => savedStates.push(s),
+    })
+
+    expect(nextCursor).to.equal(500)
+    expect(packetMap.size).to.equal(0)
+    expect(savedStates).to.have.lengthOf(1)
+    expect(savedStates[0]).to.deep.equal({
+      lastScannedBlock: 500,
+      packets: [],
+    })
+  })
+
+  it('ignores packets belonging to unknown/removed pathways on restore so they cannot pin the watermark', () => {
+    const pathway = makePathway()
+    const knownPkt = makePacket(2n, RECEIVER_L2, 1000)
+    const unknownPkt = makePacket(1n, OTHER_RECEIVER_L2, 100)
+    const packetMap = new Map<string, any>()
+
+    const restoredCount = restorePendingPackets(
+      {
+        lastScannedBlock: 1500,
+        packets: [serializePacket(unknownPkt), serializePacket(knownPkt)],
+      },
+      [pathway as any],
+      packetMap,
+    )
+
+    expect(restoredCount).to.equal(1)
+    expect(packetMap.size).to.equal(1)
+    expect(packetMap.has(getPacketMapKey(knownPkt))).to.equal(true)
+    expect(packetMap.has(getPacketMapKey(unknownPkt))).to.equal(false)
+    // Watermark is pinned to knownPkt (999), NOT unknownPkt (99)
+    expect(computeSafeCheckpoint(1500, packetMap)).to.equal(999)
   })
 })
