@@ -470,11 +470,12 @@ describe('ValidatorService slashing monitor fixes', () => {
     expect(releaseCalls[1]).to.deep.equal({ outcome: 'error', txHash: undefined })
   })
 
-  it('returns previousTxHash on expired lock takeover and reconciles confirmed, mempool-pending, and dropped txs (602-R01B-F01 Part B)', async () => {
+  it('returns previousTxHash on expired lock takeover (with CAS) and reconciles confirmed, reverted, mempool-pending, receipt-error, and dropped txs (602-R01B-F01 Part B)', async () => {
     const expiredRow = {
       expiresAt: new Date(Date.now() - 60_000),
       txHash: '0xprev_expired_tx',
     }
+    const updateManyWheres: any[] = []
     const mockDb = {
       challengeLock: {
         create: async () => {
@@ -483,7 +484,10 @@ describe('ValidatorService slashing monitor fixes', () => {
           throw err
         },
         findUnique: async () => expiredRow,
-        updateMany: async () => ({ count: 1 }),
+        updateMany: async ({ where }: any) => {
+          updateManyWheres.push(where)
+          return { count: 1 }
+        },
       },
     }
 
@@ -496,10 +500,20 @@ describe('ValidatorService slashing monitor fixes', () => {
       mockDb as any,
     )
     expect(claim).to.deep.equal({ claimed: true, previousTxHash: '0xprev_expired_tx' })
+    expect(updateManyWheres).to.have.lengthOf(1)
+    expect(updateManyWheres[0]).to.deep.equal({
+      key: 'relayBatch:99:0',
+      expiresAt: expiredRow.expiresAt,
+      txHash: expiredRow.txHash,
+    })
 
-    const mockRelease: any = async () => true
+    let releaseCalls = 0
+    const mockRelease: any = async () => {
+      releaseCalls++
+      return true
+    }
 
-    // (1) status=1 -> confirmed_success
+    // (1) status=1 -> confirmed_success (releases as success)
     const confirmed = await reconcileUncertainRelayTx({
       provider: {
         getTransactionReceipt: async () => ({ status: 1 }),
@@ -513,8 +527,25 @@ describe('ValidatorService slashing monitor fixes', () => {
       cacheBypassDelayMs: 0,
     })
     expect(confirmed.outcome).to.equal('confirmed_success')
+    expect(releaseCalls).to.equal(1)
 
-    // (2) receipt=null + getTransaction non-null (still in mempool) -> pending_preserved
+    // (2) status=0 with checkExpiredLock=true -> reverted_released WITHOUT releasing the newly acquired lock
+    const revertedExpired = await reconcileUncertainRelayTx({
+      provider: {
+        getTransactionReceipt: async () => ({ status: 0 }),
+        getTransaction: async () => null,
+      },
+      sentTxHash: claim.previousTxHash!,
+      submissionId: 99,
+      holder: '0xnew_holder',
+      releaseLock: mockRelease,
+      checkExpiredLock: true,
+      cacheBypassDelayMs: 0,
+    })
+    expect(revertedExpired.outcome).to.equal('reverted_released')
+    expect(releaseCalls).to.equal(1) // unchanged
+
+    // (3) receipt=null + getTransaction non-null (still in mempool) -> pending_preserved
     const inMempool = await reconcileUncertainRelayTx({
       provider: {
         getTransactionReceipt: async () => null,
@@ -528,8 +559,30 @@ describe('ValidatorService slashing monitor fixes', () => {
       cacheBypassDelayMs: 0,
     })
     expect(inMempool.outcome).to.equal('pending_preserved')
+    expect(releaseCalls).to.equal(2)
 
-    // (3) receipt=null + getTransaction=null (dropped / never reached) -> dropped_can_retry
+    // (4) getTransactionReceipt throws -> pending_preserved even if getTransaction would return null
+    let getTxCalledOnReceiptErr = false
+    const receiptErr = await reconcileUncertainRelayTx({
+      provider: {
+        getTransactionReceipt: async () => { throw new Error('RPC 503') },
+        getTransaction: async () => {
+          getTxCalledOnReceiptErr = true
+          return null
+        },
+      },
+      sentTxHash: claim.previousTxHash!,
+      submissionId: 99,
+      holder: '0xnew_holder',
+      releaseLock: mockRelease,
+      checkExpiredLock: true,
+      cacheBypassDelayMs: 0,
+    })
+    expect(receiptErr.outcome).to.equal('pending_preserved')
+    expect(getTxCalledOnReceiptErr).to.equal(false)
+    expect(releaseCalls).to.equal(3)
+
+    // (5) receipt=null + getTransaction=null (dropped / never reached) -> dropped_can_retry
     const dropped = await reconcileUncertainRelayTx({
       provider: {
         getTransactionReceipt: async () => null,
@@ -543,12 +596,19 @@ describe('ValidatorService slashing monitor fixes', () => {
       cacheBypassDelayMs: 0,
     })
     expect(dropped.outcome).to.equal('dropped_can_retry')
+    expect(releaseCalls).to.equal(3) // unchanged
   })
 
-  it('returns true on releaseChallengeLock DB success and false on DB error', async () => {
+  it('returns true on releaseChallengeLock DB success, false on { count: 0 }, and false on DB error', async () => {
     const okDb = {
       challengeLock: {
         updateMany: async () => ({ count: 1 }),
+        update: async () => ({}),
+      },
+    }
+    const zeroCountDb = {
+      challengeLock: {
+        updateMany: async () => ({ count: 0 }),
         update: async () => ({}),
       },
     }
@@ -561,6 +621,9 @@ describe('ValidatorService slashing monitor fixes', () => {
 
     const ok = await releaseChallengeLock('relayBatch', 101, 0, 'success', '0xtx', '0xholder', okDb as any)
     expect(ok).to.equal(true)
+
+    const missed = await releaseChallengeLock('relayBatch', 101, 0, 'success', '0xtx', '0xwrong_holder', zeroCountDb as any)
+    expect(missed).to.equal(false)
 
     const failed = await releaseChallengeLock('relayBatch', 101, 0, 'error', undefined, '0xholder', failDb as any)
     expect(failed).to.equal(false)

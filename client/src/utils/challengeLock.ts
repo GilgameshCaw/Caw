@@ -68,13 +68,16 @@ export async function tryClaimChallengeLockWithState(
     where: { key },
     select: { expiresAt: true, txHash: true },
   })
-  const previousTxHash = existing && existing.expiresAt < now ? existing.txHash : null
+  if (!existing || existing.expiresAt >= now) {
+    return { claimed: false }
+  }
+  const previousTxHash = existing.txHash
 
-  // Expired takeover: only succeeds if the current holder's expiresAt is in
-  // the past. The `where` condition ensures this is atomic vs another node
-  // taking it at the same time.
+  // Expired takeover (CAS): only succeeds if neither expiresAt nor txHash
+  // changed since findUnique, preventing a stale previousTxHash or racing
+  // takeover from colliding.
   const taken = await db.challengeLock.updateMany({
-    where: { key, expiresAt: { lt: now } },
+    where: { key, expiresAt: existing.expiresAt, txHash: existing.txHash },
     data: { holder, claimedAt: now, expiresAt, outcome: null, txHash: null },
   })
   if (taken.count === 1) {
@@ -126,17 +129,18 @@ export async function releaseChallengeLock(
       data.expiresAt = new Date(0)
     }
     if (holder !== undefined) {
-      await db.challengeLock.updateMany({
+      const res = await db.challengeLock.updateMany({
         where: { key, holder },
         data,
       })
+      return res.count > 0
     } else {
       await db.challengeLock.update({
         where: { key },
         data,
       })
+      return true
     }
-    return true
   } catch (err: any) {
     console.warn(`[ChallengeLock] Failed to release lock ${key} (outcome=${outcome}):`, err?.message || err)
     return false

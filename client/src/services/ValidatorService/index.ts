@@ -6227,10 +6227,12 @@ export async function reconcileUncertainRelayTx(opts: {
   }
 
   let receipt: { status?: number | null } | null = null
+  let receiptLookupFailed = false
   try {
     receipt = await opts.provider.getTransactionReceipt(opts.sentTxHash)
   } catch {
     receipt = null
+    receiptLookupFailed = true
   }
 
   if (receipt?.status === 1) {
@@ -6238,11 +6240,14 @@ export async function reconcileUncertainRelayTx(opts: {
     return { outcome: 'confirmed_success', dbUpdated }
   }
   if (receipt?.status === 0) {
+    if (opts.checkExpiredLock) {
+      return { outcome: 'reverted_released' }
+    }
     const dbUpdated = await release('relayBatch', opts.submissionId, 0, 'error', opts.sentTxHash, opts.holder)
     return { outcome: 'reverted_released', dbUpdated }
   }
 
-  if (opts.checkExpiredLock && typeof opts.provider.getTransaction === 'function') {
+  if (opts.checkExpiredLock && !receiptLookupFailed && typeof opts.provider.getTransaction === 'function') {
     try {
       const tx = await opts.provider.getTransaction(opts.sentTxHash)
       if (tx === null) {
