@@ -98,8 +98,10 @@ export function createPrismaChainDataCheckpointStore(
             CASE
               WHEN jsonb_typeof("ChainData"."value"::jsonb) = 'object'
                AND jsonb_typeof("ChainData"."value"::jsonb->'block') = 'number'
-               AND ("ChainData"."value"::jsonb->>'block') ~ '^[0-9]+$'
-              THEN ("ChainData"."value"::jsonb->>'block')::numeric <= 9007199254740991
+               AND ("ChainData"."value"::jsonb->>'block') !~ '[eE][+-]?[0-9]{4,}'
+              THEN ("ChainData"."value"::jsonb->>'block')::numeric >= 0
+               AND ("ChainData"."value"::jsonb->>'block')::numeric <= 9007199254740991
+               AND ("ChainData"."value"::jsonb->>'block')::numeric = trunc(("ChainData"."value"::jsonb->>'block')::numeric)
                AND ("ChainData"."value"::jsonb->>'block')::numeric >= ${BigInt(block)}
               ELSE FALSE
             END,
@@ -117,8 +119,10 @@ export function createPrismaChainDataCheckpointStore(
               CASE
                 WHEN jsonb_typeof("value"::jsonb) = 'object'
                  AND jsonb_typeof("value"::jsonb->'block') = 'number'
-                 AND ("value"::jsonb->>'block') ~ '^[0-9]+$'
-                THEN ("value"::jsonb->>'block')::numeric <= 9007199254740991
+                 AND ("value"::jsonb->>'block') !~ '[eE][+-]?[0-9]{4,}'
+                THEN ("value"::jsonb->>'block')::numeric >= 0
+                 AND ("value"::jsonb->>'block')::numeric <= 9007199254740991
+                 AND ("value"::jsonb->>'block')::numeric = trunc(("value"::jsonb->>'block')::numeric)
                  AND ("value"::jsonb->>'block')::numeric > ${BigInt(savedBlock)}
                 ELSE FALSE
               END,
