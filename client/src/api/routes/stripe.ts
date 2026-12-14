@@ -28,6 +28,7 @@ import type { Event as StripeEvent } from 'stripe/cjs/resources/Events'
 import { prisma } from '../../prismaClient'
 import { getSponsorService, isSponsorError } from '../../services/SponsorService'
 import { getCawPriceCache } from '../../services/ChainSyncService'
+import { evaluateStripeCheckoutFulfillment } from './stripeWebhookGuard'
 
 // The canonical API version for this stripe package release. Must match exactly
 // what the stripe npm package exports as ApiVersion ('2026-04-22.dahlia').
@@ -196,12 +197,23 @@ router.post('/webhook', async (req: Request, res: Response) => {
     return res.status(400).json({ error: 'Invalid webhook signature' })
   }
 
-  // Only handle checkout.session.completed. All others are ignored (idempotent).
-  if (event.type !== 'checkout.session.completed') {
+  const decision = evaluateStripeCheckoutFulfillment(event)
+  if (!decision.shouldFulfill) {
+    if (decision.reason === 'payment_not_paid') {
+      console.warn(
+        `[Stripe] Skipping checkout fulfillment for session ${decision.sessionId ?? 'unknown'}: payment_status=${String(decision.paymentStatus)}`,
+      )
+      return res.json({
+        received: true,
+        skipped: true,
+        reason: 'payment_not_paid',
+        paymentStatus: decision.paymentStatus,
+      })
+    }
     return res.json({ received: true })
   }
 
-  const session = event.data.object as StripeCheckoutSession
+  const session = decision.session as StripeCheckoutSession
 
   const { username, walletAddress, depositAmountUsd: depositAmountUsdStr, networkId: networkIdStr } =
     session.metadata ?? {}
