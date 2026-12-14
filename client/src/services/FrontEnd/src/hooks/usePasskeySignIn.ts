@@ -25,7 +25,13 @@ import { baseSepolia } from 'wagmi/chains'
 import { apiFetch, retryOnIndexing } from '~/api/client'
 import { signWithPasskeyDiscoverable } from '~/services/identity/passkey'
 import { buildPrfSalt, prfSecretToAesKey } from '~/services/identity/prf'
-import { decryptBackupBlobWithKey, validatePrfBackupBlobShape } from '~/services/identity/backupBlob'
+import { decryptBackupBlobWithKey } from '~/services/identity/backupBlob'
+import {
+  assertDmPublicKeyMatchesServer,
+  fetchServerDmPublicKey,
+  selectDmPrfBlob,
+  type WalletBlobRetrievePayload,
+} from '~/services/identity/dmKeyResolution'
 import { privateKeyToAccount } from 'viem/accounts'
 import { useIdentitySigning } from '~/components/identity/IdentitySigningProvider'
 import { useAuthStore } from '~/store/authStore'
@@ -252,20 +258,25 @@ export function usePasskeySignIn(): UsePasskeySignIn {
         let recoveryKey: Uint8Array | null = null
         try {
           if (hasCachedKeyPair(profile.tokenId)) return // already primed above
-          const { prfBlob } = await apiFetch<{ prfBlob: string | null }>(
+          const retrieveRes = await apiFetch<WalletBlobRetrievePayload>(
             '/api/wallet/blob/retrieve',
             { method: 'POST', body: JSON.stringify({ address: ownerAddr }) },
           )
-          if (!prfBlob) return
-          const parsed = JSON.parse(prfBlob)
-          if (!validatePrfBackupBlobShape(parsed)) return
+          const parsed = selectDmPrfBlob(retrieveRes)
+          if (!parsed) return
           const aesKey = await prfSecretToAesKey(signInPrfSecret)
           recoveryKey = await decryptBackupBlobWithKey(parsed, aesKey)
           let hex = '0x'
           for (let i = 0; i < recoveryKey.length; i++) hex += recoveryKey[i].toString(16).padStart(2, '0')
           const acct = privateKeyToAccount(hex as `0x${string}`)
           const dmSign = (m: string): Promise<string> => acct.signMessage({ message: m }).then(s => s as string)
-          await deriveKeyPair(dmSign, profile.tokenId, uname)
+          const derived = await deriveKeyPair(dmSign, profile.tokenId, uname)
+          const serverPubKey = await fetchServerDmPublicKey(profile.tokenId)
+          assertDmPublicKeyMatchesServer({
+            tokenId: profile.tokenId,
+            derivedPublicKeyHex: derived.publicKeyHex,
+            serverPublicKey: serverPubKey,
+          })
           console.log('[passkey-signin:dm] DMs restored via PRF (no password) for tokenId', profile.tokenId)
         } catch {
           /* /messages vault-password path covers it */
