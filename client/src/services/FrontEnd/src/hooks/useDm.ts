@@ -22,6 +22,14 @@ import {
 import { useDmUnreadStore } from '~/store/dmUnreadStore'
 import { decryptBackupBlob, validateBackupBlobShape, decryptBackupBlobWithKey, encryptBackupBlobWithKey, validatePrfBackupBlobShape } from '~/services/identity/backupBlob'
 import { signWithPasskey } from '~/services/identity/passkey'
+import {
+  assertDmPublicKeyMatchesServer,
+  DmKeyMismatchError,
+  fetchServerDmPublicKey,
+  selectDmPasswordBlob,
+  selectDmPrfBlob,
+  type WalletBlobRetrievePayload,
+} from '~/services/identity/dmKeyResolution'
 import { getPasskeyCredential } from '~/constants/passkeyStorage'
 import { buildPrfSalt, prfSecretToAesKey, prfCapableForCredential, markPrfCapable } from '~/services/identity/prf'
 import { privateKeyToAccount } from 'viem/accounts'
@@ -433,15 +441,13 @@ export function useDmClient(tokenId?: number, username?: string) {
       markPrfCapable(credentialId, !!result.prfSecret)
       if (!result.prfSecret) return null // authenticator didn't return a PRF secret
 
-      const { prfBlob } = await apiFetch<{ blob: string; prfBlob: string | null }>(
+      const retrieveRes = await apiFetch<WalletBlobRetrievePayload>(
         '/api/wallet/blob/retrieve', {
           method: 'POST', headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ address: ownerAddress, challenge, signature: result.sig }),
         })
-      if (!prfBlob) return null // no PRF blob enrolled yet → password path (which enrolls one)
-
-      const parsed = JSON.parse(prfBlob)
-      if (!validatePrfBackupBlobShape(parsed)) return null
+      const parsed = selectDmPrfBlob(retrieveRes)
+      if (!parsed) return null // no PRF blob enrolled yet → password path (which enrolls one)
 
       const aesKey = await prfSecretToAesKey(result.prfSecret)
       let recoveryKey: Uint8Array | null = null
@@ -450,11 +456,19 @@ export function useDmClient(tokenId?: number, username?: string) {
         const acct = privateKeyToAccount(bytesToHex(recoveryKey))
         const dmSignMessage = (msg: string): Promise<string> =>
           acct.signMessage({ message: msg }).then(sig => sig as string)
-        return await deriveKeyPair(dmSignMessage, tokenId, username)
+        const derived = await deriveKeyPair(dmSignMessage, tokenId, username)
+        const serverPubKey = await fetchServerDmPublicKey(tokenId)
+        assertDmPublicKeyMatchesServer({
+          tokenId,
+          derivedPublicKeyHex: derived.publicKeyHex,
+          serverPublicKey: serverPubKey,
+        })
+        return derived
       } finally {
         recoveryKey?.fill(0)
       }
     } catch (e) {
+      if (e instanceof DmKeyMismatchError) throw e
       console.warn('[DM][prf] PRF recovery failed; falling back to vault password:', e)
       return null
     }
@@ -486,16 +500,16 @@ export function useDmClient(tokenId?: number, username?: string) {
       const aesKey = await prfSecretToAesKey(result.prfSecret)
       const addr = ownerAddress as `0x${string}`
       const prfBlob = await encryptBackupBlobWithKey(recoveryKey, aesKey, addr)
-      await apiFetch('/api/wallet/blob/prf', {
+      await apiFetch('/api/wallet/blob/dm', {
         method: 'POST', headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           address: ownerAddress,
-          prfBlob: JSON.stringify(prfBlob),
+          dmPrfBlob: JSON.stringify(prfBlob),
           challenge,
           signature: result.sig,
         }),
       })
-      console.log('[DM][prf] enrolled PRF blob — future cold loads skip the password')
+      console.log('[DM][prf] enrolled DM PRF blob — future cold loads skip the password')
     } catch (e) {
       console.warn('[DM][prf] PRF enrollment skipped (non-fatal):', e)
     }
@@ -552,19 +566,20 @@ export function useDmClient(tokenId?: number, username?: string) {
     }
 
     // Step 4: Retrieve the blob (server validates the passkey assertion on-chain).
-    let blobJson: unknown
+    let selected: { blob: ReturnType<typeof selectDmPasswordBlob> extends infer R ? NonNullable<R>['blob'] : never; usedLegacyBlob: boolean } | null = null
     try {
-      const retrieveRes = await apiFetch<{ blob: string }>('/api/wallet/blob/retrieve', {
+      const retrieveRes = await apiFetch<WalletBlobRetrievePayload>('/api/wallet/blob/retrieve', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ address: ownerAddress, challenge, signature }),
       })
-      blobJson = JSON.parse(retrieveRes.blob)
+      selected = selectDmPasswordBlob(retrieveRes)
     } catch {
       // Blob unavailable or passkey assertion rejected
       return null
     }
-    if (!validateBackupBlobShape(blobJson)) return null
+    if (!selected) return null
+    const { blob: blobJson, usedLegacyBlob } = selected
 
     // Step 5: Decrypt the blob with the vault password. On a wrong password,
     // re-prompt inline (up to a few tries) with the error shown — the passkey
@@ -599,9 +614,35 @@ export function useDmClient(tokenId?: number, username?: string) {
       const dmSignMessage = (msg: string): Promise<string> =>
         acct.signMessage({ message: msg }).then(sig => sig as string)
       const derived = await deriveKeyPair(dmSignMessage, tokenId, username)
-      // Opportunistic PRF migration: now that we hold the recovery key (via the
-      // password), enrol a PRF blob so the NEXT cold load needs no password.
-      // Await it (one extra Face ID) BEFORE zeroing recoveryKey; non-fatal.
+
+      // Enforce public-key match against server DmIdentity BEFORE caching or
+      // migrating dmBlob / dmPrfBlob.
+      const serverPubKey = await fetchServerDmPublicKey(tokenId)
+      assertDmPublicKeyMatchesServer({
+        tokenId,
+        derivedPublicKeyHex: derived.publicKeyHex,
+        serverPublicKey: serverPubKey,
+      })
+
+      // Opportunistic migration from legacy blob -> decoupled dmBlob
+      // (session-authed first-write, non-fatal).
+      if (usedLegacyBlob) {
+        try {
+          await apiFetch('/api/wallet/blob/dm', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              address: ownerAddress,
+              dmBlob: JSON.stringify(blobJson),
+            }),
+          })
+        } catch {
+          // Non-fatal: dmBlob may already exist or session may not cover write
+        }
+      }
+
+      // Opportunistic PRF migration: now that we hold the verified DM seed,
+      // enrol dmPrfBlob so the NEXT cold load needs no password.
       await _maybeEnrollPrf(ownerAddress, recoveryKey)
       return derived
     } finally {

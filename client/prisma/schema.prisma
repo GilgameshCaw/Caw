@@ -1358,6 +1358,9 @@ model WalletBlob {
   blob           String // the password-encrypted BackupBlob JSON envelope (ciphertext only)
   prfBlob        String? // optional PRF-wrapped PrfBackupBlob JSON (ciphertext only) — lets a passkey biometric unlock DMs with no vault password. Same recovery key, wrapped under the WebAuthn PRF secret. Server cannot decrypt either blob.
   sessionPrfBlob String? // optional PRF-wrapped Quick Sign session bundle (ciphertext only) — lets the on-chain session key ROAM to a new device via the passkey (Face ID unwraps the same session key, whose on-chain registration is still valid). Wrapped under the WebAuthn PRF secret; server cannot decrypt.
+  dmBlob         String? // optional password-encrypted DM E2EE root seed envelope (decoupled from ecdsaFallback rotation)
+  dmPrfBlob      String? // optional PRF-wrapped DM E2EE root seed envelope (decoupled from ecdsaFallback rotation)
+  version        Int      @default(1) // monotonically increasing optimistic-concurrency version
   email          String? // optional: address the durable backstop was emailed to
   createdAt      DateTime @default(now())
   updatedAt      DateTime @updatedAt

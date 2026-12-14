@@ -45,6 +45,12 @@ import { CAW_ADDRESS } from '~/../../../abi/addresses'
 import { smartEoaAbi } from '~/../../../abi/generated'
 import { useSmartEoaExecute, type ExecCall } from '~/hooks/useSmartEoaExecute'
 import { useSmartEoaManagement } from '~/hooks/useSmartEoaManagement'
+import { signWithPasskey } from '~/services/identity/passkey'
+import { buildPrfSalt } from '~/services/identity/prf'
+import {
+  tryReencryptDmBlobForRotation,
+  type WalletBlobRetrievePayload,
+} from '~/services/identity/dmKeyResolution'
 import AddPasskeyDialog, { type PendingPasskeyRow } from './AddPasskeyDialog'
 import RotateEcdsaFallbackDialog from './RotateEcdsaFallbackDialog'
 import ReDownloadBackupDialog from './ReDownloadBackupDialog'
@@ -268,51 +274,234 @@ function IdentitySectionInner({
   //
   // NOTE: the user must hold liquid CAW in their EOA (not just L2-deposited).
   // If the EOA balance is zero the batch will revert on the fee transfer.
+  const checkDmReencrypt = useCallback(
+    async (currentPassword: string, newPassword: string): Promise<'verified' | 'failed'> => {
+      if (!eoaAccount || !activeToken?.tokenId) return 'failed'
+      try {
+        const existingBlobs = await apiFetch<WalletBlobRetrievePayload>(
+          '/api/wallet/blob/retrieve',
+          {
+            method: 'POST',
+            body: JSON.stringify({ address: eoaAccount }),
+          },
+        )
+        const res = await tryReencryptDmBlobForRotation({
+          existingBlobs,
+          newPassword,
+          ownerAddress: eoaAccount,
+          tokenId: activeToken.tokenId,
+          username,
+          currentPassword,
+        })
+        return res.status === 'reencrypted' ? 'verified' : 'failed'
+      } catch {
+        return 'failed'
+      }
+    },
+    [eoaAccount, activeToken?.tokenId, username],
+  )
+
+  const fetchExpectedWalletBlobVersion = useCallback(async (): Promise<number> => {
+    if (!eoaAccount) return 0
+    try {
+      const res = await apiFetch<WalletBlobRetrievePayload>('/api/wallet/blob/retrieve', {
+        method: 'POST',
+        body: JSON.stringify({ address: eoaAccount }),
+      })
+      return typeof res?.version === 'number' ? res.version : 1
+    } catch {
+      return 0
+    }
+  }, [eoaAccount])
+
+  const syncWalletBlob = useCallback(
+    async (
+      blobJson: string,
+      opts?: {
+        currentPassword?: string
+        newPassword?: string
+        newEcdsaAddress?: `0x${string}`
+        expectedVersion?: number
+      },
+    ): Promise<void | { dmReencryptPreservedOldPassword?: boolean }> => {
+      if (!eoaAccount) throw new Error('No passkey wallet connected.')
+      if (!localCredentialId) {
+        throw new Error('No passkey credential found on this device.')
+      }
+
+      // Pre-sync on-chain verification: abort if a newer rotation already
+      // superseded this recovery key on-chain.
+      if (opts?.newEcdsaAddress && publicClient) {
+        let onChainFallback: `0x${string}` | undefined
+        try {
+          const latestState = await readPasskeyState(publicClient, eoaAccount)
+          onChainFallback = latestState.ecdsaFallbackAddress
+        } catch {
+          // Best-effort read; proceed if RPC read fails.
+        }
+        if (
+          onChainFallback &&
+          onChainFallback.toLowerCase() !== opts.newEcdsaAddress.toLowerCase()
+        ) {
+          throw new Error(t('identity.rotate_fallback.stale_onchain_mismatch'))
+        }
+      }
+
+      const { challenge } = await apiFetch<{ challenge: `0x${string}` }>(
+        '/api/wallet/blob/challenge',
+        {
+          method: 'POST',
+          body: JSON.stringify({ address: eoaAccount }),
+        },
+      )
+
+      const prfSalt = await buildPrfSalt(eoaAccount).catch(() => undefined)
+      const passkeyRes = await signWithPasskey({
+        credentialId: localCredentialId,
+        digest: challenge,
+        rpId: window.location.hostname,
+        ...(prfSalt ? { prfSalt } : {}),
+      })
+
+      let reencryptedDmBlob: string | undefined
+      let dmReencryptPreservedOldPassword = false
+
+      if (opts?.newPassword && activeToken?.tokenId) {
+        try {
+          const existingBlobs = await apiFetch<WalletBlobRetrievePayload>(
+            '/api/wallet/blob/retrieve',
+            {
+              method: 'POST',
+              body: JSON.stringify({ address: eoaAccount }),
+            },
+          )
+          const reencryptRes = await tryReencryptDmBlobForRotation({
+            existingBlobs,
+            newPassword: opts.newPassword,
+            ownerAddress: eoaAccount,
+            tokenId: activeToken.tokenId,
+            username,
+            currentPassword: opts.currentPassword,
+            prfSecret: passkeyRes.prfSecret,
+          })
+          if (reencryptRes.status === 'reencrypted') {
+            reencryptedDmBlob = reencryptRes.dmBlob
+          } else {
+            dmReencryptPreservedOldPassword = true
+          }
+        } catch {
+          dmReencryptPreservedOldPassword = true
+        }
+      }
+
+      try {
+        await apiFetch('/api/wallet/blob', {
+          method: 'PUT',
+          body: JSON.stringify({
+            address: eoaAccount,
+            blob: blobJson,
+            ...(reencryptedDmBlob ? { dmBlob: reencryptedDmBlob } : {}),
+            expectedVersion: opts?.expectedVersion ?? 0,
+            challenge,
+            signature: passkeyRes.signature,
+          }),
+        })
+      } catch (err: unknown) {
+        const status = (err as { status?: number } | null)?.status
+        const msg = err instanceof Error ? err.message : ''
+        if (status === 409 || /409|STALE_BACKUP_VERSION|Stale backup version/i.test(msg)) {
+          throw new Error(t('identity.rotate_fallback.stale_version_conflict'))
+        }
+        throw err
+      }
+
+      if (dmReencryptPreservedOldPassword) {
+        return { dmReencryptPreservedOldPassword: true }
+      }
+    },
+    [eoaAccount, localCredentialId, publicClient, activeToken?.tokenId, username, t],
+  )
+
   const handleRotate = useCallback(
-    async (newEcdsaAddress: `0x${string}`, _blobJson: string): Promise<void> => {
+    async (
+      newEcdsaAddress: `0x${string}`,
+      blobJson: string,
+      opts?: { currentPassword?: string; newPassword?: string; expectedVersion?: number },
+    ): Promise<void | { serverSyncFailed?: boolean; serverSyncError?: string; dmReencryptPreservedOldPassword?: boolean }> => {
       if (!eoaAccount) throw new Error('No passkey wallet connected.')
 
-      // 1. Fetch the execute fee quote.
-      const quote = await apiFetch<SponsorExecuteQuote>('/api/sponsor/execute-quote')
-      if (!quote.priceAvailable) {
-        throw new Error('CAW fee pricing is temporarily unavailable. Try again shortly.')
-      }
-      const feeCaw = BigInt(quote.minFeeCawWei)
-
-      // 2. Build the management sig for rotateEcdsaFallback.
-      //    params = abi.encode(newFallback) — matches contract's abi.encode(newFallback).
-      const params = encodeAbiParameters(
-        [{ type: 'address' }],
-        [newEcdsaAddress],
-      ) as `0x${string}`
-      const mgmtSig = await signManagement('rotateEcdsaFallback', params)
-
-      // 3. Build the batch.
-      //    Call 1: rotateEcdsaFallback (selector 0xd76393e7)
-      const call1: ExecCall = {
-        to: eoaAccount,
-        value: 0n,
-        data: encodeFunctionData({
-          abi: smartEoaAbi,
-          functionName: 'rotateEcdsaFallback',
-          args: [newEcdsaAddress, mgmtSig],
-        }),
-      }
-      //    Call 2: pay CAW fee to relayer
-      const call2: ExecCall = {
-        to: CAW_ADDRESS,
-        value: 0n,
-        data: encodeFunctionData({
-          abi: erc20Abi,
-          functionName: 'transfer',
-          args: [quote.relayer, feeCaw],
-        }),
+      // 0. Pre-retry check: if a previous attempt already confirmed on-chain
+      //    (e.g. dropped network response), skip submitting a duplicate tx and
+      //    jump straight to syncing the server WalletBlob.
+      let alreadyRotatedOnChain = false
+      try {
+        const latestState = await readPasskeyState(publicClient, eoaAccount)
+        if (
+          latestState.ecdsaFallbackAddress?.toLowerCase() ===
+          newEcdsaAddress.toLowerCase()
+        ) {
+          alreadyRotatedOnChain = true
+        }
+      } catch {
+        // Best-effort check — proceed with on-chain rotation if state read fails.
       }
 
-      // 4. Sign the batch with the passkey and POST to /api/sponsor/execute.
-      await smartEoaExecute([call1, call2])
+      if (!alreadyRotatedOnChain) {
+        // 1. Fetch the execute fee quote.
+        const quote = await apiFetch<SponsorExecuteQuote>('/api/sponsor/execute-quote')
+        if (!quote.priceAvailable) {
+          throw new Error('CAW fee pricing is temporarily unavailable. Try again shortly.')
+        }
+        const feeCaw = BigInt(quote.minFeeCawWei)
+
+        // 2. Build the management sig for rotateEcdsaFallback.
+        //    params = abi.encode(newFallback) — matches contract's abi.encode(newFallback).
+        const params = encodeAbiParameters(
+          [{ type: 'address' }],
+          [newEcdsaAddress],
+        ) as `0x${string}`
+        const mgmtSig = await signManagement('rotateEcdsaFallback', params)
+
+        // 3. Build the batch.
+        //    Call 1: rotateEcdsaFallback (selector 0xd76393e7)
+        const call1: ExecCall = {
+          to: eoaAccount,
+          value: 0n,
+          data: encodeFunctionData({
+            abi: smartEoaAbi,
+            functionName: 'rotateEcdsaFallback',
+            args: [newEcdsaAddress, mgmtSig],
+          }),
+        }
+        //    Call 2: pay CAW fee to relayer
+        const call2: ExecCall = {
+          to: CAW_ADDRESS,
+          value: 0n,
+          data: encodeFunctionData({
+            abi: erc20Abi,
+            functionName: 'transfer',
+            args: [quote.relayer, feeCaw],
+          }),
+        }
+
+        // 4. Sign the batch with the passkey and POST to /api/sponsor/execute.
+        await smartEoaExecute([call1, call2])
+      }
+
+      // 5. Sync the rotated encrypted backup to the server WalletBlob via
+      //    passkey-gated PUT /api/wallet/blob.
+      //    Do not throw on failure — on-chain rotation already succeeded.
+      try {
+        return await syncWalletBlob(blobJson, { ...opts, newEcdsaAddress })
+      } catch (err) {
+        console.warn('[IdentitySection] Failed to sync rotated wallet blob to server:', err)
+        return {
+          serverSyncFailed: true,
+          serverSyncError: err instanceof Error ? err.message : undefined,
+        }
+      }
     },
-    [eoaAccount, signManagement, smartEoaExecute],
+    [eoaAccount, publicClient, signManagement, smartEoaExecute, syncWalletBlob],
   )
 
   const strongClass = isDark ? 'text-white' : 'text-gray-900'
@@ -670,6 +859,9 @@ function IdentitySectionInner({
         currentFallbackAddress={ecdsaFallbackAddress}
         needsEthFunding={false}
         onRotate={handleRotate}
+        onRetrySync={syncWalletBlob}
+        onFetchExpectedVersion={fetchExpectedWalletBlobVersion}
+        onCheckDmReencrypt={checkDmReencrypt}
         username={username}
       />
 
