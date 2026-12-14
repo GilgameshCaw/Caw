@@ -75,6 +75,8 @@ type Config = z.infer<typeof Config>
 // Redis checkpoint helpers
 // ──────────────────────────────────────────────────────────────────────────────
 
+export type ChainDataCheckpointStore = Pick<typeof prisma.chainData, 'findUnique' | 'upsert' | 'deleteMany'>
+
 const cpKey = (chain: string, contract: string) =>
   `sponsor-repay-indexer:${chain}:${contract.toLowerCase()}:last-block`
 
@@ -82,16 +84,53 @@ async function saveCheckpoint(redis: Pick<Redis, 'set'>, key: string, block: num
   await redis.set(key, String(block))
 }
 
+async function loadBackupCheckpoint(chainData: ChainDataCheckpointStore, key: string): Promise<number | null> {
+  const row = await chainData.findUnique({ where: { key }, select: { value: true } })
+  const block = (row?.value as { block?: unknown } | null | undefined)?.block
+  return typeof block === 'number' && Number.isInteger(block) && block >= 0 ? block : null
+}
+
+async function saveBackupCheckpoint(chainData: ChainDataCheckpointStore, key: string, block: number): Promise<void> {
+  await chainData.upsert({
+    where: { key },
+    create: { key, value: { block } },
+    update: { value: { block } },
+  })
+}
+
+async function clearBackupCheckpoint(chainData: ChainDataCheckpointStore, key: string): Promise<void> {
+  await chainData.deleteMany({ where: { key } })
+}
+
 export async function resolveStartBlock(opts: {
   redis: Pick<Redis, 'get'>
   cpKey: string
   configuredStartBlock?: number
   getBlockNumber: () => Promise<number>
+  chainData?: ChainDataCheckpointStore
 }): Promise<number | null> {
-  const stored = await opts.redis.get(opts.cpKey)
-  if (stored !== null && stored !== '') {
-    const parsed = parseInt(stored, 10)
-    if (Number.isFinite(parsed) && parsed >= 0) return parsed
+  let redisBlock: number | null = null
+  try {
+    const stored = await opts.redis.get(opts.cpKey)
+    if (stored !== null && stored !== '') {
+      const parsed = parseInt(stored, 10)
+      if (Number.isInteger(parsed) && parsed >= 0) redisBlock = parsed
+    }
+  } catch (err: any) {
+    console.warn(`[SponsorRepayIndexer] Redis checkpoint read failed for ${opts.cpKey}:`, err?.message || err)
+  }
+
+  let backupBlock: number | null = null
+  if (opts.chainData) {
+    try {
+      backupBlock = await loadBackupCheckpoint(opts.chainData, opts.cpKey)
+    } catch (err: any) {
+      console.warn(`[SponsorRepayIndexer] ChainData backup checkpoint read failed for ${opts.cpKey}:`, err?.message || err)
+    }
+  }
+
+  if (redisBlock !== null || backupBlock !== null) {
+    return Math.max(redisBlock ?? -1, backupBlock ?? -1)
   }
   if (opts.configuredStartBlock !== undefined) {
     return opts.configuredStartBlock
@@ -274,11 +313,37 @@ export function makePollLoop(opts: {
   heartbeat:   (name?: string) => void
   processEvents: (events: ethers.EventLog[]) => Promise<void>
   alive:       () => boolean
+  chainData?:  ChainDataCheckpointStore
 }): { stop: () => void; start: () => void; pollOnce: () => Promise<void> } {
   let timer: ReturnType<typeof setTimeout> | null = null
   let lastBlock: number | null = opts.startBlock
   let pendingAnchor: number | null = null
   let persistedBlock: number | null = opts.startBlock
+  let backupNeedsCleanup = true
+
+  const persistCheckpoint = async (block: number): Promise<'redis' | 'backup'> => {
+    try {
+      await saveCheckpoint(opts.redis, opts.cpKey, block)
+      if (opts.chainData && backupNeedsCleanup) {
+        await clearBackupCheckpoint(opts.chainData, opts.cpKey).catch((err: any) => {
+          console.warn(`[${opts.label}] Failed to clear ChainData backup checkpoint:`, err?.message || err)
+        })
+        backupNeedsCleanup = false
+      }
+      return 'redis'
+    } catch (redisErr: any) {
+      if (!opts.chainData) throw redisErr
+      try {
+        await saveBackupCheckpoint(opts.chainData, opts.cpKey, block)
+        backupNeedsCleanup = true
+        console.warn(`[${opts.label}] Redis checkpoint write failed; persisted fallback checkpoint block=${block} in ChainData:`, redisErr?.message || redisErr)
+        return 'backup'
+      } catch (backupErr: any) {
+        console.error(`[${opts.label}] Both Redis and ChainData checkpoint writes failed for block=${block}:`, backupErr?.message || backupErr)
+        throw backupErr
+      }
+    }
+  }
 
   const poll = async () => {
     if (!opts.alive()) return
@@ -292,7 +357,13 @@ export function makePollLoop(opts: {
         if (pendingAnchor === null) {
           pendingAnchor = Math.max(0, current - 1)
         }
-        await saveCheckpoint(opts.redis, opts.cpKey, pendingAnchor)
+        const savedTo = await persistCheckpoint(pendingAnchor)
+        if (savedTo !== 'redis') {
+          // Fallback saved in ChainData for crash recovery; keep lastBlock null
+          // in memory so this live process waits for Redis recovery and scans
+          // the full outage window once Redis is back.
+          return
+        }
         lastBlock = pendingAnchor
         persistedBlock = pendingAnchor
         pendingAnchor = null
@@ -331,13 +402,17 @@ export function makePollLoop(opts: {
         }
 
         lastBlock = to
-        await saveCheckpoint(opts.redis, opts.cpKey, to)
-        persistedBlock = to
+        const savedTo = await persistCheckpoint(to)
+        if (savedTo === 'redis') {
+          persistedBlock = to
+        }
       } else if (lastBlock !== null && (persistedBlock === null || persistedBlock < lastBlock)) {
         // Previous tick processed events and advanced in-memory lastBlock, but
-        // saveCheckpoint failed. Retry persistence even if chain head is idle.
-        await saveCheckpoint(opts.redis, opts.cpKey, lastBlock)
-        persistedBlock = lastBlock
+        // Redis checkpoint write failed. Retry Redis persistence even if chain head is idle.
+        const savedTo = await persistCheckpoint(lastBlock)
+        if (savedTo === 'redis') {
+          persistedBlock = lastBlock
+        }
       }
       opts.heartbeat(opts.label)
     } catch (err: any) {
@@ -400,6 +475,7 @@ export const sponsorRepayIndexerService: Service = {
           cpKey: l1CpKey,
           configuredStartBlock: cfg.l1StartBlock,
           getBlockNumber: () => l1Provider.getBlockNumber(),
+          chainData: prisma.chainData,
         })
 
         console.log(`[SponsorRepayIndexer:L1] Starting — minter=${minterAddress} chainId=${cfg.l1ChainId} fromBlock=${l1Start}`)
@@ -415,6 +491,7 @@ export const sponsorRepayIndexerService: Service = {
           pollMs:   cfg.pollIntervalMs,
           heartbeat: ctx.heartbeat,
           alive:    () => isAlive,
+          chainData: prisma.chainData,
           processEvents: async (events) => {
             for (const ev of events) {
               if (!ev.args) continue
@@ -442,6 +519,7 @@ export const sponsorRepayIndexerService: Service = {
           cpKey: l2CpKey,
           configuredStartBlock: cfg.l2StartBlock,
           getBlockNumber: () => l2Provider.getBlockNumber(),
+          chainData: prisma.chainData,
         })
 
         console.log(`[SponsorRepayIndexer:L2] Starting — ledger=${ledgerAddress} chainId=${cfg.l2ChainId} fromBlock=${l2Start}`)
@@ -457,6 +535,7 @@ export const sponsorRepayIndexerService: Service = {
           pollMs:   cfg.pollIntervalMs,
           heartbeat: ctx.heartbeat,
           alive:    () => isAlive,
+          chainData: prisma.chainData,
           processEvents: async (events) => {
             for (const ev of events) {
               if (!ev.args) continue

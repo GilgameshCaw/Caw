@@ -430,4 +430,254 @@ describe('SponsorRepayIndexer replay idempotency & startup startBlock', () => {
     expect(row.txHashSet).to.equal('0xl1_race_tx')
     expect(store.getUpdateCalls()).to.equal(1)
   })
+
+  describe('ChainData fallback checkpoint persistence', () => {
+    function createInMemoryChainData(opts?: { failUpsert?: boolean }) {
+      const store = new Map<string, any>()
+      let upsertCalls = 0
+      let deleteCalls = 0
+      const chainData = {
+        findUnique: async ({ where }: any) => {
+          return store.has(where.key) ? { value: store.get(where.key) } : null
+        },
+        upsert: async ({ where, create, update }: any) => {
+          upsertCalls++
+          if (opts?.failUpsert) throw new Error('PostgreSQL connection refused')
+          const val = store.has(where.key) ? update.value : create.value
+          store.set(where.key, val)
+          return { key: where.key, value: val }
+        },
+        deleteMany: async ({ where }: any) => {
+          deleteCalls++
+          const existed = store.delete(where.key)
+          return { count: existed ? 1 : 0 }
+        },
+      }
+      return {
+        chainData: chainData as any,
+        get: (key: string) => store.get(key),
+        getUpsertCalls: () => upsertCalls,
+        getDeleteCalls: () => deleteCalls,
+      }
+    }
+
+    it('1. persists initial pendingAnchor to ChainData when Redis fails, and recovers full window after simulated restart', async () => {
+      const cd = createInMemoryChainData()
+      const cpKey = 'test:cp:cd-anchor'
+      let alive1 = true
+
+      // Process 1: Redis SET fails on initial null-anchor tick (head=100) -> saves 99 in ChainData
+      const loop1 = makePollLoop({
+        label: 'SponsorRepayIndexer:CD1',
+        provider: { getBlockNumber: async () => 100 },
+        contract: {
+          filters: { SponsorRepayRegistered: () => ({}) } as any,
+          queryFilter: async () => [],
+        },
+        redis: {
+          set: async () => { throw new Error('Redis down') },
+        },
+        cpKey,
+        startBlock: null,
+        maxBlocks: 10_000,
+        pollMs: 60_000,
+        heartbeat: () => {},
+        processEvents: async () => {},
+        alive: () => alive1,
+        chainData: cd.chainData,
+      })
+
+      try {
+        await loop1.pollOnce()
+        expect(cd.get(cpKey)).to.deep.equal({ block: 99 })
+      } finally {
+        alive1 = false
+        loop1.stop()
+      }
+
+      // Process 2 (after SIGKILL/restart): Redis is empty/recovered, head is now 105
+      const recoveredStart = await resolveStartBlock({
+        redis: { get: async () => null },
+        cpKey,
+        getBlockNumber: async () => 105,
+        chainData: cd.chainData,
+      })
+      expect(recoveredStart).to.equal(99)
+
+      const queriedRanges: Array<[number, number]> = []
+      const savedRedis: number[] = []
+      let alive2 = true
+      const loop2 = makePollLoop({
+        label: 'SponsorRepayIndexer:CD2',
+        provider: { getBlockNumber: async () => 105 },
+        contract: {
+          filters: { SponsorRepayRegistered: () => ({}) } as any,
+          queryFilter: async (_f: any, from: any, to: any) => {
+            queriedRanges.push([Number(from), Number(to)])
+            return []
+          },
+        },
+        redis: {
+          set: async (_k: string, v: string) => {
+            savedRedis.push(Number(v))
+            return 'OK' as any
+          },
+        },
+        cpKey,
+        startBlock: recoveredStart,
+        maxBlocks: 10_000,
+        pollMs: 60_000,
+        heartbeat: () => {},
+        processEvents: async () => {},
+        alive: () => alive2,
+        chainData: cd.chainData,
+      })
+
+      try {
+        await loop2.pollOnce()
+        expect(queriedRanges).to.deep.equal([[100, 105]])
+        expect(savedRedis).to.deep.equal([105])
+      } finally {
+        alive2 = false
+        loop2.stop()
+      }
+    })
+
+    it('2. resolves Math.max(redis, ChainData) on restart when ChainData is ahead of stale Redis key', async () => {
+      const cd = createInMemoryChainData()
+      const cpKey = 'test:cp:cd-max'
+      let alive = true
+
+      const loop = makePollLoop({
+        label: 'SponsorRepayIndexer:CDMax',
+        provider: { getBlockNumber: async () => 105 },
+        contract: {
+          filters: { SponsorRepayRegistered: () => ({}) } as any,
+          queryFilter: async () => [],
+        },
+        redis: {
+          set: async () => { throw new Error('Redis down') },
+        },
+        cpKey,
+        startBlock: 100,
+        maxBlocks: 10_000,
+        pollMs: 60_000,
+        heartbeat: () => {},
+        processEvents: async () => {},
+        alive: () => alive,
+        chainData: cd.chainData,
+      })
+
+      try {
+        await loop.pollOnce()
+        expect(cd.get(cpKey)).to.deep.equal({ block: 105 })
+      } finally {
+        alive = false
+        loop.stop()
+      }
+
+      const resolved = await resolveStartBlock({
+        redis: { get: async () => '100' },
+        cpKey,
+        getBlockNumber: async () => 200,
+        chainData: cd.chainData,
+      })
+      expect(resolved).to.equal(105)
+    })
+
+    it('3. cleans up ChainData backup once on Redis recovery and avoids redundant ChainData writes/deletes afterward', async () => {
+      const cd = createInMemoryChainData()
+      const cpKey = 'test:cp:cd-cleanup'
+      let redisFail = true
+      let head = 205
+      let alive = true
+
+      const loop = makePollLoop({
+        label: 'SponsorRepayIndexer:CDCleanup',
+        provider: { getBlockNumber: async () => head },
+        contract: {
+          filters: { SponsorRepayRegistered: () => ({}) } as any,
+          queryFilter: async () => [],
+        },
+        redis: {
+          set: async () => {
+            if (redisFail) throw new Error('Redis down')
+            return 'OK' as any
+          },
+        },
+        cpKey,
+        startBlock: 200,
+        maxBlocks: 10_000,
+        pollMs: 60_000,
+        heartbeat: () => {},
+        processEvents: async () => {},
+        alive: () => alive,
+        chainData: cd.chainData,
+      })
+
+      try {
+        // Tick 1: Redis fails -> ChainData stores 205
+        await loop.pollOnce()
+        expect(cd.get(cpKey)).to.deep.equal({ block: 205 })
+        expect(cd.getUpsertCalls()).to.equal(1)
+        expect(cd.getDeleteCalls()).to.equal(0)
+
+        // Tick 2: Redis recovers (idle head=205) -> Redis persisted, ChainData cleaned once
+        redisFail = false
+        await loop.pollOnce()
+        expect(cd.get(cpKey)).to.equal(undefined)
+        expect(cd.getDeleteCalls()).to.equal(1)
+
+        // Tick 3: Normal advance to 210 -> no redundant ChainData writes or deletes
+        head = 210
+        await loop.pollOnce()
+        expect(cd.getUpsertCalls()).to.equal(1)
+        expect(cd.getDeleteCalls()).to.equal(1)
+      } finally {
+        alive = false
+        loop.stop()
+      }
+    })
+
+    it('4. keeps lastBlock null when both Redis SET and ChainData upsert fail', async () => {
+      const cd = createInMemoryChainData({ failUpsert: true })
+      const cpKey = 'test:cp:cd-both-fail'
+      const queriedRanges: Array<[number, number]> = []
+      let heartbeats = 0
+      let alive = true
+
+      const loop = makePollLoop({
+        label: 'SponsorRepayIndexer:CDBothFail',
+        provider: { getBlockNumber: async () => 300 },
+        contract: {
+          filters: { SponsorRepayRegistered: () => ({}) } as any,
+          queryFilter: async (_f: any, from: any, to: any) => {
+            queriedRanges.push([Number(from), Number(to)])
+            return []
+          },
+        },
+        redis: {
+          set: async () => { throw new Error('Redis down') },
+        },
+        cpKey,
+        startBlock: null,
+        maxBlocks: 10_000,
+        pollMs: 60_000,
+        heartbeat: () => { heartbeats++ },
+        processEvents: async () => {},
+        alive: () => alive,
+        chainData: cd.chainData,
+      })
+
+      try {
+        await loop.pollOnce()
+        expect(cd.getUpsertCalls()).to.equal(1)
+        expect(queriedRanges).to.deep.equal([])
+        expect(heartbeats).to.equal(0)
+      } finally {
+        alive = false
+        loop.stop()
+      }
+    })
+  })
 })
