@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react'
+import React, { useEffect, useMemo, useState } from 'react'
 import {
   decryptBinary,
   unsealAttachmentKey,
@@ -6,6 +6,7 @@ import {
   getCachedPrivateKey,
 } from '~/services/DmCryptoService'
 import { isCanonicalEncryptedUploadUrl } from '~/utils/uploadUrl'
+import { sanitizeDisplayMediaMimeType } from '~/utils/safeMediaMime'
 import ImageLightbox from './ImageLightbox'
 
 interface EncryptedImageProps {
@@ -74,6 +75,8 @@ const EncryptedImage: React.FC<EncryptedImageProps> = ({ url, sealedKey, senderT
   // reliable than `onLoadedMetadata` for "actually has a paintable
   // frame" — Safari in particular often fires metadata well before).
   const [videoReady, setVideoReady] = useState(false)
+  const safeMimeType = useMemo(() => sanitizeDisplayMediaMimeType(mimeType), [mimeType])
+  const isVideo = safeMimeType?.startsWith('video/') ?? false
 
   useEffect(() => {
     // Need EITHER the new sealed-key path (sealedKey + senderPublicKey)
@@ -89,6 +92,17 @@ const EncryptedImage: React.FC<EncryptedImageProps> = ({ url, sealedKey, senderT
 
     const fetchAndDecrypt = async () => {
       try {
+        // Validate sender-controlled MIME type against the non-active media
+        // allowlist BEFORE fetching, decrypting, or creating a same-origin blob: URL.
+        if (!safeMimeType) {
+          if (!cancelled) {
+            setError(true)
+            onError?.()
+            setLoading(false)
+          }
+          return
+        }
+
         // Validate the URL by PATH SHAPE before fetching: encrypted DM
         // attachments are stored under /uploads/encrypted/<16hex>(.<ext>)?
         // by the upload pipeline (randomBytes(8).toString('hex')). Without
@@ -118,12 +132,12 @@ const EncryptedImage: React.FC<EncryptedImageProps> = ({ url, sealedKey, senderT
           attachmentKey = legacySharedSecret!
         }
 
-        const response = await fetch(url)
+        const response = await fetch(url, { credentials: 'omit' })
         if (!response.ok) throw new Error('Fetch failed')
         const encrypted = new Uint8Array(await response.arrayBuffer())
         const decrypted = await decryptBinary(encrypted, attachmentKey)
         if (cancelled) return
-        const blob = new Blob([decrypted], { type: mimeType })
+        const blob = new Blob([decrypted], { type: safeMimeType })
         blobUrl = URL.createObjectURL(blob)
         setObjectUrl(blobUrl)
       } catch (err) {
@@ -143,7 +157,7 @@ const EncryptedImage: React.FC<EncryptedImageProps> = ({ url, sealedKey, senderT
       cancelled = true
       if (blobUrl) URL.revokeObjectURL(blobUrl)
     }
-  }, [url, sealedKey, senderTokenId, senderPublicKey, legacySharedSecret, mimeType])
+  }, [url, sealedKey, senderTokenId, senderPublicKey, legacySharedSecret, safeMimeType])
 
   if (loading) {
     // Size the placeholder to mirror the eventual image's aspect ratio
@@ -170,18 +184,26 @@ const EncryptedImage: React.FC<EncryptedImageProps> = ({ url, sealedKey, senderT
     )
   }
 
-  if (error || !objectUrl) {
+  if (!safeMimeType) {
     return (
       <div className="text-xs text-red-400 p-2 rounded bg-red-900/20">
-        Failed to decrypt {mimeType.startsWith('video/') ? 'video' : 'image'}
+        Unsupported media type
       </div>
     )
   }
 
-  // Dispatch on mimeType so a single component handles encrypted images,
-  // GIFs, and videos. The fetch / decrypt / blob-url flow above is
+  if (error || !objectUrl) {
+    return (
+      <div className="text-xs text-red-400 p-2 rounded bg-red-900/20">
+        Failed to decrypt {isVideo ? 'video' : 'image'}
+      </div>
+    )
+  }
+
+  // Dispatch on normalized safeMimeType so a single component handles encrypted
+  // images, GIFs, and videos. The fetch / decrypt / blob-url flow above is
   // identical for all three; only the rendered element differs.
-  if (mimeType.startsWith('video/')) {
+  if (isVideo) {
     return (
       <div className={`relative ${className || 'max-w-[240px] max-h-[240px]'} rounded-lg overflow-hidden`}>
         <video
