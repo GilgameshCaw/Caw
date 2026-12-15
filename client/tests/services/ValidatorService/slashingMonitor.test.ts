@@ -847,13 +847,16 @@ describe('ValidatorService slashing monitor fixes', () => {
     expect(row.outcome).to.equal('success')
   })
 
-  it('classifies definite broadcast rejections vs uncertain errors and clears sentTxHash via onBroadcastRejected', async () => {
+  it('classifies definite broadcast rejections vs uncertain errors (excluding NONCE_EXPIRED / nonce too low)', async () => {
     expect(isDefiniteBroadcastRejection({ code: 'INSUFFICIENT_FUNDS', message: 'not enough eth' })).to.equal(true)
-    expect(isDefiniteBroadcastRejection({ code: 'NONCE_EXPIRED', message: 'nonce expired' })).to.equal(true)
     expect(isDefiniteBroadcastRejection({ code: 'CALL_EXCEPTION', message: 'reverted' })).to.equal(true)
-    expect(isDefiniteBroadcastRejection({ message: 'execution error: nonce too low' })).to.equal(true)
     expect(isDefiniteBroadcastRejection({ shortMessage: 'intrinsic gas too low' })).to.equal(true)
     expect(isDefiniteBroadcastRejection({ message: 'max fee per gas less than block base fee' })).to.equal(true)
+
+    // NONCE_EXPIRED / nonce too low can happen on automatic retry after the
+    // original tx was accepted and mined, so they must NOT be treated as definite rejections.
+    expect(isDefiniteBroadcastRejection({ code: 'NONCE_EXPIRED', message: 'nonce expired' })).to.equal(false)
+    expect(isDefiniteBroadcastRejection({ message: 'execution error: nonce too low' })).to.equal(false)
 
     expect(isDefiniteBroadcastRejection({ code: 'TIMEOUT', message: 'request timed out' })).to.equal(false)
     expect(isDefiniteBroadcastRejection({ code: 'NETWORK_ERROR', message: 'socket hang up' })).to.equal(false)
@@ -861,13 +864,13 @@ describe('ValidatorService slashing monitor fixes', () => {
     expect(isDefiniteBroadcastRejection({ message: 'replacement transaction underpriced' })).to.equal(false)
     expect(isDefiniteBroadcastRejection(new Error('some unknown rpc 502 error'))).to.equal(false)
 
-    // End-to-end callback check: definite rejection triggers onBroadcastRejected and clears sentTxHash
+    // End-to-end callback check: INSUFFICIENT_FUNDS triggers onBroadcastRejected while preserving sentTxHash
     const fakeSignedTx = '0x02f8650180843b9aca00843b9aca008252089433333333333333333333333333333333333333338080c080a0' + '11'.repeat(32) + 'a0' + '22'.repeat(32)
     const relayFn: any = async () => { throw new Error('should not use fallback') }
     relayFn.populateTransaction = async () => ({ to: '0xRelay', data: '0x1234' })
 
     let sentTxHash: string | undefined
-    let rejectedCalled = false
+    let broadcastDefinitelyRejected = false
     try {
       await sendRelayChallengeWithPrecomputedHash({
         relayContract: { relayChallengeBatch: relayFn },
@@ -877,8 +880,8 @@ describe('ValidatorService slashing monitor fixes', () => {
         },
         provider: {
           broadcastTransaction: async () => {
-            const err: any = new Error('nonce too low')
-            err.code = 'NONCE_EXPIRED'
+            const err: any = new Error('insufficient funds for gas * price + value')
+            err.code = 'INSUFFICIENT_FUNDS'
             throw err
           },
         },
@@ -889,30 +892,165 @@ describe('ValidatorService slashing monitor fixes', () => {
         overrides: { value: 1000n, gasLimit: 260_000n },
         onTxHashComputed: (h) => { sentTxHash = h },
         onBroadcastRejected: () => {
-          rejectedCalled = true
-          sentTxHash = undefined
+          broadcastDefinitelyRejected = true
         },
       })
     } catch {
       // expected
     }
-    expect(rejectedCalled).to.equal(true)
-    expect(sentTxHash).to.equal(undefined)
+    expect(broadcastDefinitelyRejected).to.equal(true)
+    expect(sentTxHash).to.be.a('string')
 
-    // Reconciling with cleared sentTxHash releases immediately (error_released)
+    // Case B: definite rejection + absent on-chain and in mempool across 2 probes -> error_released
     let releasedOutcome: string | undefined
+    let releasedTxHash: string | undefined = 'sentinel'
+    let getTxCalls = 0
     const res = await reconcileUncertainRelayTx({
-      provider: { getTransactionReceipt: async () => null },
+      provider: {
+        getTransactionReceipt: async () => null,
+        getTransaction: async () => {
+          getTxCalls++
+          return null
+        },
+      },
       sentTxHash,
       submissionId: 204,
       holder: '0xholder',
-      releaseLock: (async (_k: any, _s: any, _c: any, outcome: any) => {
+      cacheBypassDelayMs: 0,
+      recheckDelayMs: 0,
+      broadcastDefinitelyRejected,
+      releaseLock: (async (_k: any, _s: any, _c: any, outcome: any, txHash: any) => {
         releasedOutcome = outcome
+        releasedTxHash = txHash
         return true
       }) as any,
     })
+    expect(getTxCalls).to.equal(2)
     expect(res.outcome).to.equal('error_released')
     expect(releasedOutcome).to.equal('error')
+    expect(releasedTxHash).to.equal(undefined)
+  })
+
+  it('reconciles NONCE_EXPIRED retry and definite-rejection errors against on-chain receipt before releasing', async () => {
+    const fakeSignedTx = '0x02f8650180843b9aca00843b9aca008252089433333333333333333333333333333333333333338080c080a0' + '33'.repeat(32) + 'a0' + '44'.repeat(32)
+    const relayFn: any = async () => { throw new Error('should not use fallback') }
+    relayFn.populateTransaction = async () => ({ to: '0xRelay', data: '0x1234' })
+
+    // Case A: 429 retry returns NONCE_EXPIRED after original tx was mined -> sentTxHash preserved -> confirmed_success
+    let sentTxHashA: string | undefined
+    let rejectedA = false
+    try {
+      await sendRelayChallengeWithPrecomputedHash({
+        relayContract: { relayChallengeBatch: relayFn },
+        signer: {
+          populateTransaction: async (req) => ({ ...req, nonce: 7 }),
+          signTransaction: async () => fakeSignedTx,
+        },
+        provider: {
+          broadcastTransaction: async () => {
+            const err: any = new Error('nonce too low')
+            err.code = 'NONCE_EXPIRED'
+            throw err
+          },
+        },
+        destEid: 40231,
+        submissionId: 207,
+        networkId: 1,
+        checkpointIds: [3],
+        overrides: { value: 1000n, gasLimit: 260_000n },
+        onTxHashComputed: (h) => { sentTxHashA = h },
+        onBroadcastRejected: () => { rejectedA = true },
+      })
+    } catch {
+      // expected
+    }
+    expect(rejectedA).to.equal(false)
+    expect(sentTxHashA).to.be.a('string')
+
+    let releasedOutcomeA: string | undefined
+    const resA = await reconcileUncertainRelayTx({
+      provider: {
+        getTransactionReceipt: async () => ({ status: 1 }),
+        getTransaction: async () => ({ hash: sentTxHashA }),
+      },
+      sentTxHash: sentTxHashA,
+      submissionId: 207,
+      holder: '0xholder',
+      cacheBypassDelayMs: 0,
+      recheckDelayMs: 0,
+      broadcastDefinitelyRejected: rejectedA,
+      releaseLock: (async (_k: any, _s: any, _c: any, outcome: any) => {
+        releasedOutcomeA = outcome
+        return true
+      }) as any,
+    })
+    expect(resA.outcome).to.equal('confirmed_success')
+    expect(releasedOutcomeA).to.equal('success')
+
+    // Case C: definite rejection flagged, but original tx was actually mined (status === 1) -> confirmed_success
+    let releasedOutcomeC: string | undefined
+    const resC = await reconcileUncertainRelayTx({
+      provider: {
+        getTransactionReceipt: async () => ({ status: 1 }),
+        getTransaction: async () => ({ hash: '0xmined_despite_rejection' }),
+      },
+      sentTxHash: '0xmined_despite_rejection',
+      submissionId: 208,
+      holder: '0xholder',
+      cacheBypassDelayMs: 0,
+      recheckDelayMs: 0,
+      broadcastDefinitelyRejected: true,
+      releaseLock: (async (_k: any, _s: any, _c: any, outcome: any) => {
+        releasedOutcomeC = outcome
+        return true
+      }) as any,
+    })
+    expect(resC.outcome).to.equal('confirmed_success')
+    expect(releasedOutcomeC).to.equal('success')
+  })
+
+  it('waits past ethers request cacheTimeout between expired-lock probes even when cacheBypassDelayMs is 0', async () => {
+    // Default provider without _getOption -> waits at least 300ms (>= 280ms allowing timer jitter)
+    const defaultTimes: number[] = []
+    const defaultRes = await reconcileUncertainRelayTx({
+      provider: {
+        getTransactionReceipt: async () => null,
+        getTransaction: async () => {
+          defaultTimes.push(Date.now())
+          return null
+        },
+      },
+      sentTxHash: '0xdefault_cache_delay',
+      submissionId: 209,
+      holder: '0xholder',
+      checkExpiredLock: true,
+      cacheBypassDelayMs: 0,
+    })
+    expect(defaultRes.outcome).to.equal('dropped_can_retry')
+    expect(defaultTimes.length).to.equal(2)
+    expect(defaultTimes[1] - defaultTimes[0]).to.be.at.least(280)
+
+    // Provider with custom cacheTimeout=350 -> waits max(300, 350 + 50) = 400ms (>= 380ms)
+    const customTimes: number[] = []
+    const customProvider = {
+      getTransactionReceipt: async () => null,
+      getTransaction: async () => {
+        customTimes.push(Date.now())
+        return null
+      },
+      _getOption: (k: string) => (k === 'cacheTimeout' ? 350 : undefined),
+    }
+    const customRes = await reconcileUncertainRelayTx({
+      provider: customProvider,
+      sentTxHash: '0xcustom_cache_delay',
+      submissionId: 210,
+      holder: '0xholder',
+      checkExpiredLock: true,
+      cacheBypassDelayMs: 0,
+    })
+    expect(customRes.outcome).to.equal('dropped_can_retry')
+    expect(customTimes.length).to.equal(2)
+    expect(customTimes[1] - customTimes[0]).to.be.at.least(380)
   })
 
   it('re-checks before declaring an expired-lock tx dropped so transient single-probe null does not duplicate', async () => {

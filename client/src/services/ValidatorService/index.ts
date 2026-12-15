@@ -5711,6 +5711,7 @@ console.log("succeededKeys", succeededKeys)
             const relayContract = new Contract(CHALLENGE_RELAY_ADDRESS, relayAbi, ethersSigner)
 
             let sentTxHash: string | undefined
+            let broadcastDefinitelyRejected = false
             try {
               const quote = await relayContract.quoteChallengeBatch(L2B_EID, submissionId, networkId, cpsToRelay, false)
               // Gas scales with cp count: ~100k base + ~40k per cp on the
@@ -5747,7 +5748,7 @@ console.log("succeededKeys", succeededKeys)
                   sentTxHash = txHash
                 },
                 onBroadcastRejected: () => {
-                  sentTxHash = undefined
+                  broadcastDefinitelyRejected = true
                 },
                 runWithWalletLock: (fn) => withWalletLock(relaySigner.getAddress(), fn),
               })
@@ -5772,6 +5773,7 @@ console.log("succeededKeys", succeededKeys)
                 submissionId,
                 holder,
                 expectedClaimedAt: claimedAt,
+                broadcastDefinitelyRejected,
               })
               if (reconciled.dbUpdated === false) {
                 console.warn(`[Monitor] ChallengeLock DB update skipped or failed during relayBatch failure reconciliation for submission ${submissionId} (stale lease or DB error)`)
@@ -6186,13 +6188,11 @@ export type ReconciledRelayOutcome =
  */
 const DEFINITE_BROADCAST_REJECTION_CODES = new Set([
   'INSUFFICIENT_FUNDS',
-  'NONCE_EXPIRED',
   'CALL_EXCEPTION',
 ])
 
 const DEFINITE_BROADCAST_REJECTION_PATTERNS = [
   'insufficient funds',
-  'nonce too low',
   'intrinsic gas too low',
   'gas required exceeds allowance',
   'max fee per gas less than block base fee',
@@ -6327,6 +6327,7 @@ export async function reconcileUncertainRelayTx(opts: {
   cacheBypassDelayMs?: number
   recheckDelayMs?: number
   checkExpiredLock?: boolean
+  broadcastDefinitelyRejected?: boolean
 }): Promise<{ outcome: ReconciledRelayOutcome; dbUpdated?: boolean }> {
   const release = opts.releaseLock ?? releaseChallengeLock
   const leaseOpts = opts.expectedClaimedAt ? { expectedClaimedAt: opts.expectedClaimedAt } : undefined
@@ -6368,13 +6369,21 @@ export async function reconcileUncertainRelayTx(opts: {
     return { outcome: 'reverted_released', dbUpdated }
   }
 
-  if (opts.checkExpiredLock && !receiptLookupFailed && typeof opts.provider.getTransaction === 'function') {
+  if ((opts.checkExpiredLock || opts.broadcastDefinitelyRejected) && !receiptLookupFailed && typeof opts.provider.getTransaction === 'function') {
     try {
       const tx = await opts.provider.getTransaction(opts.sentTxHash)
       if (tx === null) {
-        // Perform one confirmation re-check before declaring the tx dropped,
-        // guarding against transient RPC node lag or pool-sync misses.
-        const recheckMs = opts.recheckDelayMs ?? opts.cacheBypassDelayMs ?? 300
+        // Perform one confirmation re-check before declaring the tx dropped or
+        // absent, guarding against transient RPC node lag or ethers request
+        // cache hits (default 250ms). Never inherit cacheBypassDelayMs here.
+        let minFreshDelayMs = 300
+        if (typeof (opts.provider as any)._getOption === 'function') {
+          const t = Number((opts.provider as any)._getOption('cacheTimeout'))
+          if (Number.isFinite(t) && t > 0) {
+            minFreshDelayMs = Math.max(300, t + 50)
+          }
+        }
+        const recheckMs = opts.recheckDelayMs ?? minFreshDelayMs
         if (recheckMs > 0) {
           await new Promise(r => setTimeout(r, recheckMs))
         }
@@ -6386,11 +6395,23 @@ export async function reconcileUncertainRelayTx(opts: {
           return { outcome: 'confirmed_success', dbUpdated }
         }
         if (recheckReceipt?.status === 0) {
-          return { outcome: 'reverted_released' }
+          if (opts.checkExpiredLock) {
+            return { outcome: 'reverted_released' }
+          }
+          const dbUpdated = leaseOpts
+            ? await release('relayBatch', opts.submissionId, 0, 'error', opts.sentTxHash, opts.holder, undefined, leaseOpts)
+            : await release('relayBatch', opts.submissionId, 0, 'error', opts.sentTxHash, opts.holder)
+          return { outcome: 'reverted_released', dbUpdated }
         }
         const recheckTx = await opts.provider.getTransaction(opts.sentTxHash)
         if (recheckTx === null) {
-          return { outcome: 'dropped_can_retry' }
+          if (opts.checkExpiredLock) {
+            return { outcome: 'dropped_can_retry' }
+          }
+          const dbUpdated = leaseOpts
+            ? await release('relayBatch', opts.submissionId, 0, 'error', undefined, opts.holder, undefined, leaseOpts)
+            : await release('relayBatch', opts.submissionId, 0, 'error', undefined, opts.holder)
+          return { outcome: 'error_released', dbUpdated }
         }
       }
     } catch {
