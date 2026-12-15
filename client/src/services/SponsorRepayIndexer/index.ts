@@ -75,17 +75,276 @@ type Config = z.infer<typeof Config>
 // Redis checkpoint helpers
 // ──────────────────────────────────────────────────────────────────────────────
 
+export type CheckpointReadResult =
+  | { status: 'ok'; block: number }
+  | { status: 'absent' }
+  | { status: 'invalid' }
+  | { status: 'error'; error: unknown }
+
+export type ChainDataCheckpointStore = Pick<typeof prisma.chainData, 'findUnique' | 'upsert' | 'deleteMany'> & {
+  load?: (key: string) => Promise<Exclude<CheckpointReadResult, { status: 'error' }>>
+  saveMonotonic?: (key: string, block: number) => Promise<void>
+  deleteIfAtMost?: (key: string, savedBlock: number) => Promise<boolean>
+}
+
+export function createPrismaChainDataCheckpointStore(
+  db: Pick<typeof prisma, 'chainData' | '$executeRaw' | '$queryRaw'> = prisma,
+): ChainDataCheckpointStore {
+  const store: ChainDataCheckpointStore = {
+    findUnique: db.chainData.findUnique.bind(db.chainData),
+    upsert: db.chainData.upsert.bind(db.chainData),
+    deleteMany: db.chainData.deleteMany.bind(db.chainData),
+    async load(key: string): Promise<Exclude<CheckpointReadResult, { status: 'error' }>> {
+      const rows = await db.$queryRaw<Array<{ blockText: string | null }>>`
+        SELECT
+          CASE
+            WHEN jsonb_typeof("value"::jsonb) = 'object'
+             AND jsonb_typeof("value"::jsonb->'block') = 'number'
+             AND ("value"::jsonb->>'block') !~ '[eE][+-]?[0-9]{4,}'
+            THEN
+              CASE
+                WHEN ("value"::jsonb->>'block')::numeric >= 0
+                 AND ("value"::jsonb->>'block')::numeric <= 9007199254740991
+                 AND ("value"::jsonb->>'block')::numeric = trunc(("value"::jsonb->>'block')::numeric)
+                THEN trunc(("value"::jsonb->>'block')::numeric)::text
+                ELSE NULL
+              END
+            ELSE NULL
+          END AS "blockText"
+        FROM "ChainData"
+        WHERE "key" = ${key}
+        LIMIT 1
+      `
+      if (rows.length === 0) return { status: 'absent' }
+      const blockText = rows[0].blockText
+      if (blockText === null) return { status: 'invalid' }
+      const block = Number(blockText)
+      if (!Number.isSafeInteger(block) || block < 0) return { status: 'invalid' }
+      return { status: 'ok', block }
+    },
+    async saveMonotonic(key: string, block: number): Promise<void> {
+      await db.$executeRaw`
+        INSERT INTO "ChainData" ("key", "value", "createdAt", "updatedAt")
+        VALUES (${key}, jsonb_build_object('block', ${BigInt(block)}), NOW(), NOW())
+        ON CONFLICT ("key") DO UPDATE
+        SET "value" = EXCLUDED."value", "updatedAt" = NOW()
+        WHERE NOT (
+          COALESCE(
+            CASE
+              WHEN jsonb_typeof("ChainData"."value"::jsonb) = 'object'
+               AND jsonb_typeof("ChainData"."value"::jsonb->'block') = 'number'
+               AND ("ChainData"."value"::jsonb->>'block') !~ '[eE][+-]?[0-9]{4,}'
+              THEN ("ChainData"."value"::jsonb->>'block')::numeric >= 0
+               AND ("ChainData"."value"::jsonb->>'block')::numeric <= 9007199254740991
+               AND ("ChainData"."value"::jsonb->>'block')::numeric = trunc(("ChainData"."value"::jsonb->>'block')::numeric)
+               AND ("ChainData"."value"::jsonb->>'block')::numeric >= ${BigInt(block)}
+              ELSE FALSE
+            END,
+            FALSE
+          )
+        )
+      `
+    },
+    async deleteIfAtMost(key: string, savedBlock: number): Promise<boolean> {
+      const deleted = await db.$executeRaw`
+        DELETE FROM "ChainData"
+        WHERE "key" = ${key}
+          AND NOT (
+            COALESCE(
+              CASE
+                WHEN jsonb_typeof("value"::jsonb) = 'object'
+                 AND jsonb_typeof("value"::jsonb->'block') = 'number'
+                 AND ("value"::jsonb->>'block') !~ '[eE][+-]?[0-9]{4,}'
+                THEN ("value"::jsonb->>'block')::numeric >= 0
+                 AND ("value"::jsonb->>'block')::numeric <= 9007199254740991
+                 AND ("value"::jsonb->>'block')::numeric = trunc(("value"::jsonb->>'block')::numeric)
+                 AND ("value"::jsonb->>'block')::numeric > ${BigInt(savedBlock)}
+                ELSE FALSE
+              END,
+              FALSE
+            )
+          )
+      `
+      if (deleted > 0) return true
+      const remaining = await loadBackupCheckpoint(store, key)
+      if (remaining !== null && remaining > savedBlock) {
+        console.warn(
+          `[SponsorRepayIndexer] Preserving newer ChainData backup checkpoint block=${remaining} ` +
+          `(savedBlock=${savedBlock}) for ${key}`,
+        )
+        return false
+      }
+      return true
+    },
+  }
+  return store
+}
+
 const cpKey = (chain: string, contract: string) =>
   `sponsor-repay-indexer:${chain}:${contract.toLowerCase()}:last-block`
 
-async function loadCheckpoint(redis: Redis, key: string, fallback: number): Promise<number> {
-  const stored = await redis.get(key)
-  if (stored) return parseInt(stored, 10)
-  return fallback
+async function saveCheckpoint(redis: Pick<Redis, 'set'>, key: string, block: number): Promise<void> {
+  await redis.set(key, String(block))
 }
 
-async function saveCheckpoint(redis: Redis, key: string, block: number): Promise<void> {
-  await redis.set(key, String(block))
+async function loadBackupCheckpointStatus(
+  chainData: ChainDataCheckpointStore,
+  key: string,
+): Promise<CheckpointReadResult> {
+  try {
+    if (chainData.load) {
+      return await chainData.load(key)
+    }
+    const row = await chainData.findUnique({ where: { key }, select: { value: true } })
+    if (!row) return { status: 'absent' }
+    const val = row.value
+    if (val === null || typeof val !== 'object' || Array.isArray(val)) {
+      return { status: 'invalid' }
+    }
+    const block = (val as { block?: unknown }).block
+    if (typeof block === 'number' && Number.isSafeInteger(block) && block >= 0) {
+      return { status: 'ok', block }
+    }
+    return { status: 'invalid' }
+  } catch (err: any) {
+    console.warn(`[SponsorRepayIndexer] ChainData backup checkpoint read failed for ${key}:`, err?.message || err)
+    return { status: 'error', error: err }
+  }
+}
+
+async function loadBackupCheckpoint(chainData: ChainDataCheckpointStore, key: string): Promise<number | null> {
+  if (chainData.load) {
+    const res = await chainData.load(key)
+    return res.status === 'ok' ? res.block : null
+  }
+  const row = await chainData.findUnique({ where: { key }, select: { value: true } })
+  const val = row?.value
+  if (val === null || typeof val !== 'object' || Array.isArray(val)) return null
+  const block = (val as { block?: unknown }).block
+  return typeof block === 'number' && Number.isSafeInteger(block) && block >= 0 ? block : null
+}
+
+async function saveBackupCheckpoint(chainData: ChainDataCheckpointStore, key: string, block: number): Promise<void> {
+  if (chainData.saveMonotonic) {
+    await chainData.saveMonotonic(key, block)
+    return
+  }
+  const existing = await loadBackupCheckpoint(chainData, key)
+  if (existing !== null && existing >= block) {
+    return
+  }
+  await chainData.upsert({
+    where: { key },
+    create: { key, value: { block } },
+    update: { value: { block } },
+  })
+}
+
+async function clearBackupCheckpoint(
+  chainData: ChainDataCheckpointStore,
+  key: string,
+  savedBlock: number,
+): Promise<boolean> {
+  if (chainData.deleteIfAtMost) {
+    return chainData.deleteIfAtMost(key, savedBlock)
+  }
+  const existingBackup = await loadBackupCheckpoint(chainData, key)
+  if (existingBackup !== null && existingBackup > savedBlock) {
+    console.warn(
+      `[SponsorRepayIndexer] Preserving newer ChainData backup checkpoint block=${existingBackup} ` +
+      `(savedBlock=${savedBlock}) for ${key}`,
+    )
+    return false
+  }
+  await chainData.deleteMany({ where: { key } })
+  return true
+}
+
+export async function resolveStartBlockDetailed(opts: {
+  redis: Pick<Redis, 'get'>
+  cpKey: string
+  configuredStartBlock?: number
+  getBlockNumber: () => Promise<number>
+  chainData?: ChainDataCheckpointStore
+}): Promise<{ startBlock: number | null; redisPersistedBlock: number | null }> {
+  let redisResult: CheckpointReadResult
+  try {
+    const stored = await opts.redis.get(opts.cpKey)
+    if (stored === null) {
+      redisResult = { status: 'absent' }
+    } else {
+      const trimmed = stored.trim()
+      if (/^\d+$/.test(trimmed)) {
+        const parsed = Number(trimmed)
+        if (Number.isSafeInteger(parsed) && parsed >= 0) {
+          redisResult = { status: 'ok', block: parsed }
+        } else {
+          redisResult = { status: 'invalid' }
+        }
+      } else {
+        redisResult = { status: 'invalid' }
+      }
+    }
+  } catch (err: any) {
+    console.warn(`[SponsorRepayIndexer] Redis checkpoint read failed for ${opts.cpKey}:`, err?.message || err)
+    redisResult = { status: 'error', error: err }
+  }
+
+  const backupResult: CheckpointReadResult = opts.chainData
+    ? await loadBackupCheckpointStatus(opts.chainData, opts.cpKey)
+    : { status: 'absent' }
+
+  if (redisResult.status === 'ok' || backupResult.status === 'ok') {
+    const redisBlock = redisResult.status === 'ok' ? redisResult.block : null
+    const backupBlock = backupResult.status === 'ok' ? backupResult.block : null
+    return {
+      startBlock: Math.max(redisBlock ?? -1, backupBlock ?? -1),
+      redisPersistedBlock: redisBlock,
+    }
+  }
+
+  if (redisResult.status === 'error' || backupResult.status === 'error') {
+    const errMsg = [
+      redisResult.status === 'error' ? `redis=${(redisResult.error as any)?.message || redisResult.error}` : `redis=${redisResult.status}`,
+      backupResult.status === 'error' ? `chainData=${(backupResult.error as any)?.message || backupResult.error}` : `chainData=${backupResult.status}`,
+    ].join(', ')
+    throw new Error(`[SponsorRepayIndexer] Failed to read checkpoint for ${opts.cpKey} (${errMsg}); refusing to fall back`)
+  }
+
+  if (redisResult.status === 'invalid' || backupResult.status === 'invalid') {
+    if (opts.configuredStartBlock !== undefined) {
+      console.warn(
+        `[SponsorRepayIndexer] Invalid/corrupted checkpoint for ${opts.cpKey} ` +
+        `(redis=${redisResult.status}, chainData=${backupResult.status}); using configuredStartBlock=${opts.configuredStartBlock}`,
+      )
+      return { startBlock: opts.configuredStartBlock, redisPersistedBlock: null }
+    }
+    throw new Error(
+      `[SponsorRepayIndexer] Invalid/corrupted checkpoint for ${opts.cpKey} ` +
+      `(redis=${redisResult.status}, chainData=${backupResult.status}) and no configuredStartBlock; refusing to jump to RPC head`,
+    )
+  }
+
+  if (opts.configuredStartBlock !== undefined) {
+    return { startBlock: opts.configuredStartBlock, redisPersistedBlock: null }
+  }
+  try {
+    return { startBlock: await opts.getBlockNumber(), redisPersistedBlock: null }
+  } catch (err: any) {
+    console.warn(`[SponsorRepayIndexer] Startup getBlockNumber failed for ${opts.cpKey}; deferring startBlock until RPC recovers:`, err?.message || err)
+    return { startBlock: null, redisPersistedBlock: null }
+  }
+}
+
+export async function resolveStartBlock(opts: {
+  redis: Pick<Redis, 'get'>
+  cpKey: string
+  configuredStartBlock?: number
+  getBlockNumber: () => Promise<number>
+  chainData?: ChainDataCheckpointStore
+}): Promise<number | null> {
+  const { startBlock } = await resolveStartBlockDetailed(opts)
+  return startBlock
 }
 
 // ──────────────────────────────────────────────────────────────────────────────
@@ -128,32 +387,75 @@ async function handleSponsorRepaySet(args: ethers.Result, txHash: string): Promi
   }
 }
 
-async function handleSponsorRepayRegistered(args: ethers.Result, txHash: string): Promise<void> {
+export async function handleSponsorRepayRegistered(
+  args: ethers.Result,
+  txHash: string,
+  db: Pick<typeof prisma, 'sponsorRepay'> = prisma,
+): Promise<void> {
   const tokenId        = Number(args[0])
   const sponsorTokenId = Number(args[1])
   const repayAmount    = String(BigInt(args[2]))
 
   try {
-    await prisma.sponsorRepay.upsert({
-      where:  { tokenId },
-      create: {
-        tokenId,
+    const updateUnregisteredRow = async (existing: {
+      txHashRegistered: string | null
+      lastSweepAt: Date | null
+      forgivenAt: Date | null
+    }): Promise<boolean> => {
+      if (existing.txHashRegistered !== null) {
+        // Already registered on L2 — ignore replay so we never resurrect debt
+        // that has since been swept or forgiven. (Note: registeredAt has
+        // @default(now()) in schema.prisma, so txHashRegistered is the reliable
+        // indicator of prior L2 registration.)
+        console.log(`[SponsorRepayIndexer:L2] Ignoring duplicate SponsorRepayRegistered replay for tokenId=${tokenId} (existing tx=${existing.txHashRegistered})`)
+        return false
+      }
+      // L1 SponsorRepaySet arrived first (txHashRegistered is null). Fill in
+      // L2 registration fields; only initialize currentRepayAmount if no sweep
+      // or forgiveness has already been recorded.
+      const updateData: Record<string, any> = {
         sponsorTokenId,
         originalRepayAmount: repayAmount,
-        currentRepayAmount:  repayAmount,
         registeredAt: new Date(),
         txHashRegistered: txHash,
-      },
-      update: {
-        // Fill in the L2 fields; don't overwrite L1 fields (txHashSet,
-        // sponsoredDepositAmount) if they were already set by the L1 event.
-        sponsorTokenId,
-        originalRepayAmount: repayAmount,
-        currentRepayAmount:  repayAmount,
-        registeredAt: new Date(),
-        txHashRegistered: txHash,
-      },
-    })
+      }
+      if (existing.lastSweepAt === null && existing.forgivenAt === null) {
+        updateData.currentRepayAmount = repayAmount
+      }
+      await db.sponsorRepay.update({
+        where: { tokenId },
+        data: updateData,
+      })
+      return true
+    }
+
+    const existing = await db.sponsorRepay.findUnique({ where: { tokenId } })
+    if (!existing) {
+      try {
+        await db.sponsorRepay.create({
+          data: {
+            tokenId,
+            sponsorTokenId,
+            originalRepayAmount: repayAmount,
+            currentRepayAmount:  repayAmount,
+            registeredAt: new Date(),
+            txHashRegistered: txHash,
+          },
+        })
+      } catch (createErr: any) {
+        // Concurrent L1 SponsorRepaySet may have inserted the row between
+        // findUnique and create (Prisma P2002 unique constraint violation).
+        // Re-read once and fall back to the unregistered-row update path.
+        if (createErr?.code !== 'P2002') throw createErr
+        const raced = await db.sponsorRepay.findUnique({ where: { tokenId } })
+        if (!raced) throw createErr
+        const updated = await updateUnregisteredRow(raced)
+        if (!updated) return
+      }
+    } else {
+      const updated = await updateUnregisteredRow(existing)
+      if (!updated) return
+    }
     console.log(`[SponsorRepayIndexer:L2] SponsorRepayRegistered tokenId=${tokenId} sponsor=${sponsorTokenId} repay=${repayAmount}`)
   } catch (err: any) {
     console.error(`[SponsorRepayIndexer:L2] Failed to upsert Registered for tokenId=${tokenId}:`, err?.message)
@@ -203,26 +505,76 @@ async function handleSponsorRepayForgiven(args: ethers.Result): Promise<void> {
 // Poll loop factory — shared logic for L1 and L2 sides
 // ──────────────────────────────────────────────────────────────────────────────
 
-function makePollLoop(opts: {
+export function makePollLoop(opts: {
   label:       string
-  provider:    ethers.JsonRpcProvider
-  contract:    ethers.Contract
-  redis:       Redis
+  provider:    Pick<ethers.JsonRpcProvider, 'getBlockNumber'>
+  contract:    Pick<ethers.Contract, 'filters' | 'queryFilter'>
+  redis:       Pick<Redis, 'set'>
   cpKey:       string
-  startBlock:  number
+  startBlock:  number | null
+  initialPersistedBlock?: number | null
   maxBlocks:   number
   pollMs:      number
   heartbeat:   (name?: string) => void
   processEvents: (events: ethers.EventLog[]) => Promise<void>
   alive:       () => boolean
-}): { stop: () => void; start: () => void } {
+  chainData?:  ChainDataCheckpointStore
+}): { stop: () => void; start: () => void; pollOnce: () => Promise<void> } {
   let timer: ReturnType<typeof setTimeout> | null = null
-  let lastBlock = opts.startBlock
+  let lastBlock: number | null = opts.startBlock
+  let pendingAnchor: number | null = null
+  let persistedBlock: number | null =
+    opts.initialPersistedBlock !== undefined ? opts.initialPersistedBlock : opts.startBlock
+  let backupNeedsCleanup = true
+
+  const persistCheckpoint = async (block: number): Promise<'redis' | 'backup'> => {
+    try {
+      await saveCheckpoint(opts.redis, opts.cpKey, block)
+      if (opts.chainData && backupNeedsCleanup) {
+        const cleared = await clearBackupCheckpoint(opts.chainData, opts.cpKey, block).catch((err: any) => {
+          console.warn(`[${opts.label}] Failed to clear ChainData backup checkpoint:`, err?.message || err)
+          return false
+        })
+        if (cleared) backupNeedsCleanup = false
+      }
+      return 'redis'
+    } catch (redisErr: any) {
+      if (!opts.chainData) throw redisErr
+      try {
+        await saveBackupCheckpoint(opts.chainData, opts.cpKey, block)
+        backupNeedsCleanup = true
+        console.warn(`[${opts.label}] Redis checkpoint write failed; persisted fallback checkpoint block=${block} in ChainData:`, redisErr?.message || redisErr)
+        return 'backup'
+      } catch (backupErr: any) {
+        console.error(`[${opts.label}] Both Redis and ChainData checkpoint writes failed for block=${block}:`, backupErr?.message || backupErr)
+        throw backupErr
+      }
+    }
+  }
 
   const poll = async () => {
     if (!opts.alive()) return
     try {
       const current = await opts.provider.getBlockNumber()
+      if (lastBlock === null) {
+        // Startup RPC failed and no checkpoint existed; anchor at current - 1
+        // on the first observed block (retained across consecutive Redis
+        // failures so no events in the outage window are skipped) without
+        // scanning from genesis (block 0).
+        if (pendingAnchor === null) {
+          pendingAnchor = Math.max(0, current - 1)
+        }
+        const savedTo = await persistCheckpoint(pendingAnchor)
+        if (savedTo !== 'redis') {
+          // Fallback saved in ChainData for crash recovery; keep lastBlock null
+          // in memory so this live process waits for Redis recovery and scans
+          // the full outage window once Redis is back.
+          return
+        }
+        lastBlock = pendingAnchor
+        persistedBlock = pendingAnchor
+        pendingAnchor = null
+      }
       if (current > lastBlock) {
         const from = lastBlock + 1
         const to   = Math.min(current, from + opts.maxBlocks - 1)
@@ -257,14 +609,27 @@ function makePollLoop(opts: {
         }
 
         lastBlock = to
-        await saveCheckpoint(opts.redis, opts.cpKey, to)
+        const savedTo = await persistCheckpoint(to)
+        if (savedTo === 'redis') {
+          persistedBlock = to
+        }
+      } else if (lastBlock !== null && (persistedBlock === null || persistedBlock < lastBlock)) {
+        // Previous tick processed events and advanced in-memory lastBlock, but
+        // Redis checkpoint write failed. Retry Redis persistence even if chain head is idle.
+        const savedTo = await persistCheckpoint(lastBlock)
+        if (savedTo === 'redis') {
+          persistedBlock = lastBlock
+        }
       }
       opts.heartbeat(opts.label)
     } catch (err: any) {
       console.error(`[${opts.label}] Poll error:`, err?.message || err)
     } finally {
       if (!opts.alive()) return
-      const behind = lastBlock < (await opts.provider.getBlockNumber().catch(() => lastBlock))
+      const behind =
+        lastBlock !== null &&
+        lastBlock < (await opts.provider.getBlockNumber().catch(() => lastBlock as number))
+      if (timer) clearTimeout(timer)
       timer = setTimeout(poll, behind ? 250 : opts.pollMs)
     }
   }
@@ -272,6 +637,7 @@ function makePollLoop(opts: {
   return {
     start: () => { poll() },
     stop:  () => { if (timer) clearTimeout(timer) },
+    pollOnce: poll,
   }
 }
 
@@ -303,6 +669,7 @@ export const sponsorRepayIndexerService: Service = {
 
     const started = (async () => {
       await prisma.$connect()
+      const chainDataStore = createPrismaChainDataCheckpointStore(prisma)
 
       // ── L1: CawProfileMinter — SponsorRepaySet ──────────────────────────
       const l1RpcUrl = getL1HttpRpcUrl(cfg.l1RpcUrl)
@@ -312,10 +679,15 @@ export const sponsorRepayIndexerService: Service = {
         const minterContract = new ethers.Contract(minterAddress, MINTER_ABI as any, l1Provider)
 
         const l1CpKey = cpKey(String(cfg.l1ChainId), minterAddress)
-        const currentL1 = await l1Provider.getBlockNumber().catch(() => 0)
-        const l1Start = await loadCheckpoint(redis, l1CpKey, cfg.l1StartBlock ?? currentL1)
+        const l1Resolution = await resolveStartBlockDetailed({
+          redis,
+          cpKey: l1CpKey,
+          configuredStartBlock: cfg.l1StartBlock,
+          getBlockNumber: () => l1Provider.getBlockNumber(),
+          chainData: chainDataStore,
+        })
 
-        console.log(`[SponsorRepayIndexer:L1] Starting — minter=${minterAddress} chainId=${cfg.l1ChainId} fromBlock=${l1Start}`)
+        console.log(`[SponsorRepayIndexer:L1] Starting — minter=${minterAddress} chainId=${cfg.l1ChainId} fromBlock=${l1Resolution.startBlock}`)
 
         l1Loop = makePollLoop({
           label:    'SponsorRepayIndexer:L1',
@@ -323,11 +695,13 @@ export const sponsorRepayIndexerService: Service = {
           contract: minterContract,
           redis,
           cpKey:    l1CpKey,
-          startBlock: l1Start,
+          startBlock: l1Resolution.startBlock,
+          initialPersistedBlock: l1Resolution.redisPersistedBlock,
           maxBlocks: cfg.maxBlocksPerPoll,
           pollMs:   cfg.pollIntervalMs,
           heartbeat: ctx.heartbeat,
           alive:    () => isAlive,
+          chainData: chainDataStore,
           processEvents: async (events) => {
             for (const ev of events) {
               if (!ev.args) continue
@@ -350,10 +724,15 @@ export const sponsorRepayIndexerService: Service = {
         const ledgerContract = new ethers.Contract(ledgerAddress, LEDGER_ABI as any, l2Provider)
 
         const l2CpKey = cpKey(String(cfg.l2ChainId), ledgerAddress)
-        const currentL2 = await l2Provider.getBlockNumber().catch(() => 0)
-        const l2Start = await loadCheckpoint(redis, l2CpKey, cfg.l2StartBlock ?? currentL2)
+        const l2Resolution = await resolveStartBlockDetailed({
+          redis,
+          cpKey: l2CpKey,
+          configuredStartBlock: cfg.l2StartBlock,
+          getBlockNumber: () => l2Provider.getBlockNumber(),
+          chainData: chainDataStore,
+        })
 
-        console.log(`[SponsorRepayIndexer:L2] Starting — ledger=${ledgerAddress} chainId=${cfg.l2ChainId} fromBlock=${l2Start}`)
+        console.log(`[SponsorRepayIndexer:L2] Starting — ledger=${ledgerAddress} chainId=${cfg.l2ChainId} fromBlock=${l2Resolution.startBlock}`)
 
         l2Loop = makePollLoop({
           label:    'SponsorRepayIndexer:L2',
@@ -361,11 +740,13 @@ export const sponsorRepayIndexerService: Service = {
           contract: ledgerContract,
           redis,
           cpKey:    l2CpKey,
-          startBlock: l2Start,
+          startBlock: l2Resolution.startBlock,
+          initialPersistedBlock: l2Resolution.redisPersistedBlock,
           maxBlocks: cfg.maxBlocksPerPoll,
           pollMs:   cfg.pollIntervalMs,
           heartbeat: ctx.heartbeat,
           alive:    () => isAlive,
+          chainData: chainDataStore,
           processEvents: async (events) => {
             for (const ev of events) {
               if (!ev.args) continue
