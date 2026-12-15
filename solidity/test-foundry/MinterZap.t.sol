@@ -363,4 +363,215 @@ contract MinterZapTest is Test {
         assertEq(cawToken.balanceOf(address(minter)), 0, "Minter must hold 0 CAW residue");
         assertEq(address(minter).balance, 0, "Minter must hold 0 ETH residue");
     }
+
+    // =========================================================================
+    // Commit 3: Pre-swap validation ordering & QuickSign session tests
+    // =========================================================================
+
+    function test_preSwapOrdering_takenUsernameRevertsBeforeRouterCall() public {
+        router.setFailOnCall(true);
+        uint64 expiry = uint64(block.timestamp + 1 days);
+
+        vm.startPrank(bob);
+
+        vm.expectRevert("Username has already been taken");
+        minter.mintAndDepositZap{value: 1 ether}(
+            NETWORK_ID, "aliceuser", 1 ether, 0, MAINNET_LZ_ID, 0
+        );
+
+        vm.expectRevert("Username has already been taken");
+        minter.mintAndDepositAndQuickSignZap{value: 1 ether}(
+            NETWORK_ID, "aliceuser", 1 ether, 0, sessionKey, expiry, 100_000, 10, MAINNET_LZ_ID, 0
+        );
+
+        vm.stopPrank();
+        assertEq(router.swapCallCount(), 0, "router must never be called");
+    }
+
+    function test_preSwapOrdering_invalidUsernameRevertsBeforeRouterCall() public {
+        router.setFailOnCall(true);
+        uint64 expiry = uint64(block.timestamp + 1 days);
+        string[3] memory badNames = ["BadName", "bad_name!", ""];
+
+        vm.startPrank(bob);
+        for (uint256 i = 0; i < badNames.length; i++) {
+            vm.expectRevert("Username must only consist of 1-255 lowercase letters and numbers");
+            minter.mintAndDepositZap{value: 1 ether}(
+                NETWORK_ID, badNames[i], 1 ether, 0, MAINNET_LZ_ID, 0
+            );
+
+            vm.expectRevert("Username must only consist of 1-255 lowercase letters and numbers");
+            minter.mintAndDepositAndQuickSignZap{value: 1 ether}(
+                NETWORK_ID, badNames[i], 1 ether, 0, sessionKey, expiry, 100_000, 10, MAINNET_LZ_ID, 0
+            );
+        }
+        vm.stopPrank();
+        assertEq(router.swapCallCount(), 0, "router must never be called");
+    }
+
+    function test_preSwapOrdering_zeroSessionKeyRevertsBeforeRouterCall() public {
+        router.setFailOnCall(true);
+        uint64 expiry = uint64(block.timestamp + 1 days);
+
+        vm.prank(bob);
+        vm.expectRevert("Zero session key");
+        minter.mintAndDepositAndQuickSignZap{value: 1 ether}(
+            NETWORK_ID, "bobqs0001", 1 ether, 0, address(0), expiry, 100_000, 10, MAINNET_LZ_ID, 0
+        );
+
+        assertEq(router.swapCallCount(), 0, "router must never be called");
+    }
+
+    function test_preSwapOrdering_zeroSwapAmountRevertsBeforeRouterCall() public {
+        router.setFailOnCall(true);
+        uint64 expiry = uint64(block.timestamp + 1 days);
+
+        vm.startPrank(alice);
+        vm.expectRevert("Bad swap amount");
+        minter.depositZap{value: 1 ether}(NETWORK_ID, aliceTokenId, 0, 0, MAINNET_LZ_ID, 0);
+        vm.stopPrank();
+
+        vm.startPrank(bob);
+        vm.expectRevert("Bad swap amount");
+        minter.mintAndDepositZap{value: 1 ether}(NETWORK_ID, "bobqs0002", 0, 0, MAINNET_LZ_ID, 0);
+
+        vm.expectRevert("Bad swap amount");
+        minter.mintAndDepositAndQuickSignZap{value: 1 ether}(
+            NETWORK_ID, "bobqs0002", 0, 0, sessionKey, expiry, 100_000, 10, MAINNET_LZ_ID, 0
+        );
+        vm.stopPrank();
+
+        assertEq(router.swapCallCount(), 0, "router must never be called");
+    }
+
+    function test_mintAndDepositAndQuickSignZap_splitsAndRegistersSession() public {
+        string memory username = "bobqsfull";
+        uint256 burnAmount = minter.costOfName(username); // 1,000,000 ether
+        uint256 cawReceived = DEFAULT_CAW_PER_ETH;        // 2,000,000 ether
+        uint256 expectedDeposit = cawReceived - burnAmount;
+
+        uint64  expiry = uint64(block.timestamp + 7 days);
+        uint256 spendLimit = 500_000;
+        uint64  perActionTipRate = 25;
+
+        uint256 burnAddrBefore = cawToken.balanceOf(BURN_ADDRESS);
+
+        vm.prank(bob);
+        minter.mintAndDepositAndQuickSignZap{value: 1 ether}(
+            NETWORK_ID, username, 1 ether, cawReceived,
+            sessionKey, expiry, spendLimit, perActionTipRate,
+            MAINNET_LZ_ID, 0
+        );
+
+        uint32 newId = minter.idByUsername(username);
+        assertTrue(newId != 0, "newId must be assigned");
+        assertEq(cawProfile.ownerOf(newId), bob, "L1 NFT owner must be bob");
+        assertEq(cawProfileLedger.ownerOf(newId), bob, "L2 ledger owner must be bob");
+        assertEq(cawToken.balanceOf(BURN_ADDRESS), burnAddrBefore + burnAmount, "burnAmount mismatch");
+        assertEq(cawProfileLedger.cawBalanceOf(newId), expectedDeposit, "deposit balance mismatch");
+        assertEq(cawToken.balanceOf(address(minter)), 0, "Minter must hold 0 CAW residue");
+        assertEq(address(minter).balance, 0, "Minter must hold 0 ETH residue");
+
+        CawProfileLedger.StoredSession memory s = cawProfileLedger.validSession(bob, sessionKey);
+        assertEq(s.expiry, expiry, "session expiry mismatch");
+        assertEq(s.spendLimit, spendLimit, "session spendLimit mismatch");
+        assertEq(s.perActionTipRate, perActionTipRate, "session perActionTipRate mismatch");
+        assertEq(s.scopeBitmap, 0xBF, "session scopeBitmap must be 0xBF (WITHDRAW disallowed)");
+    }
+
+    function test_mintAndDepositAndQuickSignZap_exactBurnZeroDepositRegistersSession() public {
+        string memory username = "bobqszero";
+        uint256 burnAmount = minter.costOfName(username); // 1,000,000 ether
+        router.setCawPerEth(burnAmount); // depositAmount == 0
+
+        address sessionKey2 = makeAddr("sessionKey2");
+        uint64  expiry = uint64(block.timestamp + 3 days);
+        uint256 spendLimit = 250_000;
+        uint64  perActionTipRate = 5;
+
+        uint256 burnAddrBefore = cawToken.balanceOf(BURN_ADDRESS);
+
+        vm.prank(bob);
+        minter.mintAndDepositAndQuickSignZap{value: 1 ether}(
+            NETWORK_ID, username, 1 ether, burnAmount,
+            sessionKey2, expiry, spendLimit, perActionTipRate,
+            MAINNET_LZ_ID, 0
+        );
+
+        uint32 newId = minter.idByUsername(username);
+        assertTrue(newId != 0, "newId must be assigned");
+        assertEq(cawProfile.ownerOf(newId), bob, "L1 NFT owner must be bob");
+        assertEq(cawProfileLedger.ownerOf(newId), bob, "L2 ledger owner must be bob");
+        assertEq(cawToken.balanceOf(BURN_ADDRESS), burnAddrBefore + burnAmount, "burnAmount mismatch");
+        assertEq(cawProfileLedger.cawBalanceOf(newId), 0, "deposit balance must be 0");
+        assertEq(cawToken.balanceOf(address(minter)), 0, "Minter must hold 0 CAW residue");
+        assertEq(address(minter).balance, 0, "Minter must hold 0 ETH residue");
+
+        CawProfileLedger.StoredSession memory s = cawProfileLedger.validSession(bob, sessionKey2);
+        assertEq(s.expiry, expiry, "session expiry mismatch");
+        assertEq(s.spendLimit, spendLimit, "session spendLimit mismatch");
+        assertEq(s.perActionTipRate, perActionTipRate, "session perActionTipRate mismatch");
+        assertEq(s.scopeBitmap, 0xBF, "session scopeBitmap must be 0xBF (WITHDRAW disallowed)");
+    }
+
+    function test_depositZap_splitsEthBetweenRouterAndCallerRefundOnBypassLz() public {
+        uint256 swapEth = 1 ether;
+        uint256 totalMsgValue = 1.3 ether;
+
+        uint256 routerEthBefore = address(router).balance;
+        uint256 aliceEthBefore = alice.balance;
+
+        // EOA direct call: msg.sender == tx.origin == alice
+        vm.prank(alice, alice);
+        minter.depositZap{value: totalMsgValue}(
+            NETWORK_ID, aliceTokenId, swapEth, DEFAULT_CAW_PER_ETH, MAINNET_LZ_ID, 0
+        );
+
+        assertEq(address(router).balance, routerEthBefore + swapEth, "router must receive exact swapEthAmount");
+        assertEq(aliceEthBefore - alice.balance, swapEth, "caller ETH decrease must equal swapEthAmount");
+        assertEq(address(minter).balance, 0, "Minter must hold 0 ETH");
+        assertEq(address(cawProfile).balance, 0, "CawProfile must hold 0 ETH");
+    }
+
+    function test_mintAndDepositZap_splitsEthBetweenRouterAndCallerRefundOnBypassLz() public {
+        uint256 swapEth = 1 ether;
+        uint256 totalMsgValue = 1.3 ether;
+
+        uint256 routerEthBefore = address(router).balance;
+        uint256 bobEthBefore = bob.balance;
+
+        // EOA direct call: msg.sender == tx.origin == bob
+        vm.prank(bob, bob);
+        minter.mintAndDepositZap{value: totalMsgValue}(
+            NETWORK_ID, "bobethsplit1", swapEth, DEFAULT_CAW_PER_ETH, MAINNET_LZ_ID, 0
+        );
+
+        assertEq(address(router).balance, routerEthBefore + swapEth, "router must receive exact swapEthAmount");
+        assertEq(bobEthBefore - bob.balance, swapEth, "caller ETH decrease must equal swapEthAmount");
+        assertEq(address(minter).balance, 0, "Minter must hold 0 ETH");
+        assertEq(address(cawProfile).balance, 0, "CawProfile must hold 0 ETH");
+        assertEq(cawToken.balanceOf(address(minter)), 0, "Minter must hold 0 CAW residue");
+    }
+
+    function test_mintAndDepositAndQuickSignZap_splitsEthBetweenRouterAndCallerRefundOnBypassLz() public {
+        uint256 swapEth = 1 ether;
+        uint256 totalMsgValue = 1.3 ether;
+        uint64  expiry = uint64(block.timestamp + 7 days);
+
+        uint256 routerEthBefore = address(router).balance;
+        uint256 bobEthBefore = bob.balance;
+
+        // EOA direct call: msg.sender == tx.origin == bob
+        vm.prank(bob, bob);
+        minter.mintAndDepositAndQuickSignZap{value: totalMsgValue}(
+            NETWORK_ID, "bobethsplit2", swapEth, DEFAULT_CAW_PER_ETH,
+            sessionKey, expiry, 100_000, 10, MAINNET_LZ_ID, 0
+        );
+
+        assertEq(address(router).balance, routerEthBefore + swapEth, "router must receive exact swapEthAmount");
+        assertEq(bobEthBefore - bob.balance, swapEth, "caller ETH decrease must equal swapEthAmount");
+        assertEq(address(minter).balance, 0, "Minter must hold 0 ETH");
+        assertEq(address(cawProfile).balance, 0, "CawProfile must hold 0 ETH");
+        assertEq(cawToken.balanceOf(address(minter)), 0, "Minter must hold 0 CAW residue");
+    }
 }
