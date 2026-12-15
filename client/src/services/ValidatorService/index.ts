@@ -7,11 +7,11 @@ import { prisma }  from '../../prismaClient'
 import getActionType from '../../abi/getActionType'
 import { cawActionsAbi } from '../../abi/generated'
 import { CAW_ACTIONS_ADDRESS, CAW_ACTIONS_ERC1271_ADDRESS, CAW_ADDRESS, WETH_ADDRESS, CAW_ACTIONS_ARCHIVE_ADDRESS, CAW_CHALLENGE_RELAY_ADDRESS } from '../../abi/addresses'
-import { deployments, type Env, type ChainKey } from '../../abi/deployments'
+import { deployments, lzEids, type Env, type ChainKey } from '../../abi/deployments'
 import { WebSocketProvider, JsonRpcProvider, Contract, Interface, keccak256, solidityPacked, AbiCoder } from 'ethers'
 import { packActions, packSignatures, packGroupedSignatures, bytesToHex, getPackedActionSlices, unpackActions, unpackPerActionSigs } from '../../utils/packActions'
 import { buildCheckpointMerkleTree } from '../../utils/checkpointMerkle'
-import { tryClaimChallengeLock, releaseChallengeLock } from '../../utils/challengeLock'
+import { tryClaimChallengeLock, tryClaimChallengeLockWithState, persistChallengeLockTxHash, releaseChallengeLock } from '../../utils/challengeLock'
 import { withWalletLock } from '../../utils/walletQueue'
 import { foldCheckpointHashes } from '../../utils/foldCheckpointHashes'
 import { scanLogsForward, scanLogsBackward } from '../../utils/chunkedLogs'
@@ -4301,20 +4301,8 @@ console.log("succeededKeys", succeededKeys)
     // contract when an operator replicates *across* chains — the most
     // common case. Reading deployments[env][chainKey].CawActionsArchive
     // gives the archive that lives on the chain we're actually submitting to.
-    const REPLICATION_CHAIN_META: Record<string, { chainId: number; env: Env; chainKey: ChainKey }> = {
-      'arbitrum-sepolia': { chainId: 421614, env: 'testnet', chainKey: 'L2b' },
-      'arbitrum-one':     { chainId: 42161,  env: 'mainnet', chainKey: 'L2b' },
-      'arbitrum':         { chainId: 42161,  env: 'mainnet', chainKey: 'L2b' },
-      'base-sepolia':     { chainId: 84532,  env: 'testnet', chainKey: 'L2'  },
-      'base':             { chainId: 8453,   env: 'mainnet', chainKey: 'L2'  },
-    }
-    function resolveReplicationArchive(replicationChain: string): { address: string; chainId: number } {
-      const meta = REPLICATION_CHAIN_META[replicationChain]
-      if (!meta) {
-        throw new Error(
-          `REPLICATION_CHAIN="${replicationChain}" — supported keys: ${Object.keys(REPLICATION_CHAIN_META).join(', ')}`
-        )
-      }
+    function resolveReplicationArchive(replicationChain: string): { address: string; chainId: number; lzEid: number } {
+      const meta = resolveReplicationChainMeta(replicationChain)
       const block = deployments[meta.env]?.[meta.chainKey]
       const address = block?.CawActionsArchive
       if (!address) {
@@ -4323,7 +4311,7 @@ console.log("succeededKeys", succeededKeys)
           `(REPLICATION_CHAIN=${replicationChain}) in client/src/abi/deployments.ts`
         )
       }
-      return { address, chainId: meta.chainId }
+      return { address, chainId: meta.chainId, lzEid: meta.lzEid }
     }
 
     // Resolved once getL2bContracts() runs. The fallback to the install-time
@@ -4332,6 +4320,9 @@ console.log("succeededKeys", succeededKeys)
     // operator's storage chain happens to equal their replication chain
     // (rare, but harmless when it's true).
     let OPTIMISTIC_ARCHIVE_ADDRESS: string = CAW_ACTIONS_ARCHIVE_ADDRESS
+    let OPTIMISTIC_ARCHIVE_LZ_EID: number = resolveReplicationChainMeta(
+      process.env.REPLICATION_CHAIN || 'arbitrum-sepolia'
+    ).lzEid
     // One-shot guard so the CLI stake-setup prompt prints once per process,
     // not every 30s when the replicator loop re-fires.
     let underStakedWarned = false
@@ -4448,6 +4439,7 @@ console.log("succeededKeys", succeededKeys)
       const replicationChain = process.env.REPLICATION_CHAIN || 'arbitrum-sepolia'
       const resolved = resolveReplicationArchive(replicationChain)
       OPTIMISTIC_ARCHIVE_ADDRESS = resolved.address
+      OPTIMISTIC_ARCHIVE_LZ_EID = resolved.lzEid
       const expectedChainId = resolved.chainId
 
       const provider = makeJsonRpcProvider(l2bRpcUrl, expectedChainId)
@@ -5207,16 +5199,20 @@ console.log("succeededKeys", succeededKeys)
       fromBlock: number,
       toBlock: number,
     ) {
-      const target = await filter
+      const { address, topics } = await resolveArchiveEventFilter(archive.target, filter)
+      const expectedTopic0 = typeof topics[0] === 'string' ? topics[0].toLowerCase() : null
       const rawLogs = await scanLogsForward(
         provider,
-        target.address ?? archive.target,
-        target.topics ?? [],
+        address,
+        topics,
         fromBlock,
         toBlock,
       )
       return rawLogs
         .map(log => {
+          if (expectedTopic0 && (!log.topics?.[0] || String(log.topics[0]).toLowerCase() !== expectedTopic0)) {
+            return null
+          }
           try {
             const parsed = archive.interface.parseLog({ topics: log.topics as string[], data: log.data })
             if (!parsed) return null
@@ -5478,6 +5474,7 @@ console.log("succeededKeys", succeededKeys)
 
           const submissionId = Number(args[0] || args.submissionId)
           const submitter = args[1] || args.submitter
+          if (typeof submitter !== 'string') continue
           const networkId = Number(args[2] || args.networkId)
           const startCp = Number(args[3] || args.startCheckpointId)
           const endCp = Number(args[4] || args.endCheckpointId)
@@ -5543,24 +5540,16 @@ console.log("succeededKeys", succeededKeys)
             // entryHash from the originating tx's calldata.
             const submitted = await decodeArchiveSubmissionFromTx(l2bProvider!, archivedEv.transactionHash)
             if (!submitted) throw new Error('Could not decode submitReplication tx')
-            const submitterPackedHex = submitted.packedActions
-            const submitterR = submitted.r.map(x => String(x))
-
-            const entryHash = startCp === 1
-              ? '0x' + '00'.repeat(32)
-              : await actionsView.networkHashAtCheckpoint(networkId, startCp - 1)
-
-            const packedBytes = Buffer.from(submitterPackedHex.slice(2), 'hex')
-            submitterHashes = foldCheckpointHashes(
-              new Uint8Array(packedBytes), submitterR, entryHash, startCp, endCp, OPTIMISTIC_CHECKPOINT_INTERVAL,
+            const rebuilt = rebuildSubmitterView(
+              submitted,
+              merkleRoot,
+              startCp,
+              endCp,
+              OPTIMISTIC_CHECKPOINT_INTERVAL,
             )
-            if (!submitterHashes) throw new Error('submitter action count mismatch')
-
-            const checkpointIds = Array.from({ length: numCp }, (_, i) => startCp + i)
-            submitterTree = buildCheckpointMerkleTree(checkpointIds, submitterHashes)
-            if (submitterTree.root.toLowerCase() !== merkleRoot.toLowerCase()) {
-              modeA = true
-            }
+            submitterHashes = rebuilt.submitterHashes
+            submitterTree = rebuilt.submitterTree
+            modeA = rebuilt.modeA
           } catch (e: any) {
             console.warn(`[Monitor] Could not rebuild submitter tree for submission ${submissionId}: ${e?.message}`)
           }
@@ -5593,17 +5582,25 @@ console.log("succeededKeys", succeededKeys)
                 return
               }
 
-              const claimedLock = await tryClaimChallengeLock('resolve', submissionId, cpId, w.getAddress().toLowerCase(), 10 * 60 * 1000)
+              const resolveHolder = w.getAddress().toLowerCase()
+              const claimedLock = await tryClaimChallengeLock('resolve', submissionId, cpId, resolveHolder, 10 * 60 * 1000)
               if (!claimedLock) return
 
               console.log(`[Monitor] Resolving challenge for submission ${submissionId} checkpoint ${cpId}...`)
               try {
-                const resolveTx = await archiveW.resolveChallenge(submissionId, cpId, claimedHash, proof, { gasLimit: 500_000 })
+                const gasLimit = await resolveChallengeGasLimit(
+                  archiveW,
+                  submissionId,
+                  cpId,
+                  claimedHash,
+                  proof,
+                )
+                const resolveTx = await archiveW.resolveChallenge(submissionId, cpId, claimedHash, proof, { gasLimit })
                 const resolveReceipt = await resolveTx.wait()
                 console.log(`[Monitor] SLASHED submission ${submissionId}! tx: ${resolveReceipt?.hash}`)
-                await releaseChallengeLock('resolve', submissionId, cpId, 'success', resolveReceipt?.hash)
+                await releaseChallengeLock('resolve', submissionId, cpId, 'success', resolveReceipt?.hash, resolveHolder)
               } catch (e) {
-                await releaseChallengeLock('resolve', submissionId, cpId, 'error')
+                await releaseChallengeLock('resolve', submissionId, cpId, 'error', undefined, resolveHolder)
                 throw e
               }
             } catch (resolveErr: any) {
@@ -5646,38 +5643,145 @@ console.log("succeededKeys", succeededKeys)
             if (notYetDelivered.length === 0) return
 
             const holder = w.getAddress().toLowerCase()
-            const lockClaimed = await tryClaimChallengeLock('relayBatch', submissionId, 0, holder, 10 * 60 * 1000)
+            const { claimed: lockClaimed, previousTxHash, claimedAt } = await tryClaimChallengeLockWithState(
+              'relayBatch',
+              submissionId,
+              0,
+              holder,
+              10 * 60 * 1000,
+            )
             if (!lockClaimed) return
 
-            const L2B_EID = 40231
+            let cpsToRelay = notYetDelivered
+            if (previousTxHash) {
+              const prevReconciled = await reconcileUncertainRelayTx({
+                provider: replicationHttpProvider,
+                sentTxHash: previousTxHash,
+                submissionId,
+                holder,
+                expectedClaimedAt: claimedAt,
+                checkExpiredLock: true,
+                cacheBypassDelayMs: 0,
+              })
+              if (prevReconciled.dbUpdated === false) {
+                console.warn(`[Monitor] ChallengeLock DB update skipped or failed during expired-lock reconciliation for submission ${submissionId} (stale lease or DB error)`)
+              }
+              if (prevReconciled.outcome === 'confirmed_success') {
+                console.log(`[Monitor] Previous expired relayBatch tx ${previousTxHash} already confirmed on-chain for submission ${submissionId}; skipping duplicate relay`)
+                return
+              }
+              if (prevReconciled.outcome === 'pending_preserved') {
+                console.warn(`[Monitor] Previous expired relayBatch tx ${previousTxHash} still pending or lookup uncertain for submission ${submissionId}; skipping duplicate relay`)
+                return
+              }
+              // Old tx reverted or dropped: re-check challengeDelivered before sending a new batch.
+              const refreshed: number[] = []
+              for (const cp of notYetDelivered) {
+                try {
+                  const delivered = await archiveResolveRead.challengeDelivered(submissionId, cp)
+                  if (!delivered) refreshed.push(cp)
+                } catch { refreshed.push(cp) }
+              }
+              if (refreshed.length === 0) {
+                const released = await releaseChallengeLock(
+                  'relayBatch',
+                  submissionId,
+                  0,
+                  'success',
+                  previousTxHash,
+                  holder,
+                  undefined,
+                  { expectedClaimedAt: claimedAt },
+                )
+                if (!released) {
+                  console.warn(`[Monitor] ChallengeLock release skipped or failed after all checkpoints delivered for submission ${submissionId} (stale lease or DB error)`)
+                }
+                return
+              }
+              cpsToRelay = refreshed
+            }
+
+            const L2B_EID = OPTIMISTIC_ARCHIVE_LZ_EID
             const relayAbi = [
               'function relayChallengeBatch(uint32 destEid, uint256 submissionId, uint32 networkId, uint256[] checkpointIds) payable',
               'function quoteChallengeBatch(uint32 destEid, uint256 submissionId, uint32 networkId, uint256[] checkpointIds, bool payInLzToken) view returns (tuple(uint256 nativeFee, uint256 lzTokenFee))',
             ]
             const relaySigner = requireValidatorSigner({ provider: replicationHttpProvider })
-            const relayContract = new Contract(CHALLENGE_RELAY_ADDRESS, relayAbi, relaySigner.asEthersSigner())
+            const ethersSigner = relaySigner.asEthersSigner()
+            const relayContract = new Contract(CHALLENGE_RELAY_ADDRESS, relayAbi, ethersSigner)
 
+            let sentTxHash: string | undefined
+            let broadcastDefinitelyRejected = false
             try {
-              const quote = await relayContract.quoteChallengeBatch(L2B_EID, submissionId, networkId, notYetDelivered, false)
+              const quote = await relayContract.quoteChallengeBatch(L2B_EID, submissionId, networkId, cpsToRelay, false)
               // Gas scales with cp count: ~100k base + ~40k per cp on the
               // source chain (endpoint + payload encoding). 200k + 60k/cp
               // with a buffer.
-              const gasLimit = 200_000n + 60_000n * BigInt(notYetDelivered.length)
+              const gasLimit = 200_000n + 60_000n * BigInt(cpsToRelay.length)
               // LZ fee buffer: 150%, not 120%. Slashing-adjacent path — if
               // the relay tx fails due to a fee underpayment, the challenge
               // doesn't deliver and a fraudulent submission can finalize
               // unchallenged. 50% over the quoted fee covers LZ-fee spikes
               // during destination-chain congestion. Audit fix 2026-05-13
               // (validator V4).
-              const relayTx = await relayContract.relayChallengeBatch(
-                L2B_EID, submissionId, networkId, notYetDelivered,
-                { value: quote.nativeFee * 150n / 100n, gasLimit },
+              const { receipt: relayReceipt } = await sendRelayChallengeWithPrecomputedHash({
+                relayContract: relayContract as any,
+                signer: ethersSigner as any,
+                provider: replicationHttpProvider,
+                destEid: L2B_EID,
+                submissionId,
+                networkId,
+                checkpointIds: cpsToRelay,
+                overrides: { value: quote.nativeFee * 150n / 100n, gasLimit },
+                onTxHashComputed: async (txHash) => {
+                  const persisted = await persistChallengeLockTxHash(
+                    'relayBatch',
+                    submissionId,
+                    0,
+                    txHash,
+                    holder,
+                    claimedAt,
+                  )
+                  if (!persisted) {
+                    throw new Error(`Failed to persist precomputed relay txHash ${txHash} for submission ${submissionId} (stale lease or DB error)`)
+                  }
+                  sentTxHash = txHash
+                },
+                onBroadcastRejected: () => {
+                  broadcastDefinitelyRejected = true
+                },
+                runWithWalletLock: (fn) => withWalletLock(relaySigner.getAddress(), fn),
+              })
+              console.log(`[Monitor] Challenge batch relayed (${reason}) for submission ${submissionId} cps=[${cpsToRelay.join(',')}]. tx: ${relayReceipt?.hash ?? sentTxHash}`)
+              const released = await releaseChallengeLock(
+                'relayBatch',
+                submissionId,
+                0,
+                'success',
+                relayReceipt?.hash ?? sentTxHash,
+                holder,
+                undefined,
+                { expectedClaimedAt: claimedAt },
               )
-              const relayReceipt = await relayTx.wait()
-              console.log(`[Monitor] Challenge batch relayed (${reason}) for submission ${submissionId} cps=[${notYetDelivered.join(',')}]. tx: ${relayReceipt?.hash}`)
-              await releaseChallengeLock('relayBatch', submissionId, 0, 'success', relayReceipt?.hash)
+              if (!released) {
+                console.warn(`[Monitor] ChallengeLock release skipped or failed after relayBatch success for submission ${submissionId} (stale lease or DB error)`)
+              }
             } catch (e) {
-              await releaseChallengeLock('relayBatch', submissionId, 0, 'error')
+              const reconciled = await reconcileUncertainRelayTx({
+                provider: replicationHttpProvider,
+                sentTxHash,
+                submissionId,
+                holder,
+                expectedClaimedAt: claimedAt,
+                broadcastDefinitelyRejected,
+              })
+              if (reconciled.dbUpdated === false) {
+                console.warn(`[Monitor] ChallengeLock DB update skipped or failed during relayBatch failure reconciliation for submission ${submissionId} (stale lease or DB error)`)
+              }
+              if (reconciled.outcome === 'confirmed_success') {
+                console.log(`[Monitor] Challenge batch tx ${sentTxHash} confirmed on-chain via receipt reconciliation for submission ${submissionId}`)
+                return
+              }
               throw e
             }
           }
@@ -5714,13 +5818,9 @@ console.log("succeededKeys", succeededKeys)
                 const submitterPackedHex = submitted.packedActions
                 const submitterR = submitted.r.map(x => String(x))
 
-                // entryHash: honest L2's networkHashAtCheckpoint at startCp-1.
-                // If submitter lied about entryHash, the contract's
-                // dataCommitment check will fail — but that's Mode B which
-                // was caught above, so reaching here means entryHash matched.
-                const entryHash = startCp === 1
-                  ? '0x' + '00'.repeat(32)
-                  : await actionsView.networkHashAtCheckpoint(networkId, startCp - 1)
+                // Always pass the submitter's own committed entryHash so
+                // CawActionsArchive's sub.dataCommitment check matches 100%.
+                const entryHash = submitted.entryHash
 
                 console.log(`[Monitor] Calling slashIncoherentRoot(${submissionId})...`)
                 // slashIncoherentRoot does: keccak check, full hash-chain
@@ -5732,10 +5832,10 @@ console.log("succeededKeys", succeededKeys)
                 )
                 const slashReceipt = await slashTx.wait()
                 console.log(`[Monitor] Mode A SLASHED submission ${submissionId}! tx: ${slashReceipt?.hash}`)
-                await releaseChallengeLock('slashIncoherent', submissionId, 0, 'success', slashReceipt?.hash)
+                await releaseChallengeLock('slashIncoherent', submissionId, 0, 'success', slashReceipt?.hash, lockHolder)
               } catch (e: any) {
                 console.error(`[Monitor] slashIncoherentRoot failed for ${submissionId}: ${e?.shortMessage || e?.message}`)
-                await releaseChallengeLock('slashIncoherent', submissionId, 0, 'error')
+                await releaseChallengeLock('slashIncoherent', submissionId, 0, 'error', undefined, lockHolder)
               }
               continue
             }
@@ -5956,5 +6056,374 @@ console.log("succeededKeys", succeededKeys)
       }
     }
   }
+}
+
+export const REPLICATION_CHAIN_META: Record<
+  string,
+  { chainId: number; env: Env; chainKey: ChainKey }
+> = {
+  'arbitrum-sepolia': { chainId: 421614, env: 'testnet', chainKey: 'L2b' },
+  'arbitrum-one':     { chainId: 42161,  env: 'mainnet', chainKey: 'L2b' },
+  'arbitrum':         { chainId: 42161,  env: 'mainnet', chainKey: 'L2b' },
+  'base-sepolia':     { chainId: 84532,  env: 'testnet', chainKey: 'L2'  },
+  'base':             { chainId: 8453,   env: 'mainnet', chainKey: 'L2'  },
+}
+
+export function resolveReplicationChainMeta(replicationChain: string): {
+  chainId: number
+  env: Env
+  chainKey: ChainKey
+  lzEid: number
+} {
+  const meta = REPLICATION_CHAIN_META[replicationChain]
+  if (!meta) {
+    throw new Error(
+      `REPLICATION_CHAIN="${replicationChain}" — supported keys: ${Object.keys(REPLICATION_CHAIN_META).join(', ')}`
+    )
+  }
+  const lzEid = lzEids[meta.env]?.[meta.chainKey]
+  if (lzEid === undefined) {
+    throw new Error(
+      `No LayerZero EID configured in lzEids for ${meta.env}/${meta.chainKey} (REPLICATION_CHAIN="${replicationChain}")`
+    )
+  }
+  return { ...meta, lzEid }
+}
+
+export function rebuildSubmitterView(
+  submitted: { packedActions: string; r: readonly unknown[]; entryHash: string },
+  merkleRoot: string,
+  startCp: number,
+  endCp: number,
+  checkpointInterval: number = 32,
+): {
+  entryHash: string
+  submitterHashes: string[]
+  submitterTree: ReturnType<typeof buildCheckpointMerkleTree>
+  modeA: boolean
+} {
+  const numCp = endCp - startCp + 1
+  const submitterR = submitted.r.map(x => String(x))
+  const entryHash = submitted.entryHash
+  const packedBytes = Buffer.from(
+    submitted.packedActions.startsWith('0x') ? submitted.packedActions.slice(2) : submitted.packedActions,
+    'hex',
+  )
+  const submitterHashes = foldCheckpointHashes(
+    new Uint8Array(packedBytes),
+    submitterR,
+    entryHash,
+    startCp,
+    endCp,
+    checkpointInterval,
+  )
+  if (!submitterHashes) throw new Error('submitter action count mismatch')
+
+  const checkpointIds = Array.from({ length: numCp }, (_, i) => startCp + i)
+  const submitterTree = buildCheckpointMerkleTree(checkpointIds, submitterHashes)
+  const modeA = submitterTree.root.toLowerCase() !== merkleRoot.toLowerCase()
+  return { entryHash, submitterHashes, submitterTree, modeA }
+}
+
+export const MIN_RESOLVE_CHALLENGE_GAS_LIMIT = 500_000n
+export const MAX_RESOLVE_CHALLENGE_GAS_LIMIT = 10_000_000n
+export const FALLBACK_RESOLVE_CHALLENGE_GAS_LIMIT = 1_500_000n
+
+export async function resolveChallengeGasLimit(
+  archiveW: Contract | { resolveChallenge?: { estimateGas?: (...args: any[]) => Promise<bigint> } },
+  submissionId: bigint | number,
+  cpId: number,
+  claimedHash: string,
+  proof: string[],
+): Promise<bigint> {
+  const estimateFn = (archiveW as any).resolveChallenge?.estimateGas
+  if (typeof estimateFn !== 'function') {
+    return FALLBACK_RESOLVE_CHALLENGE_GAS_LIMIT
+  }
+  const estimated = BigInt(await estimateFn(submissionId, cpId, claimedHash, proof))
+  if (estimated > MAX_RESOLVE_CHALLENGE_GAS_LIMIT) {
+    throw new Error(
+      `estimated gas ${estimated} exceeds MAX_RESOLVE_CHALLENGE_GAS_LIMIT (${MAX_RESOLVE_CHALLENGE_GAS_LIMIT})`,
+    )
+  }
+  const withMargin = (estimated * 120n + 99n) / 100n
+  if (withMargin < MIN_RESOLVE_CHALLENGE_GAS_LIMIT) return MIN_RESOLVE_CHALLENGE_GAS_LIMIT
+  if (withMargin > MAX_RESOLVE_CHALLENGE_GAS_LIMIT) return MAX_RESOLVE_CHALLENGE_GAS_LIMIT
+  return withMargin
+}
+
+/**
+ * Resolve an ethers v6 DeferredTopicFilter (which exposes `getTopicFilter()`)
+ * or a plain `{ address, topics }` filter object into `{ address, topics }`.
+ */
+export async function resolveArchiveEventFilter(
+  archiveTarget: unknown,
+  filter: any,
+): Promise<{ address: string; topics: (string | string[] | null)[] }> {
+  if (filter && typeof filter.getTopicFilter === 'function') {
+    const topics = await filter.getTopicFilter()
+    return {
+      address: String(filter.address ?? archiveTarget),
+      topics: Array.isArray(topics) ? topics : [],
+    }
+  }
+  const target = await filter
+  return {
+    address: String(target?.address ?? archiveTarget),
+    topics: Array.isArray(target?.topics) ? target.topics : [],
+  }
+}
+
+export type ReconciledRelayOutcome =
+  | 'error_released'
+  | 'confirmed_success'
+  | 'reverted_released'
+  | 'dropped_can_retry'
+  | 'pending_preserved'
+
+/**
+ * Populate, sign, precompute `txHash = keccak256(signedTx)`, and broadcast a
+ * `relayChallengeBatch` tx so `sentTxHash` is known even if `broadcastTransaction`
+ * loses its HTTP response after the node accepted the signed tx.
+ */
+const DEFINITE_BROADCAST_REJECTION_CODES = new Set([
+  'INSUFFICIENT_FUNDS',
+  'CALL_EXCEPTION',
+])
+
+const DEFINITE_BROADCAST_REJECTION_PATTERNS = [
+  'insufficient funds',
+  'intrinsic gas too low',
+  'gas required exceeds allowance',
+  'max fee per gas less than block base fee',
+]
+
+/**
+ * Returns `true` only when a `broadcastTransaction` error is a deterministic
+ * pre-acceptance rejection (meaning the transaction was definitely NOT accepted
+ * into the mempool). Timeouts, network/server errors, `already known`,
+ * `replacement transaction underpriced`, and unknown errors return `false` so
+ * callers treat them as uncertain and preserve the lock + txHash.
+ */
+export function isDefiniteBroadcastRejection(err: unknown): boolean {
+  if (!err || typeof err !== 'object') return false
+  const e = err as { code?: unknown; message?: unknown; shortMessage?: unknown }
+  if (typeof e.code === 'string' && DEFINITE_BROADCAST_REJECTION_CODES.has(e.code)) {
+    return true
+  }
+  const combined = [
+    typeof e.message === 'string' ? e.message : '',
+    typeof e.shortMessage === 'string' ? e.shortMessage : '',
+  ]
+    .join(' ')
+    .toLowerCase()
+  if (!combined) return false
+  return DEFINITE_BROADCAST_REJECTION_PATTERNS.some((p) => combined.includes(p))
+}
+
+/**
+ * Sign and broadcast a relayChallengeBatch transaction while computing its
+ * hash before broadcast so an uncertain RPC failure still has a durable txHash.
+ */
+export async function sendRelayChallengeWithPrecomputedHash(opts: {
+  relayContract: {
+    relayChallengeBatch: ((
+      destEid: number,
+      submissionId: bigint | number,
+      networkId: number,
+      checkpointIds: number[],
+      overrides: { value: bigint; gasLimit: bigint },
+    ) => Promise<{ hash: string; wait: () => Promise<{ hash?: string } | null> }>) & {
+      populateTransaction?: (
+        destEid: number,
+        submissionId: bigint | number,
+        networkId: number,
+        checkpointIds: number[],
+        overrides: { value: bigint; gasLimit: bigint },
+      ) => Promise<any>
+    }
+  }
+  signer: {
+    populateTransaction?: (tx: any) => Promise<any>
+    signTransaction?: (tx: any) => Promise<string>
+  }
+  provider: {
+    broadcastTransaction?: (signedTx: string) => Promise<{ hash: string; wait: () => Promise<{ hash?: string } | null> }>
+  }
+  destEid: number
+  submissionId: bigint | number
+  networkId: number
+  checkpointIds: number[]
+  overrides: { value: bigint; gasLimit: bigint }
+  onTxHashComputed?: (txHash: string) => void | Promise<void>
+  onBroadcastRejected?: (err: unknown) => void | Promise<void>
+  runWithWalletLock?: <T>(fn: () => Promise<T>) => Promise<T>
+}): Promise<{ txHash: string; receipt: { hash?: string } | null }> {
+  const withLock = opts.runWithWalletLock ?? (<T>(fn: () => Promise<T>) => fn())
+
+  if (
+    typeof opts.relayContract.relayChallengeBatch.populateTransaction === 'function' &&
+    typeof opts.signer.populateTransaction === 'function' &&
+    typeof opts.signer.signTransaction === 'function' &&
+    typeof opts.provider.broadcastTransaction === 'function'
+  ) {
+    const { precomputedTxHash, relayTx } = await withLock(async () => {
+      const populatedReq = await opts.relayContract.relayChallengeBatch.populateTransaction!(
+        opts.destEid,
+        opts.submissionId,
+        opts.networkId,
+        opts.checkpointIds,
+        opts.overrides,
+      )
+      const fullTx = await opts.signer.populateTransaction!(populatedReq)
+      const signedTx = await opts.signer.signTransaction!(fullTx)
+      const txHash = keccak256(signedTx)
+      await opts.onTxHashComputed?.(txHash)
+      let tx: { hash: string; wait: () => Promise<{ hash?: string } | null> }
+      try {
+        tx = await opts.provider.broadcastTransaction!(signedTx)
+      } catch (err) {
+        if (isDefiniteBroadcastRejection(err)) {
+          await opts.onBroadcastRejected?.(err)
+        }
+        throw err
+      }
+      return { precomputedTxHash: txHash, relayTx: tx }
+    })
+    const receipt = await relayTx.wait()
+    return { txHash: precomputedTxHash, receipt }
+  }
+
+  const relayTx = await withLock(async () => {
+    const tx = await opts.relayContract.relayChallengeBatch(
+      opts.destEid,
+      opts.submissionId,
+      opts.networkId,
+      opts.checkpointIds,
+      opts.overrides,
+    )
+    await opts.onTxHashComputed?.(tx.hash)
+    return tx
+  })
+  const receipt = await relayTx.wait()
+  return { txHash: relayTx.hash, receipt }
+}
+
+/**
+ * Reconcile a relayBatch failure with on-chain receipt status so a timed-out
+ * `tx.wait()` or lost broadcast response does not release the lock and trigger
+ * duplicate relays.
+ */
+export async function reconcileUncertainRelayTx(opts: {
+  provider: {
+    getTransactionReceipt: (txHash: string) => Promise<{ status?: number | null } | null>
+    getTransaction?: (txHash: string) => Promise<unknown | null>
+  }
+  sentTxHash?: string
+  submissionId: bigint | number
+  holder: string
+  expectedClaimedAt?: Date
+  releaseLock?: typeof releaseChallengeLock
+  cacheBypassDelayMs?: number
+  recheckDelayMs?: number
+  checkExpiredLock?: boolean
+  broadcastDefinitelyRejected?: boolean
+}): Promise<{ outcome: ReconciledRelayOutcome; dbUpdated?: boolean }> {
+  const release = opts.releaseLock ?? releaseChallengeLock
+  const leaseOpts = opts.expectedClaimedAt ? { expectedClaimedAt: opts.expectedClaimedAt } : undefined
+
+  if (!opts.sentTxHash) {
+    const dbUpdated = leaseOpts
+      ? await release('relayBatch', opts.submissionId, 0, 'error', undefined, opts.holder, undefined, leaseOpts)
+      : await release('relayBatch', opts.submissionId, 0, 'error', undefined, opts.holder)
+    return { outcome: 'error_released', dbUpdated }
+  }
+
+  const delayMs = opts.cacheBypassDelayMs ?? 300
+  if (delayMs > 0) {
+    await new Promise(r => setTimeout(r, delayMs))
+  }
+
+  let receipt: { status?: number | null } | null = null
+  let receiptLookupFailed = false
+  try {
+    receipt = await opts.provider.getTransactionReceipt(opts.sentTxHash)
+  } catch {
+    receipt = null
+    receiptLookupFailed = true
+  }
+
+  if (receipt?.status === 1) {
+    const dbUpdated = leaseOpts
+      ? await release('relayBatch', opts.submissionId, 0, 'success', opts.sentTxHash, opts.holder, undefined, leaseOpts)
+      : await release('relayBatch', opts.submissionId, 0, 'success', opts.sentTxHash, opts.holder)
+    return { outcome: 'confirmed_success', dbUpdated }
+  }
+  if (receipt?.status === 0) {
+    if (opts.checkExpiredLock) {
+      return { outcome: 'reverted_released' }
+    }
+    const dbUpdated = leaseOpts
+      ? await release('relayBatch', opts.submissionId, 0, 'error', opts.sentTxHash, opts.holder, undefined, leaseOpts)
+      : await release('relayBatch', opts.submissionId, 0, 'error', opts.sentTxHash, opts.holder)
+    return { outcome: 'reverted_released', dbUpdated }
+  }
+
+  if ((opts.checkExpiredLock || opts.broadcastDefinitelyRejected) && !receiptLookupFailed && typeof opts.provider.getTransaction === 'function') {
+    try {
+      const tx = await opts.provider.getTransaction(opts.sentTxHash)
+      if (tx === null) {
+        // Perform one confirmation re-check before declaring the tx dropped or
+        // absent, guarding against transient RPC node lag or ethers request
+        // cache hits (default 250ms). Never inherit cacheBypassDelayMs here.
+        let minFreshDelayMs = 300
+        if (typeof (opts.provider as any)._getOption === 'function') {
+          const t = Number((opts.provider as any)._getOption('cacheTimeout'))
+          if (Number.isFinite(t) && t > 0) {
+            minFreshDelayMs = Math.max(300, t + 50)
+          }
+        }
+        const recheckMs = opts.recheckDelayMs ?? minFreshDelayMs
+        if (recheckMs > 0) {
+          await new Promise(r => setTimeout(r, recheckMs))
+        }
+        const recheckReceipt = await opts.provider.getTransactionReceipt(opts.sentTxHash)
+        if (recheckReceipt?.status === 1) {
+          const dbUpdated = leaseOpts
+            ? await release('relayBatch', opts.submissionId, 0, 'success', opts.sentTxHash, opts.holder, undefined, leaseOpts)
+            : await release('relayBatch', opts.submissionId, 0, 'success', opts.sentTxHash, opts.holder)
+          return { outcome: 'confirmed_success', dbUpdated }
+        }
+        if (recheckReceipt?.status === 0) {
+          if (opts.checkExpiredLock) {
+            return { outcome: 'reverted_released' }
+          }
+          const dbUpdated = leaseOpts
+            ? await release('relayBatch', opts.submissionId, 0, 'error', opts.sentTxHash, opts.holder, undefined, leaseOpts)
+            : await release('relayBatch', opts.submissionId, 0, 'error', opts.sentTxHash, opts.holder)
+          return { outcome: 'reverted_released', dbUpdated }
+        }
+        const recheckTx = await opts.provider.getTransaction(opts.sentTxHash)
+        if (recheckTx === null) {
+          if (opts.checkExpiredLock) {
+            return { outcome: 'dropped_can_retry' }
+          }
+          const dbUpdated = leaseOpts
+            ? await release('relayBatch', opts.submissionId, 0, 'error', undefined, opts.holder, undefined, leaseOpts)
+            : await release('relayBatch', opts.submissionId, 0, 'error', undefined, opts.holder)
+          return { outcome: 'error_released', dbUpdated }
+        }
+      }
+    } catch {
+      // Lookup error — fall through to pending_preserved so we do not duplicate.
+    }
+  }
+
+  // Pending or receipt lookup failed: record txHash while preserving lock TTL.
+  const dbUpdated = await release('relayBatch', opts.submissionId, 0, 'error', opts.sentTxHash, opts.holder, undefined, {
+    preserveExpiry: true,
+    ...(opts.expectedClaimedAt ? { expectedClaimedAt: opts.expectedClaimedAt } : {}),
+  })
+  return { outcome: 'pending_preserved', dbUpdated }
 }
 
