@@ -1420,10 +1420,14 @@ export function useDmMessages(
     if (unreadIds.length === 0) return
 
     try {
-      await apiFetch('/api/dm/messages/read', {
-        method: 'POST',
-        body: JSON.stringify({ messageIds: unreadIds, userId: tokenId })
-      })
+      const CHUNK_SIZE = 100
+      for (let i = 0; i < unreadIds.length; i += CHUNK_SIZE) {
+        const chunk = unreadIds.slice(i, i + CHUNK_SIZE)
+        await apiFetch('/api/dm/messages/read', {
+          method: 'POST',
+          body: JSON.stringify({ messageIds: chunk, userId: tokenId })
+        })
+      }
     } catch (err) {
       console.error('[DM] Failed to mark messages as read:', err)
     }
