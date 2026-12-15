@@ -34,7 +34,7 @@ test-foundry/
 ├── DistributeShapeFuzz.t.sol           ← shape gate at top of _distributeAmountsMem
 ├── SessionRegisterFuzz.t.sol           ← EIP-712 registerSession path
 ├── harness/
-│   ├── CawonceHarness.sol              ← stand-alone copy of CawActions.useCawonce
+│   ├── CawonceHarness.sol              ← inherits production CawActions to test useCawonce / isCawonceUsed / nextCawonce directly
 │   └── DistributeShapeHarness.sol      ← stand-alone copy of the shape gate
 └── mocks/
     └── MockCawProfile.sol              ← minimal ERC721 + transferAndSync stub
@@ -81,8 +81,8 @@ invariants close the loop:
 - `invariant_NoSpuriousMarks` — no slot reads as used unless the handler
   successfully marked it.
 
-The harness mirrors `CawActions.useCawonce` verbatim; if the production
-function changes, this needs to change in lockstep.
+The harness inherits production `CawActions` directly, exercising the real
+`useCawonce` / `isCawonceUsed` / `nextCawonce` bitmap logic.
 
 ### `DistributeShapeFuzz.t.sol`
 Pure-function fuzz of the documented shape-gate at the top of
