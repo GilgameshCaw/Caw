@@ -9,7 +9,12 @@ pragma solidity ^0.8.22;
 //      after EVERY deposit, spend-and-distribute, and withdraw operation.
 //   2. Vault solvency: CAW.balanceOf(cawProfile) >= cawProfile.totalCaw().
 //   3. L2 mirror matches L1: cawProfileLedger.totalCaw() == cawProfile.totalCaw().
-//   4. rewardMultiplier is monotonically non-decreasing (>= 1e18 and >= ghost_maxMultiplier).
+//   4. Per-peer accounting: cawProfile.cawDepositedByPeer(MAINNET_LZ_ID) == cawProfile.totalCaw()
+//      and == CAW.balanceOf(cawProfile) - sum(withdrawable) (handler_withdraw completes
+//      setWithdrawable + withdrawTo in one step, so sumWithdrawable is 0 between calls).
+//   5. L2 actor solvency (accounting for rounding):
+//      sum(cawProfileLedger.cawBalanceOf(tokenIds[i])) <= cawProfileLedger.totalCaw().
+//   6. rewardMultiplier is monotonically non-decreasing (>= 1e18 and >= ghost_maxMultiplier).
 //
 // Setup: full bypassLZ co-deployment (CawProfile ↔ CawProfileLedger on the same
 //        Foundry chain). Uses MintableCaw as the ERC-20. Real CawNetworkManager,
@@ -259,6 +264,25 @@ contract VaultConservationTest is Test {
         targetSelector(FuzzSelector({addr: address(handler), selectors: selectors}));
     }
 
+    function test_withdrawAndMultiplierProgress() public {
+        handler.handler_deposit(0, 500_000 ether);
+        handler.handler_deposit(1, 500_000 ether);
+        handler.handler_spendAndDistribute(0, 100_000 ether);
+        handler.handler_withdraw(1, 200_000 ether);
+
+        assertGt(handler.ghost_withdrawCalls(), 0, "expected real withdraw execution");
+        assertGt(handler.ghost_spendCalls(), 0, "expected spendAndDistribute execution");
+        assertGt(cawProfileLedger.rewardMultiplier(), 1e18, "expected rewardMultiplier to advance");
+
+        invariant_vaultConservation();
+        invariant_vaultSolvency();
+        invariant_l2MirrorMatchesL1();
+        invariant_rewardMultiplierNonDecreasing();
+        invariant_peerDepositAccountingMatchesTotalCaw();
+        invariant_l2ActorBalancesBoundedByTotalCaw();
+    }
+
+    /// forge-config: default.invariant.fail-on-revert = true
     function invariant_vaultConservation() public view {
         uint256 expected = handler.ghost_realDeposited() - handler.ghost_realWithdrawn();
         assertEq(
@@ -268,6 +292,7 @@ contract VaultConservationTest is Test {
         );
     }
 
+    /// forge-config: default.invariant.fail-on-revert = true
     function invariant_vaultSolvency() public view {
         assertGe(
             cawToken.balanceOf(address(cawProfile)),
@@ -276,6 +301,7 @@ contract VaultConservationTest is Test {
         );
     }
 
+    /// forge-config: default.invariant.fail-on-revert = true
     function invariant_l2MirrorMatchesL1() public view {
         assertEq(
             cawProfileLedger.totalCaw(),
@@ -284,9 +310,46 @@ contract VaultConservationTest is Test {
         );
     }
 
+    /// forge-config: default.invariant.fail-on-revert = true
     function invariant_rewardMultiplierNonDecreasing() public view {
         uint256 mult = cawProfileLedger.rewardMultiplier();
         assertGe(mult, 1e18, "rewardMultiplier fell below initial value");
         assertGe(mult, handler.ghost_maxMultiplier(), "rewardMultiplier regressed below ghost max");
+    }
+
+    /// forge-config: default.invariant.fail-on-revert = true
+    function invariant_peerDepositAccountingMatchesTotalCaw() public view {
+        uint256 peerDeposited = cawProfile.cawDepositedByPeer(MAINNET_LZ_ID);
+        assertEq(
+            peerDeposited,
+            cawProfile.totalCaw(),
+            "PeerAccounting: cawDepositedByPeer(MAINNET_LZ_ID) != totalCaw"
+        );
+        // Single-step withdrawal assumption: handler_withdraw invokes setWithdrawable
+        // and withdrawTo atomically in the same call, so pending withdrawable sums to 0
+        // between handler calls; we still subtract sumWithdrawable explicitly to match
+        // the canonical vault balance equation.
+        uint256 sumWithdrawable = 0;
+        for (uint256 i = 0; i < 5; i++) {
+            sumWithdrawable += cawProfile.withdrawable(tokenIds[i]);
+        }
+        assertEq(
+            peerDeposited,
+            cawToken.balanceOf(address(cawProfile)) - sumWithdrawable,
+            "PeerAccounting: cawDepositedByPeer != vaultBalance - sumWithdrawable"
+        );
+    }
+
+    /// forge-config: default.invariant.fail-on-revert = true
+    function invariant_l2ActorBalancesBoundedByTotalCaw() public view {
+        uint256 sumBalances = 0;
+        for (uint256 i = 0; i < 5; i++) {
+            sumBalances += cawProfileLedger.cawBalanceOf(tokenIds[i]);
+        }
+        assertLe(
+            sumBalances,
+            cawProfileLedger.totalCaw(),
+            "L2Solvency: sum(cawBalanceOf) > cawProfileLedger.totalCaw"
+        );
     }
 }
