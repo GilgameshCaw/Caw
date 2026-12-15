@@ -59,6 +59,43 @@ function getPaymentLabel(address: string): string {
   return PAYMENT_TOKEN_LABELS[address.toLowerCase()] || address
 }
 
+/**
+ * Maximum Unix timestamp (seconds) safely accepted by JS Date, Prisma 4-digit
+ * ISO-8601 serialization, and PostgreSQL TIMESTAMP (`9999-12-31T23:59:59.000Z`).
+ */
+export const MAX_SAFE_UNIX_SECONDS = 253_402_300_799n
+
+/**
+ * Safely convert an on-chain uint64 Unix timestamp (seconds) into a valid JS Date
+ * clamped to `[0, MAX_SAFE_UNIX_SECONDS]`. Prevents unbounded `duration` values
+ * in permissionless marketplace calls from producing `Invalid Date` or PostgreSQL
+ * timestamp out-of-range errors that permanently stall the indexer.
+ */
+export function toSafeTimestampDate(unixSeconds: bigint | number, context?: string): Date {
+  let secs: bigint
+  if (typeof unixSeconds === 'number') {
+    if (!Number.isFinite(unixSeconds)) {
+      console.warn(`[MarketplaceIndexer] Non-finite timestamp${context ? ` for ${context}` : ''}: ${unixSeconds}; clamping to epoch 0`)
+      return new Date(0)
+    }
+    secs = BigInt(Math.trunc(unixSeconds))
+  } else {
+    secs = unixSeconds
+  }
+
+  if (secs <= 0n) {
+    return new Date(0)
+  }
+  if (secs > MAX_SAFE_UNIX_SECONDS) {
+    console.warn(
+      `[MarketplaceIndexer] Out-of-range timestamp${context ? ` for ${context}` : ''}: ` +
+      `${secs.toString()}s exceeds MAX_SAFE_UNIX_SECONDS (${MAX_SAFE_UNIX_SECONDS.toString()}s); clamping to 9999-12-31T23:59:59.000Z`
+    )
+    return new Date(Number(MAX_SAFE_UNIX_SECONDS) * 1000)
+  }
+  return new Date(Number(secs) * 1000)
+}
+
 export const marketplaceIndexerService: Service = {
   name: 'MarketplaceIndexer',
 
@@ -158,7 +195,10 @@ export const marketplaceIndexerService: Service = {
         cawProfile = new ethers.Contract(cawProfileAddress, CAWNAME_TRANSFER_ABI, provider)
         try {
           const currentBlock = await provider.getBlockNumber()
-          if (currentBlock <= lastBlock) return
+          if (currentBlock <= lastBlock) {
+            ctx.heartbeat('poll')
+            return
+          }
 
           const fromBlock = lastBlock + 1
           const toBlock = Math.min(currentBlock, fromBlock + 2000) // Max 2000 blocks per poll
@@ -244,8 +284,8 @@ export const marketplaceIndexerService: Service = {
                 paymentAddress: paymentToken.toLowerCase(),
                 startPrice,
                 endPrice: onChain.endPrice > 0n ? onChain.endPrice.toString() : null,
-                startTime: new Date(Number(onChain.startTime) * 1000),
-                endTime: onChain.endTime > 0n ? new Date(Number(onChain.endTime) * 1000) : null,
+                startTime: toSafeTimestampDate(onChain.startTime, `Listed(${listingId}).startTime`),
+                endTime: onChain.endTime > 0n ? toSafeTimestampDate(onChain.endTime, `Listed(${listingId}).endTime`) : null,
                 username,
                 usernameLength,
                 txHash: ev.transactionHash,
@@ -599,7 +639,7 @@ export const marketplaceIndexerService: Service = {
             const offerer = args[2].toLowerCase()
             const paymentToken = args[3]
             const amount = args[4].toString()
-            const expiry = Number(args[5])
+            const rawExpiry = args[5]
 
             const user = await prisma.user.findUnique({ where: { tokenId } })
             const username = user?.username || `#${tokenId}`
@@ -614,7 +654,7 @@ export const marketplaceIndexerService: Service = {
                 paymentToken: getPaymentLabel(paymentToken),
                 paymentAddress: paymentToken.toLowerCase(),
                 amount,
-                expiry: new Date(expiry * 1000),
+                expiry: toSafeTimestampDate(rawExpiry, `OfferCreated(${onChainOfferId}).expiry`),
                 username,
                 txHash: ev.transactionHash,
               },
@@ -885,17 +925,19 @@ export const marketplaceIndexerService: Service = {
               `[MarketplaceIndexer] Holding checkpoint at block ${lastBlock} (not advancing to ${toBlock}): ` +
               `one or more PayoutWithdrawn events failed to record; blocks ${fromBlock}..${toBlock} will be retried next poll.`
             )
+            ctx.heartbeatDegraded('poll', 'PayoutWithdrawn failed; checkpoint held')
           } else {
             lastBlock = toBlock
             await saveLastProcessedBlock(toBlock)
+            ctx.heartbeat('poll')
           }
-
         } catch (err) {
           console.error('[MarketplaceIndexer] Poll error:', err)
           // Auto-heal: rebuild the provider if this was a dead-connection error.
           rpc.reportError(err)
+          const reason = (err instanceof Error ? err.message : String(err)).slice(0, 200)
+          ctx.heartbeatDegraded('poll', reason)
         } finally {
-          ctx.heartbeat('poll')
           if (alive) {
             pollTimer = setTimeout(poll, pollIntervalMs)
           }
