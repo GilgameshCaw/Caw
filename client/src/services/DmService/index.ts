@@ -455,37 +455,56 @@ export class DmService {
   }
 
   /**
-   * Mark messages as read and reset unread count
+   * Mark messages as read and reset unread count.
+   * Only records receipts and updates unread counters for conversations where
+   * `userId` is currently an active participant (`leftAt: null`).
    */
   async markRead(messageIds: string[], userId: number) {
-    if (messageIds.length === 0) return
+    if (messageIds.length === 0) return { conversationIds: [] }
 
-    // Get conversation IDs from the messages
-    const messages = await prisma.message.findMany({
-      where: { id: { in: messageIds } },
-      select: { conversationId: true }
-    })
-    const conversationIds = [...new Set(messages.map(m => m.conversationId))]
+    const uniqueIds = [...new Set(messageIds)]
 
-    // Create read receipts
-    await prisma.messageReceipt.createMany({
-      data: messageIds.map(messageId => ({
-        messageId,
-        userId,
-        readAt: new Date()
-      })),
-      skipDuplicates: true
-    })
-
-    // Reset unread count for the user in those conversations
-    for (const conversationId of conversationIds) {
-      await prisma.conversationParticipant.updateMany({
-        where: { conversationId, userId },
-        data: { unreadCount: 0, lastReadAt: new Date() }
+    return prisma.$transaction(async (tx) => {
+      const rawMessages = await tx.message.findMany({
+        where: { id: { in: uniqueIds } },
+        select: { id: true, conversationId: true }
       })
-    }
+      if (rawMessages.length === 0) return { conversationIds: [] }
 
-    return { conversationIds }
+      const candidateConvIds = [...new Set(rawMessages.map(m => m.conversationId))]
+
+      const memberships = await tx.conversationParticipant.findMany({
+        where: {
+          conversationId: { in: candidateConvIds },
+          userId,
+          leftAt: null,
+        },
+        select: { conversationId: true },
+      })
+      const memberConvIds = new Set(memberships.map(p => p.conversationId))
+      const allowedMessages = rawMessages.filter(m => memberConvIds.has(m.conversationId))
+      if (allowedMessages.length === 0) return { conversationIds: [] }
+
+      const allowedIds = allowedMessages.map(m => m.id)
+      const allowedConvIds = [...new Set(allowedMessages.map(m => m.conversationId))]
+      const now = new Date()
+
+      await tx.messageReceipt.createMany({
+        data: allowedIds.map(messageId => ({
+          messageId,
+          userId,
+          readAt: now
+        })),
+        skipDuplicates: true
+      })
+
+      await tx.conversationParticipant.updateMany({
+        where: { conversationId: { in: allowedConvIds }, userId, leftAt: null },
+        data: { unreadCount: 0, lastReadAt: now }
+      })
+
+      return { conversationIds: allowedConvIds }
+    })
   }
 
   /**
