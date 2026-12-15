@@ -1,0 +1,283 @@
+// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.22;
+
+import "forge-std/Test.sol";
+import "../contracts/CawProfile.sol";
+import "../contracts/CawProfileLedger.sol";
+import "../contracts/CawProfileMinter.sol";
+import "../contracts/CawNetworkManager.sol";
+import "../contracts/MintableCaw.sol";
+import "../contracts/MockLayerZeroEndpoint.sol";
+
+// ---------------------------------------------------------------------------
+// Inline stubs for non-ZAP dependencies
+// ---------------------------------------------------------------------------
+
+contract StubBuyAndBurn_MZ {
+    receive() external payable {}
+
+    function swapAndSplit(uint256, address) external payable returns (uint256) {
+        return 0;
+    }
+}
+
+contract StubCawProfileURI_MZ {
+    function generate(string memory) external pure returns (string memory) {
+        return "";
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Configurable mock Uniswap V2 router for ZAP tests
+// ---------------------------------------------------------------------------
+
+contract MockZapSwapRouter {
+    error RouterShouldNotBeCalled();
+    error InsufficientOutputAmount();
+
+    MintableCaw public immutable caw;
+    address public immutable weth;
+
+    /// @notice Output rate in CAW wei per 1 ETH (1e18 wei).
+    uint256 public cawPerEth;
+    /// @notice When true, any swap call reverts immediately with RouterShouldNotBeCalled.
+    bool public failOnCall;
+    uint256 public swapCallCount;
+
+    constructor(MintableCaw _caw, address _weth, uint256 _cawPerEth) {
+        caw = _caw;
+        weth = _weth;
+        cawPerEth = _cawPerEth;
+    }
+
+    function WETH() external view returns (address) {
+        return weth;
+    }
+
+    function setCawPerEth(uint256 _cawPerEth) external {
+        cawPerEth = _cawPerEth;
+    }
+
+    function setFailOnCall(bool _failOnCall) external {
+        failOnCall = _failOnCall;
+    }
+
+    function swapExactETHForTokens(
+        uint256 amountOutMin,
+        address[] calldata path,
+        address to,
+        uint256 deadline
+    ) external payable returns (uint256[] memory amounts) {
+        if (failOnCall) revert RouterShouldNotBeCalled();
+        require(block.timestamp <= deadline, "Router: EXPIRED");
+        require(path.length == 2 && path[0] == weth && path[1] == address(caw), "Router: BAD_PATH");
+
+        uint256 amountOut = (msg.value * cawPerEth) / 1 ether;
+        if (amountOut < amountOutMin) revert InsufficientOutputAmount();
+
+        swapCallCount++;
+        caw.mint(to, amountOut);
+
+        amounts = new uint256[](2);
+        amounts[0] = msg.value;
+        amounts[1] = amountOut;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// MinterZapTest — dynamic tests for CawProfileMinter ZAP entrypoints
+// ---------------------------------------------------------------------------
+
+contract MinterZapTest is Test {
+    CawProfile         cawProfile;
+    CawProfileLedger   cawProfileLedger;
+    CawProfileMinter   minter;
+    CawNetworkManager  networkManager;
+    MintableCaw        cawToken;
+    MockZapSwapRouter  router;
+    StubBuyAndBurn_MZ  buyAndBurn;
+    StubCawProfileURI_MZ uriGen;
+    MockLayerZeroEndpoint lzL1;
+    MockLayerZeroEndpoint lzL2;
+
+    uint32  constant MAINNET_LZ_ID = 1;
+    uint32  constant REMOTE_LZ_ID  = 2;
+    uint32  constant NETWORK_ID    = 1;
+    address constant BURN_ADDRESS  = address(0xdEAD000000000000000042069420694206942069);
+
+    // 8+ char username burn cost is 1,000,000 CAW (1_000_000 ether).
+    // Default rate: 2,000,000 CAW per 1 ETH so 1 ETH yields 2x burn cost.
+    uint256 constant DEFAULT_CAW_PER_ETH = 2_000_000 ether;
+
+    address alice = makeAddr("alice");
+    address bob   = makeAddr("bob");
+    address sessionKey = makeAddr("sessionKey");
+
+    uint32 aliceTokenId;
+
+    function setUp() public {
+        // Pre-deployment nonce prediction for circular wiring:
+        //   cawToken(+0) -> buyAndBurn(+1) -> uriGen(+2) -> lzL1(+3) -> lzL2(+4) ->
+        //   networkManager(+5) -> router(+6) -> cawProfileLedger(+7) ->
+        //   cawProfile(+8) -> minter(+9)
+        uint256 baseNonce = vm.getNonce(address(this));
+        address predictedLedger  = vm.computeCreateAddress(address(this), baseNonce + 7);
+        address predictedProfile = vm.computeCreateAddress(address(this), baseNonce + 8);
+        address predictedMinter  = vm.computeCreateAddress(address(this), baseNonce + 9);
+
+        cawToken       = new MintableCaw();                                        // +0
+        buyAndBurn     = new StubBuyAndBurn_MZ();                                  // +1
+        uriGen         = new StubCawProfileURI_MZ();                               // +2
+        lzL1           = new MockLayerZeroEndpoint(MAINNET_LZ_ID);                 // +3
+        lzL2           = new MockLayerZeroEndpoint(REMOTE_LZ_ID);                  // +4
+        networkManager = new CawNetworkManager(address(buyAndBurn));               // +5
+        router         = new MockZapSwapRouter(cawToken, makeAddr("WETH"), DEFAULT_CAW_PER_ETH); // +6
+
+        cawProfileLedger = new CawProfileLedger(                                   // +7
+            MAINNET_LZ_ID,
+            address(lzL2),
+            address(0),
+            predictedProfile,
+            address(0xdead),
+            address(0xcafe),
+            true,          // bypassLZ co-deployment mode
+            address(this)  // pathwayExpander
+        );
+        require(address(cawProfileLedger) == predictedLedger, "ledger nonce mismatch");
+
+        cawProfile = new CawProfile(                                               // +8
+            address(cawToken),
+            address(uriGen),
+            address(buyAndBurn),
+            address(networkManager),
+            address(lzL1),
+            MAINNET_LZ_ID,
+            address(0),
+            address(cawProfileLedger),
+            address(this), // pathwayExpander
+            predictedMinter
+        );
+        require(address(cawProfile) == predictedProfile, "profile nonce mismatch");
+
+        minter = new CawProfileMinter(                                             // +9
+            address(cawToken),
+            address(cawProfile),
+            address(router),
+            address(this)  // pathwayExpander
+        );
+        require(address(minter) == predictedMinter, "minter nonce mismatch");
+
+        // Free network (0 deposit/mint/auth/storage fees) on storageChainEid = REMOTE_LZ_ID
+        networkManager.createNetwork("TestNet", address(this), REMOTE_LZ_ID, 0, 0, 0, 0, 5e11);
+        networkManager.setMinter(address(minter));
+
+        // Configure remote LZ peer so non-mainnetLzId calls reach the LZ fee check
+        cawProfile.setPeer(REMOTE_LZ_ID, bytes32(uint256(uint160(address(cawProfileLedger)))));
+        lzL1.setDestLzEndpoint(address(cawProfileLedger), address(lzL2));
+
+        // Fund test actors
+        vm.deal(alice, 100 ether);
+        vm.deal(bob, 100 ether);
+
+        // Pre-mint an existing profile for alice (used by depositZap & taken-username tests)
+        uint256 burnCost = minter.costOfName("aliceuser");
+        cawToken.mint(alice, burnCost);
+        vm.startPrank(alice);
+        cawToken.approve(address(minter), burnCost);
+        minter.mint(NETWORK_ID, "aliceuser", 0);
+        vm.stopPrank();
+        aliceTokenId = minter.idByUsername("aliceuser");
+        require(aliceTokenId != 0, "alice mint failed");
+    }
+
+    // =========================================================================
+    // Commit 1: Input boundary & slippage tests
+    // =========================================================================
+
+    function test_depositZap_revertsOnZeroOrExcessSwapAmount() public {
+        vm.startPrank(alice);
+
+        vm.expectRevert("Bad swap amount");
+        minter.depositZap{value: 1 ether}(NETWORK_ID, aliceTokenId, 0, 0, MAINNET_LZ_ID, 0);
+
+        vm.expectRevert("Bad swap amount");
+        minter.depositZap{value: 1 ether}(NETWORK_ID, aliceTokenId, 1 ether + 1, 0, MAINNET_LZ_ID, 0);
+
+        vm.stopPrank();
+    }
+
+    function test_mintAndDepositZap_revertsOnZeroOrExcessSwapAmount() public {
+        vm.startPrank(bob);
+
+        vm.expectRevert("Bad swap amount");
+        minter.mintAndDepositZap{value: 1 ether}(NETWORK_ID, "bobuser01", 0, 0, MAINNET_LZ_ID, 0);
+
+        vm.expectRevert("Bad swap amount");
+        minter.mintAndDepositZap{value: 1 ether}(NETWORK_ID, "bobuser01", 1 ether + 1, 0, MAINNET_LZ_ID, 0);
+
+        vm.stopPrank();
+    }
+
+    function test_mintAndDepositAndQuickSignZap_revertsOnZeroOrExcessSwapAmount() public {
+        uint64 expiry = uint64(block.timestamp + 1 days);
+        vm.startPrank(bob);
+
+        vm.expectRevert("Bad swap amount");
+        minter.mintAndDepositAndQuickSignZap{value: 1 ether}(
+            NETWORK_ID, "bobuser01", 0, 0, sessionKey, expiry, 100_000, 10, MAINNET_LZ_ID, 0
+        );
+
+        vm.expectRevert("Bad swap amount");
+        minter.mintAndDepositAndQuickSignZap{value: 1 ether}(
+            NETWORK_ID, "bobuser01", 1 ether + 1, 0, sessionKey, expiry, 100_000, 10, MAINNET_LZ_ID, 0
+        );
+
+        vm.stopPrank();
+    }
+
+    function test_swapEthEqualsMsgValue_succeedsOnBypassLzZeroFee() public {
+        // swapEthAmount == msg.value (0 residual ETH forwarded) succeeds on bypassLZ / zero-fee network
+        vm.prank(alice);
+        minter.depositZap{value: 1 ether}(NETWORK_ID, aliceTokenId, 1 ether, DEFAULT_CAW_PER_ETH, MAINNET_LZ_ID, 0);
+
+        assertEq(cawProfileLedger.cawBalanceOf(aliceTokenId), DEFAULT_CAW_PER_ETH);
+    }
+
+    function test_swapEthEqualsMsgValue_revertsOnNonMainnetLzFeeShortfall() public {
+        // Non-mainnetLzId requires LZ messaging fee; forwarding 0 residual ETH must revert
+        vm.prank(alice);
+        vm.expectRevert();
+        minter.depositZap{value: 1 ether}(NETWORK_ID, aliceTokenId, 1 ether, DEFAULT_CAW_PER_ETH, REMOTE_LZ_ID, 0);
+    }
+
+    function test_minCawOutSlippageRevert_preservesCallerEth() public {
+        uint256 ethBefore = alice.balance;
+        uint256 impossibleMinOut = DEFAULT_CAW_PER_ETH + 1;
+
+        vm.prank(alice);
+        vm.expectRevert(MockZapSwapRouter.InsufficientOutputAmount.selector);
+        minter.depositZap{value: 1 ether}(NETWORK_ID, aliceTokenId, 1 ether, impossibleMinOut, MAINNET_LZ_ID, 0);
+
+        assertEq(alice.balance, ethBefore, "caller ETH must be untouched on slippage revert");
+    }
+
+    function test_mintAndDepositZap_revertsWhenSwapOutputBelowBurnCost() public {
+        // Burn cost for 8+ char username is 1,000,000 CAW; set output to 500,000 CAW
+        router.setCawPerEth(500_000 ether);
+
+        vm.prank(bob);
+        vm.expectRevert("Swap output < burn cost");
+        minter.mintAndDepositZap{value: 1 ether}(NETWORK_ID, "bobuser01", 1 ether, 500_000 ether, MAINNET_LZ_ID, 0);
+    }
+
+    function test_mintAndDepositAndQuickSignZap_revertsWhenSwapOutputBelowBurnCost() public {
+        router.setCawPerEth(500_000 ether);
+        uint64 expiry = uint64(block.timestamp + 1 days);
+
+        vm.prank(bob);
+        vm.expectRevert("Swap output < burn cost");
+        minter.mintAndDepositAndQuickSignZap{value: 1 ether}(
+            NETWORK_ID, "bobuser01", 1 ether, 500_000 ether, sessionKey, expiry, 100_000, 10, MAINNET_LZ_ID, 0
+        );
+    }
+}
