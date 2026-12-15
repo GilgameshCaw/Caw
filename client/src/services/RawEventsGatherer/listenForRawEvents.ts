@@ -1,5 +1,5 @@
 // src/services/RawEventsGatherer/listenForRawEvents.ts
-import { ContractEventPayload, WebSocketProvider, Contract, Interface, keccak256, toUtf8Bytes, getBytes, concat } from 'ethers'
+import { ContractEventPayload, WebSocketProvider, Contract, Interface, AbiCoder, keccak256, toUtf8Bytes, getBytes, concat, hexlify } from 'ethers'
 import type { Log } from 'ethers'
 import { CAW_ACTIONS_ADDRESS, CAW_ACTIONS_ERC1271_ADDRESS } from '../../abi/addresses'
 import { makeFallbackJsonRpcProvider, makeVerifiedFallbackJsonRpcProvider, makeWebSocketProvider, getL2HttpRpcUrls, getL2WsSecret, waitForRateLimit, redactRpcUrl } from '../../utils/rpcProvider'
@@ -146,17 +146,75 @@ const L2_LOG_CHUNK_BLOCKS = Number(process.env.L2_LOG_CHUNK_BLOCKS) || 10_000
 //     know what the tx actually was -- silently skipping this one is how
 //     actions get permanently lost, since the caller uses this signal to
 //     decide whether it's safe to advance the block cursor.
+//   - 'not_found': the tx is not a direct call, and the batch the event
+//     commits to could not be located inside its calldata either. The
+//     actions DID apply on chain (the event proves it), so this is logged
+//     as an error, never skipped quietly.
 type FetchPackedActionsResult =
   | { kind: 'ok'; data: string }
   | { kind: 'not_applicable' }
+  | { kind: 'not_found' }
   | { kind: 'fetch_failed' }
+
+/** The non-indexed fields of ActionsProcessed: what the batch commits to. */
+export type BatchCommitment = { actionCount: number; batchHash: string }
+
+const COMMITMENT_CODER = AbiCoder.defaultAbiCoder()
+
+/** Decode (actionCount, batchHash) from an ActionsProcessed log's data. */
+export function readBatchCommitment(data: string | undefined): BatchCommitment | null {
+  if (!data) return null
+  try {
+    const [count, hash] = COMMITMENT_CODER.decode(['uint16', 'bytes32'], data)
+    return { actionCount: Number(count), batchHash: String(hash).toLowerCase() }
+  } catch {
+    return null
+  }
+}
+
+/**
+ * Find the packedActions bytes inside calldata that does NOT call CawActions
+ * directly: a Multicall3 aggregate, a smart-wallet executeBatch, an ERC-4337
+ * handleOps, or any contract that forwards the call. processActions is
+ * permissionless, so such txs are valid and their actions apply on chain;
+ * only the top-level decode used to miss them.
+ *
+ * However deeply the inner call is nested, packedActions is ABI-encoded
+ * `bytes` somewhere in the input: a 32-byte length word followed by the
+ * bytes themselves. Try every position whose word is a plausible length,
+ * whose first two bytes equal the event's actionCount, and accept only an
+ * exact keccak256 match with the event's batchHash, so nothing but the
+ * committed batch can be returned.
+ */
+export function findEmbeddedPackedActions(input: string, commitment: BatchCommitment): string | null {
+  const bytes = getBytes(input)
+  const n = bytes.length
+  for (let p = 0; p + 34 <= n; p++) {
+    let small = true
+    for (let k = 0; k < 28; k++) {
+      if (bytes[p + k] !== 0) { small = false; break }
+    }
+    if (!small) continue
+    const len = (bytes[p + 28] * 0x1000000) + (bytes[p + 29] << 16) + (bytes[p + 30] << 8) + bytes[p + 31]
+    const start = p + 32
+    if (len < 2 || start + len > n) continue
+    if (((bytes[start] << 8) | bytes[start + 1]) !== commitment.actionCount) continue
+    const slice = bytes.subarray(start, start + len)
+    if (keccak256(slice).toLowerCase() === commitment.batchHash) return hexlify(slice)
+  }
+  return null
+}
 
 async function fetchPackedActionsFromTx(
   provider: { getTransaction: (h: string) => Promise<{ data?: string } | null> },
   txHash: string,
+  commitment?: BatchCommitment | null,
 ): Promise<FetchPackedActionsResult> {
   const hit = txDataCache.get(txHash)
   if (hit !== undefined) return { kind: 'ok', data: hit }
+  const embeddedKey = commitment ? `${txHash}:${commitment.batchHash}` : null
+  const embeddedHit = embeddedKey ? txDataCache.get(embeddedKey) : undefined
+  if (embeddedHit !== undefined) return { kind: 'ok', data: embeddedHit }
   let tx: { data?: string } | null
   try {
     tx = await provider.getTransaction(txHash)
@@ -166,12 +224,25 @@ async function fetchPackedActionsFromTx(
   if (!tx?.data) return { kind: 'fetch_failed' }
   try {
     const parsed = PROCESS_ACTIONS_IFACE.parseTransaction({ data: tx.data })
-    if (!parsed) return { kind: 'not_applicable' }
     if (
-      parsed.name !== 'processActions' &&
-      parsed.name !== 'safeProcessActions' &&
-      parsed.name !== 'processActionsERC1271'
-    ) return { kind: 'not_applicable' }
+      !parsed || (
+        parsed.name !== 'processActions' &&
+        parsed.name !== 'safeProcessActions' &&
+        parsed.name !== 'processActionsERC1271'
+      )
+    ) {
+      // Not a direct call. Without the event's commitment there is nothing
+      // to look for; with it, search the calldata for the committed batch.
+      if (!commitment || !embeddedKey) return { kind: 'not_applicable' }
+      const embedded = findEmbeddedPackedActions(tx.data, commitment)
+      if (!embedded) return { kind: 'not_found' }
+      if (txDataCache.size >= TX_CACHE_MAX) {
+        const firstKey = txDataCache.keys().next().value as string | undefined
+        if (firstKey) txDataCache.delete(firstKey)
+      }
+      txDataCache.set(embeddedKey, embedded)
+      return { kind: 'ok', data: embedded }
+    }
     const packed = parsed.args.packedActions as string
     if (txDataCache.size >= TX_CACHE_MAX) {
       const firstKey = txDataCache.keys().next().value as string | undefined
@@ -393,10 +464,20 @@ export default async function listenForRawEvents(
   // batch method.
   async function processEvents(events: Log[], _contract: Contract) {
     for (const ev of events) {
-      const packedResult = await fetchPackedActionsFromTx(httpProvider, ev.transactionHash)
+      const packedResult = await fetchPackedActionsFromTx(httpProvider, ev.transactionHash, readBatchCommitment(ev.data))
       if (packedResult.kind === 'not_applicable') {
         // Tx fetched and parsed fine; it just isn't a (safe)processActions/
-        // processActionsERC1271 call. Nothing to recover -- correctly skip.
+        // processActionsERC1271 call, and the log carried no commitment to
+        // search for. Nothing to recover -- correctly skip.
+        continue
+      }
+      if (packedResult.kind === 'not_found') {
+        // The batch applied on chain but its bytes are not in the calldata
+        // (e.g. a contract built them itself). Not throwing: retrying cannot
+        // change the tx, and holding the cursor here would let one such tx
+        // stop indexing for everyone. Logged as an error so it is not lost
+        // silently; these actions are missing from this node.
+        console.error(`[RawEventsGatherer] Could not locate the committed batch for ActionsProcessed in tx ${ev.transactionHash} (block ${ev.blockNumber}, log ${(ev as any).index ?? (ev as any).logIndex}); its actions are NOT indexed`)
         continue
       }
       if (packedResult.kind === 'fetch_failed') {
@@ -646,7 +727,7 @@ export default async function listenForRawEvents(
       ) => {
         console.log("[RawEventsGatherer] Raw event received via WebSocket", ev)
         try {
-          const packedResult = await fetchPackedActionsFromTx(httpProvider, ev.log.transactionHash)
+          const packedResult = await fetchPackedActionsFromTx(httpProvider, ev.log.transactionHash, readBatchCommitment(ev.log.data))
           if (packedResult.kind !== 'ok') {
             // WebSocket path has no block-cursor to protect (HTTP polling
             // is the source of truth for lastSyncedBlock), so there's
@@ -743,7 +824,7 @@ export default async function listenForRawEvents(
         ) => {
           console.log("[RawEventsGatherer] ERC-1271 raw event received via WebSocket", ev)
           try {
-            const packedResult = await fetchPackedActionsFromTx(httpProvider, ev.log.transactionHash)
+            const packedResult = await fetchPackedActionsFromTx(httpProvider, ev.log.transactionHash, readBatchCommitment(ev.log.data))
             if (packedResult.kind !== 'ok') {
               // Same reasoning as the sibling WS handler above: no
               // block-cursor to protect here, and the HTTP poller's own
