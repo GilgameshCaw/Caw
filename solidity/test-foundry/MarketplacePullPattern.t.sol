@@ -716,6 +716,74 @@ contract CawProfileMarketplaceGuardsTest is Test {
         assertEq(hookedToken.balanceOf(buyer), 100 ether);
         assertEq(hookedMkt.pendingTokenPayouts(seller, address(hookedToken)), 0);
     }
+
+    // -------------------------------------------------------------------------
+    // Minimum 1 wei bid increment floor for English auctions
+    // -------------------------------------------------------------------------
+
+    function test_englishAuctionEnforcesAtLeastOneWeiIncrementForLowBids() public {
+        // ETH English auction with startPrice = 10 wei (< 20 wei)
+        _mintAndApprove(seller, 30);
+        vm.prank(seller);
+        uint256 ethEngId = marketplace.createListing(
+            30, CawProfileMarketplace.ListingType.ENGLISH_AUCTION, address(0), 10 wei, 0, DURATION
+        );
+
+        vm.prank(bidderA);
+        marketplace.placeBid{value: 10 wei}(ethEngId);
+
+        vm.prank(bidderB);
+        vm.expectRevert("Bid too low");
+        marketplace.placeBid{value: 10 wei}(ethEngId);
+
+        vm.prank(bidderB);
+        marketplace.placeBid{value: 11 wei}(ethEngId);
+        (, , , , , , , , uint256 highestEthBid, address highestEthBidder, ) = marketplace.listings(ethEngId);
+        assertEq(highestEthBid, 11 wei);
+        assertEq(highestEthBidder, bidderB);
+
+        // ERC20 English auction with startPrice = 10 (< 20)
+        _mintAndApprove(seller, 31);
+        vm.prank(seller);
+        uint256 tokEngId = marketplace.createListing(
+            31, CawProfileMarketplace.ListingType.ENGLISH_AUCTION, address(token), 10, 0, DURATION
+        );
+
+        vm.prank(bidderA);
+        marketplace.placeBidWithToken(tokEngId, 10);
+
+        vm.prank(bidderB);
+        vm.expectRevert("Bid too low");
+        marketplace.placeBidWithToken(tokEngId, 10);
+
+        vm.prank(bidderB);
+        marketplace.placeBidWithToken(tokEngId, 11);
+        (, , , , , , , , uint256 highestTokBid, address highestTokBidder, ) = marketplace.listings(tokEngId);
+        assertEq(highestTokBid, 11);
+        assertEq(highestTokBidder, bidderB);
+    }
+
+    function test_englishAuctionPreservesFivePercentIncrementForNormalBids() public {
+        _mintAndApprove(seller, 32);
+        vm.prank(seller);
+        uint256 engId = marketplace.createListing(
+            32, CawProfileMarketplace.ListingType.ENGLISH_AUCTION, address(0), 1000 wei, 0, DURATION
+        );
+
+        vm.prank(bidderA);
+        marketplace.placeBid{value: 1000 wei}(engId);
+
+        // 5% of 1000 = 50 -> minBid = 1050
+        vm.prank(bidderB);
+        vm.expectRevert("Bid too low");
+        marketplace.placeBid{value: 1049 wei}(engId);
+
+        vm.prank(bidderB);
+        marketplace.placeBid{value: 1050 wei}(engId);
+        (, , , , , , , , uint256 highestBid, address highestBidder, ) = marketplace.listings(engId);
+        assertEq(highestBid, 1050 wei);
+        assertEq(highestBidder, bidderB);
+    }
 }
 
 contract HookedTransferToken {

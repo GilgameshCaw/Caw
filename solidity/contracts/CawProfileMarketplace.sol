@@ -310,9 +310,13 @@ contract CawProfileMarketplace is ReentrancyGuard {
         require(block.timestamp <= listing.endTime, "Auction ended");
         require(msg.sender != listing.seller, "Seller cannot bid");
 
+        uint256 minIncrement = listing.highestBid * MIN_BID_INCREMENT_BPS / 10000;
+        if (minIncrement == 0) {
+            minIncrement = 1;
+        }
         uint256 minBid = listing.highestBid == 0
             ? listing.startPrice
-            : listing.highestBid + (listing.highestBid * MIN_BID_INCREMENT_BPS / 10000);
+            : listing.highestBid + minIncrement;
         require(msg.value >= minBid, "Bid too low");
 
         // Snapshot the prior bidder before mutating state (CEI), then attempt
@@ -352,9 +356,13 @@ contract CawProfileMarketplace is ReentrancyGuard {
         require(block.timestamp <= listing.endTime, "Auction ended");
         require(msg.sender != listing.seller, "Seller cannot bid");
 
+        uint256 minIncrement = listing.highestBid * MIN_BID_INCREMENT_BPS / 10000;
+        if (minIncrement == 0) {
+            minIncrement = 1;
+        }
         uint256 minBid = listing.highestBid == 0
             ? listing.startPrice
-            : listing.highestBid + (listing.highestBid * MIN_BID_INCREMENT_BPS / 10000);
+            : listing.highestBid + minIncrement;
         require(amount >= minBid, "Bid too low");
 
         // Transfer tokens from bidder to contract (escrow)
