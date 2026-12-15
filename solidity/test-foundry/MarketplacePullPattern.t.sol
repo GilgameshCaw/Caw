@@ -470,3 +470,292 @@ contract BlocklistToken {
         return true;
     }
 }
+
+contract CawProfileMarketplaceGuardsTest is Test {
+    CawProfileMarketplace internal marketplace;
+    MockCawProfile internal nft;
+    BlocklistToken internal token;
+
+    address internal seller = address(0xA11CE);
+    address internal newOwner = address(0xB0B);
+    address internal buyer = address(0xB01E);
+    address internal bidderA = address(0xB1DDA);
+    address internal bidderB = address(0xB1DDB);
+
+    uint64 internal constant DURATION = 1 days;
+
+    function setUp() public {
+        nft = new MockCawProfile();
+        token = new BlocklistToken();
+
+        address[] memory pts = new address[](1);
+        pts[0] = address(token);
+        marketplace = new CawProfileMarketplace(address(nft), 1, pts);
+
+        vm.deal(seller, 10 ether);
+        vm.deal(newOwner, 10 ether);
+        vm.deal(buyer, 10 ether);
+        vm.deal(bidderA, 10 ether);
+        vm.deal(bidderB, 10 ether);
+
+        token.mint(buyer, 1_000_000 ether);
+        token.mint(bidderA, 1_000_000 ether);
+        token.mint(bidderB, 1_000_000 ether);
+
+        vm.prank(buyer);
+        token.approve(address(marketplace), type(uint256).max);
+        vm.prank(bidderA);
+        token.approve(address(marketplace), type(uint256).max);
+        vm.prank(bidderB);
+        token.approve(address(marketplace), type(uint256).max);
+    }
+
+    function _mintAndApprove(address to, uint32 tokenId) internal {
+        nft.mintTo(to, tokenId);
+        vm.prank(to);
+        nft.setApprovalForAll(address(marketplace), true);
+    }
+
+    // -------------------------------------------------------------------------
+    // Seller ownership verification at settlement
+    // -------------------------------------------------------------------------
+
+    function test_buyRevertsWhenSellerNoLongerOwnsToken() public {
+        _mintAndApprove(seller, 1);
+
+        vm.prank(seller);
+        uint256 listingId = marketplace.createListing(
+            1,
+            CawProfileMarketplace.ListingType.FIXED,
+            address(0),
+            1 ether,
+            0,
+            DURATION
+        );
+
+        vm.prank(seller);
+        nft.transferFrom(seller, newOwner, 1);
+        vm.prank(newOwner);
+        nft.setApprovalForAll(address(marketplace), true);
+
+        vm.prank(buyer);
+        vm.expectRevert("Seller no longer owns token");
+        marketplace.buy{value: 1 ether}(listingId, 0);
+
+        assertEq(nft.ownerOf(1), newOwner);
+        assertEq(marketplace.pendingPayouts(seller), 0);
+    }
+
+    function test_buyWithTokenRevertsWhenSellerNoLongerOwnsToken() public {
+        _mintAndApprove(seller, 2);
+
+        vm.prank(seller);
+        uint256 listingId = marketplace.createListing(
+            2,
+            CawProfileMarketplace.ListingType.FIXED,
+            address(token),
+            500 ether,
+            0,
+            DURATION
+        );
+
+        vm.prank(seller);
+        nft.transferFrom(seller, newOwner, 2);
+        vm.prank(newOwner);
+        nft.setApprovalForAll(address(marketplace), true);
+
+        vm.prank(buyer);
+        vm.expectRevert("Seller no longer owns token");
+        marketplace.buyWithToken(listingId, 500 ether, 0);
+
+        assertEq(nft.ownerOf(2), newOwner);
+        assertEq(marketplace.pendingTokenPayouts(seller, address(token)), 0);
+    }
+
+    function test_settleAuctionRevertsWhenSellerNoLongerOwnsTokenAndReclaimBidWorks() public {
+        _mintAndApprove(seller, 3);
+
+        vm.prank(seller);
+        uint256 listingId = marketplace.createListing(
+            3,
+            CawProfileMarketplace.ListingType.ENGLISH_AUCTION,
+            address(0),
+            1 ether,
+            0,
+            DURATION
+        );
+
+        vm.prank(bidderA);
+        marketplace.placeBid{value: 1 ether}(listingId);
+
+        vm.prank(seller);
+        nft.transferFrom(seller, newOwner, 3);
+        vm.prank(newOwner);
+        nft.setApprovalForAll(address(marketplace), true);
+
+        vm.warp(block.timestamp + DURATION + 1);
+
+        vm.prank(bidderA);
+        vm.expectRevert("Seller no longer owns token");
+        marketplace.settleAuction(listingId, 0);
+
+        assertEq(nft.ownerOf(3), newOwner);
+
+        uint256 balBefore = bidderA.balance;
+        marketplace.reclaimBid(listingId);
+
+        (, , , , , , , , , , bool activeAfterReclaim) = marketplace.listings(listingId);
+        assertFalse(activeAfterReclaim);
+        assertEq(marketplace.listingByTokenId(3), 0);
+
+        vm.prank(bidderA);
+        marketplace.withdrawBid(listingId);
+        assertEq(bidderA.balance, balBefore + 1 ether);
+        assertEq(marketplace.pendingPayouts(seller), 0);
+        assertEq(marketplace.pendingTokenPayouts(seller, address(token)), 0);
+
+        // New owner can relist the same tokenId after bid reclamation
+        vm.prank(newOwner);
+        uint256 relistedId = marketplace.createListing(
+            3,
+            CawProfileMarketplace.ListingType.FIXED,
+            address(0),
+            2 ether,
+            0,
+            DURATION
+        );
+        assertEq(marketplace.listingByTokenId(3), relistedId);
+    }
+
+    function test_settlementSucceedsWhenSellerStillOwnsToken() public {
+        _mintAndApprove(seller, 10);
+        vm.prank(seller);
+        uint256 fixedEthId = marketplace.createListing(
+            10,
+            CawProfileMarketplace.ListingType.FIXED,
+            address(0),
+            1 ether,
+            0,
+            DURATION
+        );
+        vm.prank(buyer);
+        marketplace.buy{value: 1 ether}(fixedEthId, 0);
+        assertEq(nft.ownerOf(10), buyer);
+        assertEq(marketplace.pendingPayouts(seller), 1 ether);
+
+        _mintAndApprove(seller, 11);
+        vm.prank(seller);
+        uint256 fixedTokId = marketplace.createListing(
+            11,
+            CawProfileMarketplace.ListingType.FIXED,
+            address(token),
+            200 ether,
+            0,
+            DURATION
+        );
+        vm.prank(buyer);
+        marketplace.buyWithToken(fixedTokId, 200 ether, 0);
+        assertEq(nft.ownerOf(11), buyer);
+        assertEq(marketplace.pendingTokenPayouts(seller, address(token)), 200 ether);
+
+        _mintAndApprove(seller, 12);
+        vm.prank(seller);
+        uint256 engId = marketplace.createListing(
+            12,
+            CawProfileMarketplace.ListingType.ENGLISH_AUCTION,
+            address(0),
+            1 ether,
+            0,
+            DURATION
+        );
+        vm.prank(bidderA);
+        marketplace.placeBid{value: 1 ether}(engId);
+        vm.warp(block.timestamp + DURATION + 1);
+        marketplace.settleAuction(engId, 0);
+        assertEq(nft.ownerOf(12), bidderA);
+        assertEq(marketplace.pendingPayouts(seller), 2 ether);
+    }
+
+    function test_buyWithTokenRevertsWhenOwnershipChangesDuringTransferFromHook() public {
+        HookedTransferToken hookedToken = new HookedTransferToken(nft);
+        address[] memory pts = new address[](1);
+        pts[0] = address(hookedToken);
+        CawProfileMarketplace hookedMkt = new CawProfileMarketplace(address(nft), 1, pts);
+
+        nft.mintTo(seller, 15);
+        vm.prank(seller);
+        nft.setApprovalForAll(address(hookedMkt), true);
+        vm.prank(seller);
+        nft.setApprovalForAll(address(hookedToken), true);
+        vm.prank(newOwner);
+        nft.setApprovalForAll(address(hookedMkt), true);
+
+        vm.prank(seller);
+        uint256 listingId = hookedMkt.createListing(
+            15,
+            CawProfileMarketplace.ListingType.FIXED,
+            address(hookedToken),
+            100 ether,
+            0,
+            DURATION
+        );
+
+        hookedToken.mint(buyer, 100 ether);
+        vm.prank(buyer);
+        hookedToken.approve(address(hookedMkt), 100 ether);
+
+        // Configure token hook to transfer NFT from seller to newOwner mid-transferFrom
+        hookedToken.armHook(seller, newOwner, 15);
+
+        vm.prank(buyer);
+        vm.expectRevert("Seller no longer owns token");
+        hookedMkt.buyWithToken(listingId, 100 ether, 0);
+
+        // Entire tx reverted: seller still owns NFT and buyer keeps tokens
+        assertEq(nft.ownerOf(15), seller);
+        assertEq(hookedToken.balanceOf(buyer), 100 ether);
+        assertEq(hookedMkt.pendingTokenPayouts(seller, address(hookedToken)), 0);
+    }
+}
+
+contract HookedTransferToken {
+    MockCawProfile public immutable nft;
+    mapping(address => uint256) public balanceOf;
+    mapping(address => mapping(address => uint256)) public allowance;
+
+    address public hookFrom;
+    address public hookTo;
+    uint256 public hookTokenId;
+    bool public hookArmed;
+
+    constructor(MockCawProfile _nft) {
+        nft = _nft;
+    }
+
+    function mint(address to, uint256 amt) external {
+        balanceOf[to] += amt;
+    }
+
+    function approve(address sp, uint256 amt) external returns (bool) {
+        allowance[msg.sender][sp] = amt;
+        return true;
+    }
+
+    function armHook(address from, address to, uint256 tokenId) external {
+        hookFrom = from;
+        hookTo = to;
+        hookTokenId = tokenId;
+        hookArmed = true;
+    }
+
+    function transferFrom(address from, address to, uint256 amt) external returns (bool) {
+        allowance[from][msg.sender] -= amt;
+        balanceOf[from] -= amt;
+        balanceOf[to] += amt;
+        if (hookArmed) {
+            hookArmed = false;
+            nft.transferFrom(hookFrom, hookTo, hookTokenId);
+        }
+        return true;
+    }
+}
