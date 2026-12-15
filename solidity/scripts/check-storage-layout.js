@@ -36,8 +36,8 @@ const CONTRACTS = [
  *   "t_mapping(t_uint32,t_struct(CawNetwork)457_storage)" → normalised recursively
  */
 function normaliseType(t) {
-  // Replace )NNN_ (AST ID embedded between closing paren and underscore) with )_
-  return t.replace(/\)(\d+)_/g, ')_');
+  // Replace )NNN_ and trailing )NNN (AST IDs embedded after closing paren)
+  return t.replace(/\)(\d+)(_|\b)/g, ')$2');
 }
 
 function getStorageLayout(contractName) {
@@ -100,7 +100,12 @@ function run() {
       fs.writeFileSync(gp, current + '\n');
       console.log(`GENERATED golden: ${path.relative(SOLIDITY_DIR, gp)}`);
     } else {
-      const golden = fs.readFileSync(gp, 'utf8').trim();
+      const goldenRaw = fs.readFileSync(gp, 'utf8').trim();
+      const golden = JSON.stringify(
+        JSON.parse(goldenRaw).map(s => ({ ...s, type: normaliseType(s.type) })),
+        null,
+        2
+      );
       if (current.trim() === golden) {
         console.log(`OK: ${name}`);
       } else {
