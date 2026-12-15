@@ -146,6 +146,20 @@ export function ensureGitSafeDirectory(installDir) {
   }
 }
 
+export const PM2_APP_NAME_RE = /^caw-server-[A-Za-z0-9._-]+$/
+
+/**
+ * Extract and validate the pm2 app name from ecosystem.config.cjs content.
+ * Rejects any value containing shell metacharacters, whitespace, or newlines.
+ */
+export function extractSafePm2AppName(ecoContent) {
+  if (typeof ecoContent !== 'string') return null
+  // Match "name": "caw-server-..." — the first one wins (the API process).
+  const m = /"name":\s*"(caw-server-[^"]+)"/.exec(ecoContent)
+  if (!m) return null
+  return PM2_APP_NAME_RE.test(m[1]) ? m[1] : null
+}
+
 /**
  * Detect the running pm2 app name for this install. Each install uses a
  * domain-based suffix (caw-server-test.caw.social, etc); we read it from
@@ -156,9 +170,14 @@ export function detectAppName(installDir) {
   if (!fs.existsSync(ecoPath)) return null
   try {
     const txt = fs.readFileSync(ecoPath, 'utf8')
-    // Match "name": "caw-server-..." — the first one wins (the API process).
-    const m = /"name":\s*"(caw-server-[^"]+)"/.exec(txt)
-    return m ? m[1] : null
+    const rawMatch = /"name":\s*"(caw-server-[^"]+)"/.exec(txt)
+    if (!rawMatch) return null
+    const safeName = extractSafePm2AppName(txt)
+    if (!safeName) {
+      console.log(warn('  Refusing unsafe pm2 app name in ecosystem.config.cjs — skipping pm2 restart.'))
+      return null
+    }
+    return safeName
   } catch {
     return null
   }

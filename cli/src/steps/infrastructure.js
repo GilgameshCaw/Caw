@@ -1,5 +1,5 @@
 import inquirer from 'inquirer'
-import { execSync, spawnSync } from 'child_process'
+import { execSync, execFileSync, spawnSync } from 'child_process'
 import fs from 'fs'
 import net from 'net'
 import os from 'os'
@@ -7,6 +7,7 @@ import path from 'path'
 import { section, dim, tipBlock, brand, success, warn } from '../utils/ui.js'
 import { createNetworkFlow, lookupNetworkStorageChain } from './clientCreator.js'
 import { pickNetworkAndApi } from './clientAndApiPicker.js'
+import { assertSafeUsername } from './update.js'
 
 /**
  * Phase 1 of infra collection: domain + admin password + Network selection
@@ -915,7 +916,12 @@ function installDockerApt(apt) {
   const targetUser = process.env.SUDO_USER || process.env.USER
   if (targetUser && targetUser !== 'root') {
     try {
-      execSync(`${sudoPrefix}usermod -aG docker ${targetUser}`, { stdio: 'pipe', shell: '/bin/bash' })
+      assertSafeUsername(targetUser)
+      if (sudoPrefix) {
+        execFileSync('sudo', ['usermod', '-aG', 'docker', targetUser], { stdio: 'pipe' })
+      } else {
+        execFileSync('usermod', ['-aG', 'docker', targetUser], { stdio: 'pipe' })
+      }
       console.log(dim(`  Added ${targetUser} to the docker group (takes effect on next login).`))
     } catch (e) {
       console.log(warn(`  Couldn't add ${targetUser} to the docker group: ${e.message?.slice(0, 200) || e}`))
