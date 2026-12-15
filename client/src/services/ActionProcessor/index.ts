@@ -185,6 +185,11 @@ export const actionProcessorService: Service = {
       // backlog runs still produces a message; it waits on the blocked chain.
       await redis.subscribe('raws')
 
+      // True while the newest applied backlog row skipped its check (the
+      // last row of a full chunk). If the next query then comes back empty,
+      // no row of the backlog is ever treated as a boundary, so the check
+      // is scheduled once after the backlog instead.
+      let backlogVerifyPending = false
       try {
         // Page through the backlog in chunks so restart after a large gap doesn't
         // load everything into memory at once. At 1M raw events this would OOM.
@@ -219,6 +224,7 @@ export const actionProcessorService: Service = {
             try {
               await handleRawEvent(raw, /* skipVerify */ !atBlockBoundary)
               lastId = raw.id
+              backlogVerifyPending = !atBlockBoundary
             } catch (err) {
               if (err instanceof StaleTokenError) {
                 console.warn(`[ActionProcessor] Skipping stale event ${raw.id}: ${err.message}`)
@@ -255,6 +261,10 @@ export const actionProcessorService: Service = {
       }
       // Pick up anything stored while the backlog was draining.
       enqueueCatchUp()
+      // A backlog that ended on a full chunk never reached a boundary. Queue
+      // the check behind the catch-up; scheduleVerify() skips it while rows
+      // are still waiting, and the catch-up that applies them schedules it again.
+      if (backlogVerifyPending) scheduleVerify()
 
       // Retry loop for the failed-event registry. Chained onto processChain
       // so a retry never runs concurrently with a live event (StakeLedger's
