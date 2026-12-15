@@ -160,7 +160,14 @@ export async function quarantineInvalidAmountEntries<T extends { id: number; pay
   const quarantinedIds: number[] = []
   for (const entry of entries) {
     const action = (entry.payload as any)?.data
-    const invalid = findInvalidAmountEntry(action?.amounts)
+    // Preserve backward compatibility with legacy TxQueue rows that omit `amounts`
+    // (ValidatorService normalizes `undefined` to `[]`). Quarantine only when
+    // `amounts` is present and either non-array or contains an invalid uint64 entry.
+    if (action?.amounts === undefined) {
+      cleanEntries.push(entry)
+      continue
+    }
+    const invalid = findInvalidAmountEntry(action.amounts)
     if (invalid) {
       const reason = `Invalid action ${invalid.reason}`
       await onQuarantine(entry, reason, action)
