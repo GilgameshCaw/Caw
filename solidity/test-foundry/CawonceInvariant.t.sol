@@ -38,7 +38,7 @@ contract CawonceHandler is Test {
         cawonce  = bound(cawonce, 0, MAX_CAWONCE - 1);
 
         bool wasMarked = marked[senderId][cawonce];
-        try h.useCawonce(senderId, cawonce) {
+        try h.markCawonce(senderId, cawonce) {
             // Should ONLY succeed if we hadn't marked it.
             assertTrue(!wasMarked, "succeeded on already-marked");
             marked[senderId][cawonce] = true;
@@ -70,6 +70,7 @@ contract CawonceInvariantTest is Test {
     ///         the harness reports the slot as used. Sweeping the bounded
     ///         space at the end of the run catches a stale-or-mismatched
     ///         packing bug.
+    /// forge-config: default.invariant.fail-on-revert = true
     function invariant_AllMarkedSlotsAreUsed() public view {
         for (uint32 s = 0; s < 4; s++) {
             for (uint256 c = 0; c < 256; c++) {
@@ -84,6 +85,7 @@ contract CawonceInvariantTest is Test {
     ///         succeeded — i.e. we should never see a slot reported as used
     ///         that the handler never successfully marked. This catches a
     ///         regression where useCawonce sets bits adjacent to its target.
+    /// forge-config: default.invariant.fail-on-revert = true
     function invariant_NoSpuriousMarks() public view {
         for (uint32 s = 0; s < 4; s++) {
             for (uint256 c = 0; c < 256; c++) {
