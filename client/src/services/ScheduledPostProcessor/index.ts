@@ -2,6 +2,7 @@ import { prisma } from '../../prismaClient'
 import { scheduledPostLogger as logger } from '../../utils/scheduledPostLogger'
 import { processHashtagsForCaw } from '../../tools/hashtags'
 import { countManager } from '../CountManager'
+import { validateScheduledSignedAction } from '../../utils/scheduledActionValidation'
 import SmlTxt from 'smltxt'
 
 // data.text arrives as smltxt-compressed hex (signed bytes); decompress for
@@ -20,18 +21,34 @@ function decompressActionText(textField: unknown): string {
   try { return smlTxt().decompress(bytes) } catch { return '' }
 }
 
+class AlreadyConfirmedCawError extends Error {
+  constructor(senderId: number, cawonce: number) {
+    super(`Caw (${senderId}, ${cawonce}) is already confirmed (status=SUCCESS)`)
+    this.name = 'AlreadyConfirmedCawError'
+  }
+}
+
 /**
  * Process a single scheduled post
  * Submits the signed action to the TxQueue and creates the optimistic pending caw
  */
-async function processScheduledPost(scheduledPost: any): Promise<boolean> {
+export async function processScheduledPost(scheduledPost: any): Promise<boolean> {
   logger.log(`Processing scheduled post ${scheduledPost.id} for user ${scheduledPost.userId}`)
 
   try {
     const signedAction = scheduledPost.signedAction as any
 
-    if (!signedAction || !signedAction.signature) {
-      logger.error(`Scheduled post ${scheduledPost.id} has no valid signedAction`)
+    // DO NOT MUTATE data.amounts here. Per feedback_validator_amounts_padding,
+    // any change to a signed payload between sign-time and submit-time
+    // flips the EIP-712 struct hash, breaks ecrecover, and surfaces as a
+    // misleading "Session expired or not found" revert. The FE must
+    // produce canonical-shaped amounts BEFORE signing.
+    //
+    // Validate senderId == scheduledPost.userId, INT4 bounds on senderId/cawonce,
+    // and uint64 string bounds on amounts[] before touching Caw or TxQueue.
+    const validation = validateScheduledSignedAction(signedAction, scheduledPost.userId)
+    if (!validation.ok) {
+      logger.error(`Scheduled post ${scheduledPost.id} failed signedAction validation: ${validation.error}; rejecting`)
       await prisma.scheduledCaw.update({
         where: { id: scheduledPost.id },
         data: { status: 'failed' }
@@ -40,45 +57,6 @@ async function processScheduledPost(scheduledPost: any): Promise<boolean> {
     }
 
     const { data, domain, types, signature } = signedAction
-
-    // Validate required fields
-    if (!data || !signature) {
-      logger.error(`Scheduled post ${scheduledPost.id} missing required fields in signedAction`)
-      await prisma.scheduledCaw.update({
-        where: { id: scheduledPost.id },
-        data: { status: 'failed' }
-      })
-      return false
-    }
-
-    // DO NOT MUTATE data.amounts here. Per feedback_validator_amounts_padding,
-    // any change to a signed payload between sign-time and submit-time
-    // flips the EIP-712 struct hash, breaks ecrecover, and surfaces as a
-    // misleading "Session expired or not found" revert. The FE must
-    // produce canonical-shaped amounts BEFORE signing.
-    //
-    // Fail loudly here on a malformed shape rather than silently fixing
-    // it. Audit fix 2026-05-09 (Round 5 backend HIGH-1).
-    if (data.amounts !== undefined && !Array.isArray(data.amounts)) {
-      logger.error(`Scheduled post ${scheduledPost.id} has non-array amounts; rejecting`)
-      await prisma.scheduledCaw.update({
-        where: { id: scheduledPost.id },
-        data: { status: 'failed' }
-      })
-      return false
-    }
-    if (Array.isArray(data.amounts)) {
-      for (const amt of data.amounts) {
-        if (typeof amt !== 'string' || amt === '' || amt === 'NaN' || isNaN(Number(amt))) {
-          logger.error(`Scheduled post ${scheduledPost.id} has invalid amount entry: ${JSON.stringify(amt)}; rejecting`)
-          await prisma.scheduledCaw.update({
-            where: { id: scheduledPost.id },
-            data: { status: 'failed' }
-          })
-          return false
-        }
-      }
-    }
 
     // Create optimistic pending caw (same logic as actions.ts)
     try {
@@ -138,41 +116,58 @@ async function processScheduledPost(scheduledPost: any): Promise<boolean> {
       // Quotes are RECAW with parent, but ScheduledPostProcessor only handles CAW.
       const isReply = !!originalCawId
 
-      // Atomic block — Caw upsert, Reply upsert, and CountManager increments
+      // Atomic block — Caw creation/update, Reply upsert, and CountManager increments
       // must succeed or fail together so counts never drift from records.
-      // Mirrors the optimistic creation logic in /api/actions and /api/actions/batch.
+      // Atomically protects already-confirmed (status=SUCCESS) Caw rows:
+      // updateMany only updates non-SUCCESS rows; if count===0 we attempt create(),
+      // and a P2002 unique collision proves a SUCCESS row already exists.
       const { caw, replyWasNew, cawWasNew } = await prisma.$transaction(async (tx) => {
-        const existingCaw = await tx.caw.findUnique({
-          where: { userId_cawonce: { userId: data.senderId, cawonce: data.cawonce } },
-        })
-        const cawWasNew = !existingCaw
-
-        const caw = await tx.caw.upsert({
+        const updated = await tx.caw.updateMany({
           where: {
-            userId_cawonce: { userId: data.senderId, cawonce: data.cawonce },
+            userId: data.senderId,
+            cawonce: data.cawonce,
+            status: { not: 'SUCCESS' },
           },
-          update: {
+          data: {
             status: 'PENDING',
-            // Store originalCawId on the Caw row so the feed can group thread
-            // replies under their parent. /api/actions and /api/actions/batch
-            // both do this unconditionally; only the CountManager call below
-            // skips it for replies (to avoid double-bumping recawCount).
             originalCawId: originalCawId || null,
             updatedAt: new Date(),
           },
-          create: {
-            userId: data.senderId,
-            cawonce: data.cawonce,
-            content: textContent,
-            action: 'CAW',
-            status: 'PENDING',
-            originalCawId: originalCawId || null,
-            imageData: imageUrls.length > 0 ? `urls:${imageUrls.join('|||')}` : scheduledPost.imageData || null,
-            hasImage: imageUrls.length > 0 || scheduledPost.hasImage,
-            videoData: videoUrls.length > 0 ? videoUrls.join('|||') : null,
-            hasVideo: videoUrls.length > 0,
-          },
         })
+
+        let caw: any
+        let cawWasNew = false
+        if (updated.count === 1) {
+          caw = await tx.caw.findUnique({
+            where: { userId_cawonce: { userId: data.senderId, cawonce: data.cawonce } },
+          })
+          if (!caw) {
+            throw new Error(`Updated Caw (${data.senderId}, ${data.cawonce}) not found`)
+          }
+        } else {
+          try {
+            caw = await tx.caw.create({
+              data: {
+                userId: data.senderId,
+                cawonce: data.cawonce,
+                content: textContent,
+                action: 'CAW',
+                status: 'PENDING',
+                originalCawId: originalCawId || null,
+                imageData: imageUrls.length > 0 ? `urls:${imageUrls.join('|||')}` : scheduledPost.imageData || null,
+                hasImage: imageUrls.length > 0 || scheduledPost.hasImage,
+                videoData: videoUrls.length > 0 ? videoUrls.join('|||') : null,
+                hasVideo: videoUrls.length > 0,
+              },
+            })
+            cawWasNew = true
+          } catch (createErr: any) {
+            if (createErr?.code === 'P2002') {
+              throw new AlreadyConfirmedCawError(data.senderId, data.cawonce)
+            }
+            throw createErr
+          }
+        }
 
         // CountManager: bump user.cawCount for new pending posts. For replies
         // we pass originalCawId=null because reply commentCount is handled
