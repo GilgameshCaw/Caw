@@ -1,5 +1,6 @@
 import { Router } from 'express'
 import { randomBytes } from 'crypto'
+import { validateScheduledSignedAction } from '../../utils/scheduledActionValidation'
 import { prisma } from '../../prismaClient'
 import { requireAuth } from '../middleware/auth'
 
@@ -76,13 +77,14 @@ router.post('/', requireAuth({ lookup: (req) => Promise.resolve(Number(req.heade
 
     // Thread path: chunks is a non-empty array
     if (Array.isArray(chunks) && chunks.length > 0) {
-      // Validate every chunk has its own signed action with a cawonce
+      // Validate every chunk has its own signed action with matching senderId, valid cawonce, and valid uint64 amounts
       for (let i = 0; i < chunks.length; i++) {
         const c = chunks[i]
         if (!c?.content) return res.status(400).json({ error: `Chunk ${i} missing content` })
-        if (!c?.signedAction?.signature) return res.status(400).json({ error: `Chunk ${i} missing signature` })
-        if (c?.signedAction?.data?.cawonce === undefined || c.signedAction.data.cawonce === null) {
-          return res.status(400).json({ error: `Chunk ${i} missing cawonce` })
+        const validation = validateScheduledSignedAction(c.signedAction, userId)
+        if (!validation.ok) {
+          const status = validation.kind === 'sender_mismatch' ? 403 : 400
+          return res.status(status).json({ error: `Chunk ${i}: ${validation.error}` })
         }
       }
       // Generate a thread id once; reuse for every chunk so the processor and UI can group them.
@@ -121,11 +123,12 @@ router.post('/', requireAuth({ lookup: (req) => Promise.resolve(Number(req.heade
 
     // Single-post path (back-compat)
     if (!content) return res.status(400).json({ error: 'Content is required' })
-    if (!signedAction?.signature) return res.status(400).json({ error: 'Signed action data is required' })
-    const cawonce = signedAction.data?.cawonce
-    if (cawonce === undefined || cawonce === null) {
-      return res.status(400).json({ error: 'Signed action must include cawonce' })
+    const singleValidation = validateScheduledSignedAction(signedAction, userId)
+    if (!singleValidation.ok) {
+      const status = singleValidation.kind === 'sender_mismatch' ? 403 : 400
+      return res.status(status).json({ error: singleValidation.error })
     }
+    const cawonce = singleValidation.cawonce
 
     const scheduled = await prisma.scheduledCaw.create({
       data: {

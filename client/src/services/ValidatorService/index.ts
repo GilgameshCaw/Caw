@@ -21,6 +21,7 @@ import { getIndexerStats } from '../../utils/indexerHealth'
 import type { AbstractProvider } from 'ethers'
 import { cawToEthCached, isPriceFresh } from '../ChainSyncService'
 import { markTxQueueFailed as sharedMarkTxQueueFailed } from '../../utils/txQueueFailure'
+import { quarantineInvalidAmountEntries } from '../../utils/scheduledActionValidation'
 import { incrementSessionSpent } from '../../utils/sessionSpendTracker'
 import { span } from '../../utils/trace'
 import { requireValidatorSigner, type ValidatorSigner } from '../../utils/signer'
@@ -2953,7 +2954,16 @@ console.log("succeededKeys", succeededKeys)
       // the WHERE clause guards that.
       const markedAsProcessing: number[] = []
       try {
-        const { entries, erc1271Candidates } = await fetchPendingQueue()
+        const { entries: rawEntries, erc1271Candidates: rawErc1271Candidates } = await fetchPendingQueue()
+        if (!rawEntries.length && !rawErc1271Candidates.length) return
+        const { cleanEntries: entries } = await quarantineInvalidAmountEntries(
+          rawEntries,
+          (entry, reason, action) => markTxQueueFailed(entry.id, reason, action?.senderId, action),
+        )
+        const { cleanEntries: erc1271Candidates } = await quarantineInvalidAmountEntries(
+          rawErc1271Candidates,
+          (entry, reason, action) => markTxQueueFailed(entry.id, reason, action?.senderId, action),
+        )
         if (!entries.length && !erc1271Candidates.length) return
 
         // Priority lane: if any queued action has a tip >= priorityTip, skip the batch wait
