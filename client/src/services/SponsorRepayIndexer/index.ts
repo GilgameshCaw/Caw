@@ -75,18 +75,53 @@ type Config = z.infer<typeof Config>
 // Redis checkpoint helpers
 // ──────────────────────────────────────────────────────────────────────────────
 
+export type CheckpointReadResult =
+  | { status: 'ok'; block: number }
+  | { status: 'absent' }
+  | { status: 'invalid' }
+  | { status: 'error'; error: unknown }
+
 export type ChainDataCheckpointStore = Pick<typeof prisma.chainData, 'findUnique' | 'upsert' | 'deleteMany'> & {
+  load?: (key: string) => Promise<Exclude<CheckpointReadResult, { status: 'error' }>>
   saveMonotonic?: (key: string, block: number) => Promise<void>
   deleteIfAtMost?: (key: string, savedBlock: number) => Promise<boolean>
 }
 
 export function createPrismaChainDataCheckpointStore(
-  db: Pick<typeof prisma, 'chainData' | '$executeRaw'> = prisma,
+  db: Pick<typeof prisma, 'chainData' | '$executeRaw' | '$queryRaw'> = prisma,
 ): ChainDataCheckpointStore {
   const store: ChainDataCheckpointStore = {
     findUnique: db.chainData.findUnique.bind(db.chainData),
     upsert: db.chainData.upsert.bind(db.chainData),
     deleteMany: db.chainData.deleteMany.bind(db.chainData),
+    async load(key: string): Promise<Exclude<CheckpointReadResult, { status: 'error' }>> {
+      const rows = await db.$queryRaw<Array<{ blockText: string | null }>>`
+        SELECT
+          CASE
+            WHEN jsonb_typeof("value"::jsonb) = 'object'
+             AND jsonb_typeof("value"::jsonb->'block') = 'number'
+             AND ("value"::jsonb->>'block') !~ '[eE][+-]?[0-9]{4,}'
+            THEN
+              CASE
+                WHEN ("value"::jsonb->>'block')::numeric >= 0
+                 AND ("value"::jsonb->>'block')::numeric <= 9007199254740991
+                 AND ("value"::jsonb->>'block')::numeric = trunc(("value"::jsonb->>'block')::numeric)
+                THEN trunc(("value"::jsonb->>'block')::numeric)::text
+                ELSE NULL
+              END
+            ELSE NULL
+          END AS "blockText"
+        FROM "ChainData"
+        WHERE "key" = ${key}
+        LIMIT 1
+      `
+      if (rows.length === 0) return { status: 'absent' }
+      const blockText = rows[0].blockText
+      if (blockText === null) return { status: 'invalid' }
+      const block = Number(blockText)
+      if (!Number.isSafeInteger(block) || block < 0) return { status: 'invalid' }
+      return { status: 'ok', block }
+    },
     async saveMonotonic(key: string, block: number): Promise<void> {
       await db.$executeRaw`
         INSERT INTO "ChainData" ("key", "value", "createdAt", "updatedAt")
@@ -145,12 +180,6 @@ export function createPrismaChainDataCheckpointStore(
   return store
 }
 
-type CheckpointReadResult =
-  | { status: 'ok'; block: number }
-  | { status: 'absent' }
-  | { status: 'invalid' }
-  | { status: 'error'; error: unknown }
-
 const cpKey = (chain: string, contract: string) =>
   `sponsor-repay-indexer:${chain}:${contract.toLowerCase()}:last-block`
 
@@ -163,6 +192,9 @@ async function loadBackupCheckpointStatus(
   key: string,
 ): Promise<CheckpointReadResult> {
   try {
+    if (chainData.load) {
+      return await chainData.load(key)
+    }
     const row = await chainData.findUnique({ where: { key }, select: { value: true } })
     if (!row) return { status: 'absent' }
     const val = row.value
@@ -181,6 +213,10 @@ async function loadBackupCheckpointStatus(
 }
 
 async function loadBackupCheckpoint(chainData: ChainDataCheckpointStore, key: string): Promise<number | null> {
+  if (chainData.load) {
+    const res = await chainData.load(key)
+    return res.status === 'ok' ? res.block : null
+  }
   const row = await chainData.findUnique({ where: { key }, select: { value: true } })
   const val = row?.value
   if (val === null || typeof val !== 'object' || Array.isArray(val)) return null
