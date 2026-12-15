@@ -1,4 +1,5 @@
 import { Router, Request, Response } from 'express'
+import rateLimit from 'express-rate-limit'
 import { prisma } from '../../prismaClient'
 import dmService from '../../services/DmService'
 import dmWebSocketService from '../../services/DmService/websocket'
@@ -665,21 +666,65 @@ router.get('/conversations/:id/messages',
   }
 )
 
+const MAX_MARK_READ_IDS = 100
+const MAX_MESSAGE_ID_LENGTH = 128
+
+const markReadLimiter = rateLimit({
+  windowMs: 60 * 1000,
+  max: 120,
+  keyGenerator: (req) => {
+    const uid = Number((req.body as { userId?: unknown } | undefined)?.userId)
+    return Number.isInteger(uid) && uid > 0 ? `user:${uid}` : 'anon'
+  },
+  standardHeaders: true,
+  legacyHeaders: false,
+  message: { error: 'Too many read-receipt requests, try again later' },
+})
+
+export function validateMarkReadBody(
+  body: unknown,
+): { ok: true; messageIds: string[]; userId: number } | { ok: false; error: string } {
+  if (!body || typeof body !== 'object' || Array.isArray(body)) {
+    return { ok: false, error: 'Request body must be an object' }
+  }
+  const { messageIds, userId } = body as { messageIds?: unknown; userId?: unknown }
+  if (!Array.isArray(messageIds) || messageIds.length === 0) {
+    return { ok: false, error: 'messageIds must be a non-empty array' }
+  }
+  if (messageIds.length > MAX_MARK_READ_IDS) {
+    return { ok: false, error: `messageIds cannot exceed ${MAX_MARK_READ_IDS} entries per request` }
+  }
+  for (const id of messageIds) {
+    if (typeof id !== 'string' || id.trim().length === 0 || id.length > MAX_MESSAGE_ID_LENGTH) {
+      return { ok: false, error: 'Each messageId must be a non-empty string up to 128 characters' }
+    }
+  }
+  const validUserIdType =
+    typeof userId === 'number' || (typeof userId === 'string' && userId.trim().length > 0)
+  const numericUserId = validUserIdType ? Number(userId) : NaN
+  if (!Number.isInteger(numericUserId) || numericUserId <= 0) {
+    return { ok: false, error: 'userId must be a positive integer' }
+  }
+  return { ok: true, messageIds, userId: numericUserId }
+}
+
 // Mark messages as read
 router.post('/messages/read',
   requireAuth({ field: 'userId', verifyOwnership: true }),
-  async (req: Request, res: Response) => {
+  markReadLimiter,
+  async (req: Request, res: Response): Promise<void> => {
     try {
-      const { messageIds, userId } = req.body
-      if (!messageIds?.length || !userId) {
-        return res.status(400).json({ error: 'messageIds and userId are required' })
+      const parsed = validateMarkReadBody(req.body)
+      if (!parsed.ok) {
+        res.status(400).json({ error: parsed.error })
+        return
       }
 
-      const result = await dmService.markRead(messageIds, Number(userId))
-      return res.json(result)
+      const result = await dmService.markRead(parsed.messageIds, parsed.userId)
+      res.json(result)
     } catch (error: any) {
       console.error('POST /api/dm/messages/read error:', error)
-      return res.status(500).json({ error: 'Internal error' })
+      res.status(500).json({ error: 'Internal error' })
     }
   }
 )
