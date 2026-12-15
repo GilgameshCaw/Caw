@@ -21,10 +21,11 @@ import "forge-std/Test.sol";
 import "../contracts/CawActions.sol";
 import "./harness/CawonceHarness.sol";
 
-// ---------------------------------------------------------------------------
-// Legacy CheckpointHarness — retained for compatibility with
-// SigVsZkDifferential.t.sol, which imports this contract.
-// ---------------------------------------------------------------------------
+/// @dev DEPRECATED: Legacy stand-alone copy whose hash argument order
+///      (`prevHash || actionHash || rAnchor`) diverges from production
+///      `CawActions.sol` (`prevHash || sigR || keccak256(packedSlice)`).
+///      Retained temporarily for compatibility with `SigVsZkDifferential.t.sol`;
+///      remove once `SigVsZkDifferential.t.sol` is migrated.
 contract CheckpointHarness {
     uint256 private constant CHECKPOINT_INTERVAL = 32;
 
