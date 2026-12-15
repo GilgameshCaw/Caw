@@ -4,18 +4,20 @@ pragma solidity ^0.8.22;
 // =============================================================================
 // VaultConservation.t.sol — Foundry invariant test
 //
-// Property: CawProfile.totalCaw == ghost_realDeposited - ghost_realWithdrawn
-//           after EVERY deposit/withdraw operation. The vault must also be
-//           solvent: CAW.balanceOf(cawProfile) >= cawProfile.totalCaw().
-//           L2 mirror must track L1: cawProfileLedger.totalCaw() == cawProfile.totalCaw().
+// Properties:
+//   1. CawProfile.totalCaw == ghost_realDeposited - ghost_realWithdrawn
+//      after EVERY deposit and withdraw operation.
+//   2. Vault solvency: CAW.balanceOf(cawProfile) >= cawProfile.totalCaw().
+//   3. L2 mirror matches L1: cawProfileLedger.totalCaw() == cawProfile.totalCaw().
+//   4. rewardMultiplier is monotonically non-decreasing.
 //
 // Setup: full bypassLZ co-deployment (CawProfile ↔ CawProfileLedger on the same
 //        Foundry chain). Uses MintableCaw as the ERC-20. Real CawNetworkManager,
 //        real CawProfile, real CawProfileLedger — no mocks for the core vault logic.
 //
-// Withdrawal simulation: vm.store writes withdrawable[tokenId] to model the
-//        real L2→L1 LZ path that CawActions uses, then withdrawTo is called
-//        by the token owner.
+// Withdrawal path:
+//   - handler_withdraw exercises the real L2→L1 bypassLZ path:
+//     cawProfileLedger.withdraw -> cawProfileLedger.setWithdrawable -> cawProfile.withdrawTo.
 // =============================================================================
 
 import "forge-std/Test.sol";
@@ -45,7 +47,7 @@ contract StubCawProfileURI_VC {
 // ---------------------------------------------------------------------------
 contract VaultConservationHandler is Test {
     CawProfile        public cawProfile;
-    CawProfileLedger      public cawProfileLedger;
+    CawProfileLedger  public cawProfileLedger;
     MintableCaw       public cawToken;
 
     address[5] public actors;
@@ -54,41 +56,43 @@ contract VaultConservationHandler is Test {
 
     uint256 public ghost_realDeposited;
     uint256 public ghost_realWithdrawn;
+    uint256 public ghost_withdrawCalls;
 
-    // Pre-computed storage slot parameters for vm.store
-    uint256 public withdrawableMapSlot;
-    uint256 public totalCawSlot;
-    uint256 public l2TotalCawSlot;
-
-    uint32 constant MAINNET_LZ_ID = 1;
-    uint256 constant MAX_AMOUNT = 1_000_000 ether;
+    address internal constant CAW_ACTIONS = address(0xdead);
+    uint32  internal constant MAINNET_LZ_ID = 1;
+    uint256 internal constant MAX_AMOUNT = 1_000_000 ether;
 
     constructor(
-        CawProfile    _cawProfile,
-        CawProfileLedger  _cawProfileLedger,
-        MintableCaw   _cawToken,
+        CawProfile       _cawProfile,
+        CawProfileLedger _cawProfileLedger,
+        MintableCaw      _cawToken,
         address[5] memory _actors,
         uint32[5]  memory _tokenIds,
-        uint32 _networkId,
-        uint256 _withdrawableMapSlot,
-        uint256 _totalCawSlot,
-        uint256 _l2TotalCawSlot
+        uint32 _networkId
     ) {
-        cawProfile          = _cawProfile;
-        cawProfileLedger        = _cawProfileLedger;
-        cawToken            = _cawToken;
-        actors              = _actors;
-        tokenIds            = _tokenIds;
-        networkId           = _networkId;
-        withdrawableMapSlot = _withdrawableMapSlot;
-        totalCawSlot        = _totalCawSlot;
-        l2TotalCawSlot      = _l2TotalCawSlot;
+        cawProfile       = _cawProfile;
+        cawProfileLedger = _cawProfileLedger;
+        cawToken         = _cawToken;
+        actors           = _actors;
+        tokenIds         = _tokenIds;
+        networkId        = _networkId;
+    }
+
+    function _findFundedActor(uint256 startIdx) internal view returns (uint256 idx, uint256 l2Bal) {
+        for (uint256 i = 0; i < 5; i++) {
+            uint256 candidate = (startIdx + i) % 5;
+            uint256 bal = cawProfileLedger.cawBalanceOf(tokenIds[candidate]);
+            if (bal > 0) {
+                return (candidate, bal);
+            }
+        }
+        return (startIdx, 0);
     }
 
     function handler_deposit(uint256 actorSeed, uint256 amountSeed) external {
-        uint256 idx    = bound(actorSeed, 0, 4);
-        address actor  = actors[idx];
-        uint32  tid    = tokenIds[idx];
+        uint256 idx   = bound(actorSeed, 0, 4);
+        address actor = actors[idx];
+        uint32  tid   = tokenIds[idx];
 
         uint256 available = cawToken.balanceOf(actor);
         if (available == 0) return;
@@ -102,56 +106,31 @@ contract VaultConservationHandler is Test {
         ghost_realDeposited += amount;
     }
 
-    /// @notice Simulate L2→L1 withdrawable credit + withdraw for a random actor.
+    /// @notice Exercise the real bypassLZ L2→L1 withdrawal path for a funded actor.
     function handler_withdraw(uint256 actorSeed, uint256 amountSeed) external {
-        uint256 idx   = bound(actorSeed, 0, 4);
+        uint256 startIdx = bound(actorSeed, 0, 4);
+        (uint256 idx, uint256 l2Bal) = _findFundedActor(startIdx);
+        if (l2Bal == 0) return;
+
         address actor = actors[idx];
         uint32  tid   = tokenIds[idx];
+        uint256 amount = bound(amountSeed, 1, l2Bal > MAX_AMOUNT ? MAX_AMOUNT : l2Bal);
 
-        uint256 vaultBalance = cawToken.balanceOf(address(cawProfile));
-        if (vaultBalance == 0) return;
-        uint256 creditAmount = bound(amountSeed, 1, vaultBalance > MAX_AMOUNT ? MAX_AMOUNT : vaultBalance);
+        uint32[] memory tids = new uint32[](1);
+        tids[0] = tid;
+        uint256[] memory amounts = new uint256[](1);
+        amounts[0] = amount;
 
-        uint256 existing     = cawProfile.withdrawable(tid);
-        uint256 newAmount    = existing + creditAmount;
-
-        // Write withdrawable[tid] directly (models the LZ setWithdrawable call)
-        bytes32 slot = keccak256(abi.encode(uint256(tid), withdrawableMapSlot));
-        vm.store(address(cawProfile), slot, bytes32(newAmount));
-
-        // Ensure totalCaw >= newAmount before withdrawTo decrements it
-        uint256 l1TotalCaw = cawProfile.totalCaw();
-        if (l1TotalCaw < newAmount) {
-            uint256 bump = newAmount - l1TotalCaw;
-            vm.store(address(cawProfile), bytes32(totalCawSlot), bytes32(newAmount));
-            cawToken.mint(address(cawProfile), bump);
-            ghost_realDeposited += bump; // synthetic injection, tracked as deposit
-        }
-
-        // Ensure vault holds enough CAW
-        uint256 l1Balance = cawToken.balanceOf(address(cawProfile));
-        if (l1Balance < newAmount) {
-            uint256 topUp = newAmount - l1Balance;
-            cawToken.mint(address(cawProfile), topUp);
-            ghost_realDeposited += topUp;
-        }
-
-        // Mirror the L2 totalCaw decrement. In the real protocol, CawActions
-        // decrements L2 totalCaw BEFORE setWithdrawable sends the LZ message to L1.
-        // Without this the l2MirrorMatchesL1 invariant would always fail
-        // because the test harness never calls L2.spendAndDistribute.
-        uint256 l2TotalCaw = cawProfileLedger.totalCaw();
-        if (l2TotalCaw >= newAmount) {
-            vm.store(address(cawProfileLedger), bytes32(l2TotalCawSlot), bytes32(l2TotalCaw - newAmount));
-        }
+        vm.startPrank(CAW_ACTIONS);
+        cawProfileLedger.withdraw(tid, amount);
+        cawProfileLedger.setWithdrawable(tids, amounts, 0);
+        vm.stopPrank();
 
         vm.prank(actor);
-        // lzDestId=0 sentinel skips the opportunistic owner-update flush.
-        // Vault-conservation test only cares about CAW balance math, not
-        // cross-chain owner-update propagation.
         cawProfile.withdrawTo(networkId, tid, actor, 0, 0);
 
-        ghost_realWithdrawn += newAmount;
+        ghost_realWithdrawn += amount;
+        ghost_withdrawCalls++;
     }
 
     function handler_replenish(uint256 actorSeed) external {
@@ -164,10 +143,8 @@ contract VaultConservationHandler is Test {
 // Invariant test
 // ---------------------------------------------------------------------------
 contract VaultConservationTest is Test {
-    using stdStorage for StdStorage;
-
     CawProfile           cawProfile;
-    CawProfileLedger         cawProfileLedger;
+    CawProfileLedger     cawProfileLedger;
     MintableCaw          cawToken;
     CawNetworkManager    networkManager;
     StubBuyAndBurn_VC    buyAndBurn;
@@ -180,6 +157,10 @@ contract VaultConservationTest is Test {
 
     address[5] actors;
     uint32[5]  tokenIds;
+
+    /// @notice Satisfies ICawWithdrawGate so CawProfile.withdrawTo succeeds when
+    ///         this test contract acts as the minter.
+    function checkWithdrawAllowed(uint32, address) external pure {}
 
     function setUp() public {
         // ── Pre-deployment nonce prediction ───────────────────────────────────
@@ -208,7 +189,7 @@ contract VaultConservationTest is Test {
             address(lzL2),
             address(0),           // capOracle dormant
             predictedProfile,     // _cawProfile: predicted at nonce+7
-            address(0xdead),      // _cawActions: dummy (vault test doesn't exercise actions)
+            address(0xdead),      // _cawActions: pranked by handler for withdraw
             address(0xcafe),      // _erc1271Sibling: dummy
             true,                 // _bypassLZ: co-deployment mode
             address(this)         // _pathwayExpander: test contract acts as it
@@ -217,8 +198,8 @@ contract VaultConservationTest is Test {
 
         // nonce+7: CawProfile — takes the already-deployed CawProfileLedger address.
         // Minter immutable on CawProfile post-V2; test address acts as the
-        // minter so the test contract can call mint() directly. _pathwayExpander
-        // also non-zero (dummy — handover is fine, tests don't use addPeer).
+        // minter so the test contract can call mint() directly and implement
+        // ICawWithdrawGate.checkWithdrawAllowed.
         cawProfile = new CawProfile(  // nonce+7
             address(cawToken), address(uriGen), address(buyAndBurn),
             address(networkManager), address(lzL1), MAINNET_LZ_ID, address(0),
@@ -226,9 +207,6 @@ contract VaultConservationTest is Test {
         );
         require(address(cawProfile) == predictedProfile, "profile nonce mismatch");
 
-        // storageChainEid must be > 0; use 2 (same as L2 LZ ID).
-        // V2 createNetwork takes 4 per-fee ceilings instead of a single feeCeiling
-        // — all set to 0 here (free network for testing).
         networkManager.createNetwork("TestNet", address(this), 2, 0, 0, 0, 0, 5e11);
 
         for (uint256 i = 0; i < 5; i++) {
@@ -242,23 +220,9 @@ contract VaultConservationTest is Test {
             );
         }
 
-        // Resolve storage slots using stdstore
-        uint256 withdrawableMapSlot = _findMappingBaseSlot(
-            address(cawProfile), "withdrawable(uint32)", uint32(99999)
-        );
-        uint256 totalCawSlot = stdstore
-            .target(address(cawProfile))
-            .sig("totalCaw()")
-            .find();
-        uint256 l2TotalCawSlot = stdstore
-            .target(address(cawProfileLedger))
-            .sig("totalCaw()")
-            .find();
-
         handler = new VaultConservationHandler(
             cawProfile, cawProfileLedger, cawToken,
-            actors, tokenIds, NETWORK_ID,
-            withdrawableMapSlot, totalCawSlot, l2TotalCawSlot
+            actors, tokenIds, NETWORK_ID
         );
 
         targetContract(address(handler));
@@ -267,26 +231,6 @@ contract VaultConservationTest is Test {
         selectors[1] = handler.handler_withdraw.selector;
         selectors[2] = handler.handler_replenish.selector;
         targetSelector(FuzzSelector({addr: address(handler), selectors: selectors}));
-    }
-
-    /// @dev Find the map base slot for a uint32-keyed mapping by solving the
-    ///      keccak pre-image: concreteSlot = keccak256(abi.encode(key, mapSlot)).
-    ///      We use stdstore to get the concrete slot for a sentinel key, then
-    ///      probe base slots 0..63 to find which one yields that concrete slot.
-    function _findMappingBaseSlot(
-        address target_, string memory sigStr, uint32 sentinelKey
-    ) internal returns (uint256) {
-        uint256 concreteSlot = stdstore
-            .target(target_)
-            .sig(sigStr)
-            .with_key(uint256(sentinelKey))
-            .find();
-        for (uint256 s = 0; s < 64; s++) {
-            if (uint256(keccak256(abi.encode(uint256(sentinelKey), s))) == concreteSlot) {
-                return s;
-            }
-        }
-        revert("_findMappingBaseSlot: not found in 0..63");
     }
 
     function invariant_vaultConservation() public view {
