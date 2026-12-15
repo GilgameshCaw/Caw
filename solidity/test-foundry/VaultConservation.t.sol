@@ -6,18 +6,20 @@ pragma solidity ^0.8.22;
 //
 // Properties:
 //   1. CawProfile.totalCaw == ghost_realDeposited - ghost_realWithdrawn
-//      after EVERY deposit and withdraw operation.
+//      after EVERY deposit, spend-and-distribute, and withdraw operation.
 //   2. Vault solvency: CAW.balanceOf(cawProfile) >= cawProfile.totalCaw().
 //   3. L2 mirror matches L1: cawProfileLedger.totalCaw() == cawProfile.totalCaw().
-//   4. rewardMultiplier is monotonically non-decreasing.
+//   4. rewardMultiplier is monotonically non-decreasing (>= 1e18 and >= ghost_maxMultiplier).
 //
 // Setup: full bypassLZ co-deployment (CawProfile ↔ CawProfileLedger on the same
 //        Foundry chain). Uses MintableCaw as the ERC-20. Real CawNetworkManager,
 //        real CawProfile, real CawProfileLedger — no mocks for the core vault logic.
 //
-// Withdrawal path:
+// Withdrawal & redistribution paths:
 //   - handler_withdraw exercises the real L2→L1 bypassLZ path:
 //     cawProfileLedger.withdraw -> cawProfileLedger.setWithdrawable -> cawProfile.withdrawTo.
+//   - handler_spendAndDistribute exercises cawProfileLedger.spendAndDistribute to
+//     advance rewardMultiplier while conserving totalCaw.
 // =============================================================================
 
 import "forge-std/Test.sol";
@@ -57,6 +59,8 @@ contract VaultConservationHandler is Test {
     uint256 public ghost_realDeposited;
     uint256 public ghost_realWithdrawn;
     uint256 public ghost_withdrawCalls;
+    uint256 public ghost_spendCalls;
+    uint256 public ghost_maxMultiplier = 1e18;
 
     address internal constant CAW_ACTIONS = address(0xdead);
     uint32  internal constant MAINNET_LZ_ID = 1;
@@ -133,6 +137,27 @@ contract VaultConservationHandler is Test {
         ghost_withdrawCalls++;
     }
 
+    /// @notice Exercise pure-redistribution spendAndDistribute to advance rewardMultiplier.
+    function handler_spendAndDistribute(uint256 actorSeed, uint256 amountSeed) external {
+        uint256 startIdx = bound(actorSeed, 0, 4);
+        (uint256 idx, uint256 l2Bal) = _findFundedActor(startIdx);
+        if (l2Bal == 0) return;
+
+        uint32  tid    = tokenIds[idx];
+        uint256 amount = bound(amountSeed, 1, l2Bal > MAX_AMOUNT ? MAX_AMOUNT : l2Bal);
+        uint256 beforeMult = cawProfileLedger.rewardMultiplier();
+
+        vm.prank(CAW_ACTIONS);
+        cawProfileLedger.spendAndDistribute(tid, amount, amount);
+
+        uint256 afterMult = cawProfileLedger.rewardMultiplier();
+        assertGe(afterMult, beforeMult, "rewardMultiplier decreased");
+        if (afterMult > ghost_maxMultiplier) {
+            ghost_maxMultiplier = afterMult;
+        }
+        ghost_spendCalls++;
+    }
+
     function handler_replenish(uint256 actorSeed) external {
         uint256 idx = bound(actorSeed, 0, 4);
         cawToken.mint(actors[idx], 1_000_000 ether);
@@ -189,7 +214,7 @@ contract VaultConservationTest is Test {
             address(lzL2),
             address(0),           // capOracle dormant
             predictedProfile,     // _cawProfile: predicted at nonce+7
-            address(0xdead),      // _cawActions: pranked by handler for withdraw
+            address(0xdead),      // _cawActions: pranked by handler for withdraw/spendAndDistribute
             address(0xcafe),      // _erc1271Sibling: dummy
             true,                 // _bypassLZ: co-deployment mode
             address(this)         // _pathwayExpander: test contract acts as it
@@ -226,10 +251,11 @@ contract VaultConservationTest is Test {
         );
 
         targetContract(address(handler));
-        bytes4[] memory selectors = new bytes4[](3);
+        bytes4[] memory selectors = new bytes4[](4);
         selectors[0] = handler.handler_deposit.selector;
         selectors[1] = handler.handler_withdraw.selector;
-        selectors[2] = handler.handler_replenish.selector;
+        selectors[2] = handler.handler_spendAndDistribute.selector;
+        selectors[3] = handler.handler_replenish.selector;
         targetSelector(FuzzSelector({addr: address(handler), selectors: selectors}));
     }
 
@@ -259,10 +285,8 @@ contract VaultConservationTest is Test {
     }
 
     function invariant_rewardMultiplierNonDecreasing() public view {
-        assertGe(
-            cawProfileLedger.rewardMultiplier(),
-            1e18,
-            "rewardMultiplier fell below initial value"
-        );
+        uint256 mult = cawProfileLedger.rewardMultiplier();
+        assertGe(mult, 1e18, "rewardMultiplier fell below initial value");
+        assertGe(mult, handler.ghost_maxMultiplier(), "rewardMultiplier regressed below ghost max");
     }
 }
