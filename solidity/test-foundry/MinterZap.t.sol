@@ -280,4 +280,87 @@ contract MinterZapTest is Test {
             NETWORK_ID, "bobuser01", 1 ether, 500_000 ether, sessionKey, expiry, 100_000, 10, MAINNET_LZ_ID, 0
         );
     }
+
+    // =========================================================================
+    // Commit 2: Burn/deposit split & L1/L2 accounting tests
+    // =========================================================================
+
+    function test_depositZap_fullSwapOutputAccountingAndNoMinterResidue() public {
+        uint256 swapEth = 1 ether;
+        uint256 extraEth = 0.05 ether; // unused on bypassLZ; swept back to caller
+        uint256 expectedCaw = DEFAULT_CAW_PER_ETH;
+
+        uint256 l1TotalBefore = cawProfile.totalCaw();
+        uint256 l2TotalBefore = cawProfileLedger.totalCaw();
+        uint256 vaultBefore = cawToken.balanceOf(address(cawProfile));
+        uint256 aliceBalBefore = cawProfileLedger.cawBalanceOf(aliceTokenId);
+
+        vm.prank(alice);
+        minter.depositZap{value: swapEth + extraEth}(
+            NETWORK_ID, aliceTokenId, swapEth, expectedCaw, MAINNET_LZ_ID, 0
+        );
+
+        assertEq(cawProfile.totalCaw(), l1TotalBefore + expectedCaw, "L1 totalCaw mismatch");
+        assertEq(cawProfileLedger.totalCaw(), l2TotalBefore + expectedCaw, "L2 totalCaw mismatch");
+        assertEq(cawProfileLedger.cawBalanceOf(aliceTokenId), aliceBalBefore + expectedCaw, "L2 token balance mismatch");
+        assertEq(cawToken.balanceOf(address(cawProfile)), vaultBefore + expectedCaw, "L1 vault CAW balance mismatch");
+        assertEq(cawToken.balanceOf(address(minter)), 0, "Minter must hold 0 CAW residue");
+        assertEq(address(minter).balance, 0, "Minter must hold 0 ETH residue");
+    }
+
+    function test_mintAndDepositZap_exactBurnCostZeroDeposit() public {
+        string memory username = "exactburn1";
+        uint256 burnAmount = minter.costOfName(username); // 1,000,000 ether
+        router.setCawPerEth(burnAmount); // 1 ETH -> exact burnAmount, depositAmount == 0
+
+        uint256 burnAddrBefore = cawToken.balanceOf(BURN_ADDRESS);
+        uint256 l1TotalBefore = cawProfile.totalCaw();
+        uint256 l2TotalBefore = cawProfileLedger.totalCaw();
+
+        vm.prank(bob);
+        minter.mintAndDepositZap{value: 1 ether}(
+            NETWORK_ID, username, 1 ether, burnAmount, MAINNET_LZ_ID, 0
+        );
+
+        uint32 newId = minter.idByUsername(username);
+        assertTrue(newId != 0, "newId must be assigned");
+        assertEq(cawToken.balanceOf(BURN_ADDRESS), burnAddrBefore + burnAmount, "exact burnAmount must reach burn address");
+        assertEq(cawProfile.ownerOf(newId), bob, "L1 NFT owner must be bob");
+        assertEq(cawProfileLedger.ownerOf(newId), bob, "L2 ledger owner must be bob");
+        assertEq(cawProfileLedger.cawBalanceOf(newId), 0, "L2 balance must be 0 when depositAmount == 0");
+        assertEq(cawProfile.totalCaw(), l1TotalBefore, "L1 totalCaw unchanged for 0 deposit");
+        assertEq(cawProfileLedger.totalCaw(), l2TotalBefore, "L2 totalCaw unchanged for 0 deposit");
+        assertEq(cawToken.balanceOf(address(minter)), 0, "Minter must hold 0 CAW residue");
+        assertEq(address(minter).balance, 0, "Minter must hold 0 ETH residue");
+    }
+
+    function test_mintAndDepositZap_burnAndDepositSplitAccounting() public {
+        string memory username = "bobsplits";
+        uint256 burnAmount = minter.costOfName(username); // 1,000,000 ether
+        uint256 cawReceived = DEFAULT_CAW_PER_ETH;        // 2,000,000 ether
+        uint256 expectedDeposit = cawReceived - burnAmount;
+
+        uint256 burnAddrBefore = cawToken.balanceOf(BURN_ADDRESS);
+        uint256 l1TotalBefore = cawProfile.totalCaw();
+        uint256 l2TotalBefore = cawProfileLedger.totalCaw();
+        uint256 peerDepBefore = cawProfile.cawDepositedByPeer(MAINNET_LZ_ID);
+
+        vm.prank(bob);
+        minter.mintAndDepositZap{value: 1 ether}(
+            NETWORK_ID, username, 1 ether, cawReceived, MAINNET_LZ_ID, 0
+        );
+
+        uint32 newId = minter.idByUsername(username);
+        assertTrue(newId != 0, "newId must be assigned");
+        assertEq(cawProfile.ownerOf(newId), bob, "L1 NFT owner must be bob");
+        assertEq(cawProfileLedger.ownerOf(newId), bob, "L2 ledger owner must be bob");
+        assertEq(cawToken.balanceOf(BURN_ADDRESS), burnAddrBefore + burnAmount, "burnAmount mismatch");
+        assertEq(cawProfile.totalCaw(), l1TotalBefore + expectedDeposit, "L1 totalCaw mismatch");
+        assertEq(cawProfileLedger.totalCaw(), l2TotalBefore + expectedDeposit, "L2 totalCaw mismatch");
+        assertEq(cawProfileLedger.cawBalanceOf(newId), expectedDeposit, "L2 newId balance mismatch");
+        assertEq(cawProfile.cawDepositedByPeer(MAINNET_LZ_ID), peerDepBefore + expectedDeposit, "cawDepositedByPeer mismatch");
+        assertEq(cawToken.balanceOf(address(cawProfile)), l1TotalBefore + expectedDeposit, "vault CAW balance mismatch");
+        assertEq(cawToken.balanceOf(address(minter)), 0, "Minter must hold 0 CAW residue");
+        assertEq(address(minter).balance, 0, "Minter must hold 0 ETH residue");
+    }
 }
