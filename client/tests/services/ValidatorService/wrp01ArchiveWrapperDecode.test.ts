@@ -610,4 +610,41 @@ describe('WRP-01: decodeArchiveSubmissionFromTx 3-tier fallback & commitment ver
     await decodeArchiveSubmissionFromTxDetailed(provider, '0xbackoff', expected, archiveAddr, t2 + 60 * 60_000)
     assert.equal(traceCalls, 4)
   })
+
+  it('16. Tier 2 survives malformed dynamic offset words (e.g. 0xffffffff) with matching static header and decodes the real submitReplication behind it', async () => {
+    const padWord = (n: bigint | number) => BigInt(n).toString(16).padStart(64, '0')
+    const strip0x = (h: string) => (h.startsWith('0x') ? h.slice(2) : h)
+
+    const selector = strip0x(ARCHIVE_SUBMIT_IFACE.getFunction('submitReplication')!.selector)
+    // Matching 5 static header values, but out-of-bounds dynamic offsets (0xffffffff)
+    const malformedHead =
+      selector +
+      padWord(1) + // networkId
+      padWord(1) + // startCheckpointId
+      padWord(1) + // endCheckpointId
+      padWord(0xffffffff) + // out-of-bounds packedActions offset
+      padWord(0xffffffff) + // out-of-bounds r offset
+      strip0x(fraudulentRoot) + // merkleRoot
+      strip0x(entryHash) // entryHash
+
+    const outerData = '0x12345678' + malformedHead + strip0x(innerSubmitCalldata)
+    const fullExpected: ArchiveSubmissionExpected = {
+      ...expected,
+      networkId: 1,
+      startCheckpointId: 1,
+      endCheckpointId: 1,
+      merkleRoot: fraudulentRoot,
+    }
+
+    const decoded = await decodeArchiveSubmissionFromTx(
+      { getTransaction: async () => ({ data: outerData }) },
+      '0xmalformed-offsets',
+      fullExpected,
+      archiveAddr,
+    )
+    assert.ok(decoded, 'malformed out-of-bounds dynamic offsets must not abort Tier 2 scan')
+    assert.equal(decoded.packedActions, packedActions)
+    assert.deepEqual(decoded.r, r)
+    assert.equal(decoded.entryHash, entryHash)
+  })
 })
