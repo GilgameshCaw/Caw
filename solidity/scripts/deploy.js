@@ -1709,7 +1709,11 @@ LINKING_STEPS.push({
   // Gate: requires a live CAW/WETH Uniswap pool (same env var the priceReader uses).
   // On testnet this is intentionally absent — the step is silently skipped until
   // mainnet when CAW_WETH_PAIR will be set.
-  condition: (state, _deployer, _env) => {
+  condition: (state, _deployer, env) => {
+    if (env === 'mainnet' && !process.env.CAW_WETH_PAIR) {
+      console.log('   [Phase 8] Skipping @cawai seed: CAW_WETH_PAIR is unset (CawL1PriceReader uses canonical mainnet pair)');
+      return false;
+    }
     return !!process.env.CAW_WETH_PAIR && !!state.addresses.CawProfileMinter;
   },
   custom: async (state, deployer, chainConfig) => {
