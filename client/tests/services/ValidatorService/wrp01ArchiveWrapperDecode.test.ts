@@ -1,7 +1,9 @@
 import assert from 'node:assert/strict'
 import { Interface, keccak256, solidityPacked, toUtf8Bytes } from 'ethers'
 import {
+  clearArchiveDecodeCache,
   decodeArchiveSubmissionFromTx,
+  decodeArchiveSubmissionFromTxDetailed,
   matchesArchiveCommitments,
   rebuildSubmitterView,
   type ArchiveSubmissionExpected,
@@ -33,6 +35,9 @@ function makeExpected(packedActions: string, r: string[], entryHash: string): Ar
 }
 
 describe('WRP-01: decodeArchiveSubmissionFromTx 3-tier fallback & commitment verification', () => {
+  beforeEach(() => {
+    clearArchiveDecodeCache()
+  })
   const archiveAddr = '0x1111111111111111111111111111111111111111'
   const otherAddr = '0x2222222222222222222222222222222222222222'
   const entryHash = '0x' + '00'.repeat(32)
@@ -259,45 +264,111 @@ describe('WRP-01: decodeArchiveSubmissionFromTx 3-tier fallback & commitment ver
     assert.equal(sendCalled, false, 'Tier 2 hit must not call debug_traceTransaction')
   })
 
-  it('7. Tier 2 falls back to Tier 3 when 64 valid but commitment-mismatched submitReplication calls hit the cap', async () => {
-    const dummyPacked = buildMinimalPackedActions(32)
-    const dummyR = Array.from({ length: 32 }, (_, i) => keccak256(toUtf8Bytes(`dummy-${i}`)))
-    const dummyCalldata = ARCHIVE_SUBMIT_IFACE.encodeFunctionData('submitReplication', [
+  it('7. Tier 2 skips 65 well-formed ABI decoys with mismatched merkleRoot and decodes the real submitReplication behind them', async () => {
+    const decoyRoot = keccak256(toUtf8Bytes('decoy-merkle-root'))
+    const decoyCalldata = ARCHIVE_SUBMIT_IFACE.encodeFunctionData('submitReplication', [
       1,
       1n,
       1n,
-      dummyPacked,
-      dummyR,
-      fraudulentRoot,
+      packedActions,
+      r,
+      decoyRoot,
       entryHash,
     ])
 
-    // 64 valid ABI-parseable but commitment-mismatched submitReplication payloads in tx.data
-    const sixtyFourDummies = Array.from({ length: 64 }, () => dummyCalldata.slice(2)).join('')
-    const outerData = '0x12345678' + sixtyFourDummies
+    // 65 valid ABI-parseable submitReplication calls with wrong merkleRoot, followed by the real call
+    const sixtyFiveDecoys = Array.from({ length: 65 }, () => decoyCalldata.slice(2)).join('')
+    const outerData = '0x12345678' + sixtyFiveDecoys + innerSubmitCalldata.slice(2)
 
     let traceCalled = false
     const provider = {
       getTransaction: async () => ({ data: outerData }),
-      send: async (method: string) => {
-        if (method === 'debug_traceTransaction') {
-          traceCalled = true
-          return {
-            type: 'CALL',
-            to: otherAddr,
-            input: outerData,
-            calls: [{ type: 'CALL', to: archiveAddr, input: innerSubmitCalldata }],
-          }
-        }
+      send: async () => {
+        traceCalled = true
         return null
       },
     }
 
-    const decoded = await decodeArchiveSubmissionFromTx(provider, '0xtier2-cap-to-tier3', expected, archiveAddr)
-    assert.equal(traceCalled, true, 'hitting Tier 2 cap must fall back to Tier 3 debug_traceTransaction')
-    assert.ok(decoded, 'Tier 3 fallback must recover the real submitReplication')
+    const fullExpected: ArchiveSubmissionExpected = {
+      ...expected,
+      networkId: 1,
+      startCheckpointId: 1,
+      endCheckpointId: 1,
+      merkleRoot: fraudulentRoot,
+    }
+    const decoded = await decodeArchiveSubmissionFromTx(provider, '0x65-well-formed-decoys', fullExpected, archiveAddr)
+    assert.ok(decoded, 'Tier 2 must scan past 65 well-formed decoys and recover the real submitReplication')
     assert.equal(decoded.packedActions, packedActions)
     assert.deepEqual(decoded.r, r)
     assert.equal(decoded.entryHash, entryHash)
+    assert.equal(traceCalled, false, 'Tier 2 hit must not call debug_traceTransaction')
+  })
+
+  it('8. distinguishes unsupported_trace (-32601, no heartbeatDegraded) from transient_error (timeout, heartbeatDegraded)', async () => {
+    const attackData = WRAPPER_IFACE.encodeFunctionData('attack', [])
+
+    const unsupportedRes = await decodeArchiveSubmissionFromTxDetailed(
+      {
+        getTransaction: async () => ({ data: attackData }),
+        send: async () => {
+          const err: any = new Error('method not found: debug_traceTransaction')
+          err.code = -32601
+          throw err
+        },
+      },
+      '0xstatus-unsupported',
+      expected,
+      archiveAddr,
+    )
+    assert.equal(unsupportedRes.status, 'unsupported_trace')
+
+    const transientRes = await decodeArchiveSubmissionFromTxDetailed(
+      {
+        getTransaction: async () => ({ data: attackData }),
+        send: async () => {
+          throw new Error('ETIMEDOUT: upstream RPC timed out')
+        },
+      },
+      '0xstatus-transient',
+      expected,
+      archiveAddr,
+    )
+    assert.equal(transientRes.status, 'transient_error')
+  })
+
+  it('9. memoizes decoded submissions permanently and unsupported_trace with 5-minute TTL', async () => {
+    let getTxCalls = 0
+    const provider = {
+      getTransaction: async () => {
+        getTxCalls++
+        return { data: innerSubmitCalldata }
+      },
+    }
+
+    const r1 = await decodeArchiveSubmissionFromTxDetailed(provider, '0xcache-hit', expected, archiveAddr, 1_000)
+    const r2 = await decodeArchiveSubmissionFromTxDetailed(provider, '0xcache-hit', expected, archiveAddr, 999_999_999)
+    assert.equal(r1.status, 'decoded')
+    assert.equal(r2.status, 'decoded')
+    assert.equal(getTxCalls, 1, 'second lookup for decoded tx must hit cache without calling getTransaction')
+
+    let traceCalls = 0
+    const attackData = WRAPPER_IFACE.encodeFunctionData('attack', [])
+    const unsupportedProvider = {
+      getTransaction: async () => ({ data: attackData }),
+      send: async () => {
+        traceCalls++
+        const err: any = new Error('unsupported method')
+        err.code = -32601
+        throw err
+      },
+    }
+
+    const u1 = await decodeArchiveSubmissionFromTxDetailed(unsupportedProvider, '0xcache-neg', expected, archiveAddr, 10_000)
+    const u2 = await decodeArchiveSubmissionFromTxDetailed(unsupportedProvider, '0xcache-neg', expected, archiveAddr, 10_000 + 60_000)
+    const u3 = await decodeArchiveSubmissionFromTxDetailed(unsupportedProvider, '0xcache-neg', expected, archiveAddr, 10_000 + 5 * 60_000 + 1)
+    assert.equal(u1.status, 'unsupported_trace')
+    assert.equal(u2.status, 'unsupported_trace')
+    assert.equal(u3.status, 'unsupported_trace')
+    assert.equal(traceCalls, 2, 'unsupported_trace must be cached within 5m TTL and retried after expiry')
   })
 })
