@@ -5402,7 +5402,7 @@ console.log("succeededKeys", succeededKeys)
      * Logs warnings on mismatch (actual challenge submission is a follow-up).
      */
     let lastMonitorTransientDecodeError: string | null = null
-    let traceCapabilityProbed = false
+    const traceProbeState: TraceProbeState = { status: 'unknown', lastWarnedAt: 0 }
     async function monitorOptimisticSubmissions() {
       lastMonitorTransientDecodeError = null
       try {
@@ -5415,21 +5415,10 @@ console.log("succeededKeys", succeededKeys)
         // wants to challenge them during the slash test.
         const { archiveRead: archive, l2bProvider: provider, l2bMonitor: w } = await getL2bContracts()
 
-        // One-time startup probe: warn operator immediately if the L2b RPC
-        // disables debug_traceTransaction (callTracer), since 4-byte wrappers
-        // require Tier 3 tracing.
-        if (!traceCapabilityProbed && provider && typeof (provider as any).send === 'function') {
-          traceCapabilityProbed = true
-          try {
-            await (provider as any).send('debug_traceTransaction', ['0x' + '00'.repeat(32), { tracer: 'callTracer' }])
-          } catch (probeErr: any) {
-            if (isUnsupportedTraceError(probeErr)) {
-              console.error(
-                `[Monitor] WARNING: L2b RPC does not support debug_traceTransaction (callTracer) (${probeErr?.shortMessage || probeErr?.message || String(probeErr)}). ` +
-                `4-byte wrapper contracts calling submitReplication cannot be traced on this RPC.`
-              )
-            }
-          }
+        // Startup / periodic probe: detect unsupported debug_traceTransaction
+        // early (re-warns every 4h while unsupported; retries on transient errors).
+        if (provider) {
+          await probeTraceCapability(provider as any, traceProbeState)
         }
 
         const latestBlock = await provider!.getBlockNumber()
@@ -6166,15 +6155,37 @@ export type ArchiveDecodeResult =
 const ARCHIVE_SUBMIT_IFACE = new Interface([
   'function submitReplication(uint32 networkId, uint256 startCheckpointId, uint256 endCheckpointId, bytes packedActions, bytes32[] r, bytes32 merkleRoot, bytes32 entryHash)',
 ])
-const SUBMIT_REPLICATION_SELECTOR_HEX = ARCHIVE_SUBMIT_IFACE.getFunction('submitReplication')!.selector.slice(2).toLowerCase()
+const SUBMIT_REPLICATION_FN = ARCHIVE_SUBMIT_IFACE.getFunction('submitReplication')!
+const SUBMIT_REPLICATION_SELECTOR_HEX = SUBMIT_REPLICATION_FN.selector.slice(2).toLowerCase()
+const SUBMIT_HEAD_HEX_LEN = 8 + SUBMIT_REPLICATION_FN.inputs.length * 64
+const submitWordStart = (paramName: string): number => {
+  const idx = SUBMIT_REPLICATION_FN.inputs.findIndex((p) => p.name === paramName)
+  if (idx < 0) throw new Error(`Missing submitReplication ABI param: ${paramName}`)
+  return 8 + idx * 64
+}
+const SUBMIT_WORD_OFFSETS = {
+  networkId: submitWordStart('networkId'),
+  startCheckpointId: submitWordStart('startCheckpointId'),
+  endCheckpointId: submitWordStart('endCheckpointId'),
+  merkleRoot: submitWordStart('merkleRoot'),
+  entryHash: submitWordStart('entryHash'),
+} as const
+
 const ARCHIVE_DECODE_CACHE_MAX = 1000
-const ARCHIVE_DECODE_NEGATIVE_TTL_MS = 5 * 60 * 1000
+const ARCHIVE_DECODE_NEGATIVE_BACKOFF_MS = [5 * 60_000, 15 * 60_000, 60 * 60_000] as const
+const TRACE_PROBE_REWARN_MS = 4 * 60 * 60 * 1000
 const MAX_TRANSIENT_TRACE_FAILURES = 3
 const UNSUPPORTED_TRACE_RE = /method not found|unsupported|not available|does not exist|not enabled|forbidden|plan|disabled|too large|response size|exceeds/i
 const TRANSIENT_TRACE_RE = /timeout|timed out|etimedout|econnreset|econnrefused|enotfound|eai_again|epipe|socket hang up|network error|rate limit|too many requests|429|500|502|503|504/i
+const TX_NOT_FOUND_TRACE_RE = /transaction .*not found|tx .*not found|unknown transaction|transaction not found|genesis is not traceable/i
+
+export type TraceProbeState = {
+  status: 'unknown' | 'supported' | 'unsupported'
+  lastWarnedAt: number
+}
 
 const decodedArchiveCache = new Map<string, DecodedArchiveSubmission>()
-const failedArchiveDecodeCache = new Map<string, { result: ArchiveDecodeResult; expiresAt: number }>()
+const failedArchiveDecodeCache = new Map<string, { result: ArchiveDecodeResult; expiresAt: number; failures: number }>()
 const transientTraceFailureCounts = new Map<string, number>()
 
 export function clearArchiveDecodeCache(): void {
@@ -6204,11 +6215,64 @@ function setDecodedArchiveCache(key: string, submission: DecodedArchiveSubmissio
 
 function setFailedArchiveDecodeCache(key: string, result: ArchiveDecodeResult, nowMs: number): void {
   if (result.status === 'decoded' || result.status === 'transient_error') return
+  const prev = failedArchiveDecodeCache.get(key)
+  const failures = (prev?.failures ?? 0) + 1
+  const ttl = ARCHIVE_DECODE_NEGATIVE_BACKOFF_MS[Math.min(failures - 1, ARCHIVE_DECODE_NEGATIVE_BACKOFF_MS.length - 1)]
   if (failedArchiveDecodeCache.size >= ARCHIVE_DECODE_CACHE_MAX && !failedArchiveDecodeCache.has(key)) {
     const oldestKey = failedArchiveDecodeCache.keys().next().value as string | undefined
     if (oldestKey !== undefined) failedArchiveDecodeCache.delete(oldestKey)
   }
-  failedArchiveDecodeCache.set(key, { result, expiresAt: nowMs + ARCHIVE_DECODE_NEGATIVE_TTL_MS })
+  failedArchiveDecodeCache.set(key, { result, expiresAt: nowMs + ttl, failures })
+}
+
+export async function probeTraceCapability(
+  provider: { send?: (method: string, params: unknown[]) => Promise<unknown> },
+  state: TraceProbeState,
+  nowMs: number = Date.now(),
+  warnFn: (msg: string) => void = (msg) => console.error(msg),
+): Promise<'supported' | 'unsupported' | 'transient'> {
+  if (state.status === 'supported') return 'supported'
+  if (state.status === 'unsupported') {
+    if (nowMs - state.lastWarnedAt >= TRACE_PROBE_REWARN_MS) {
+      state.lastWarnedAt = nowMs
+      warnFn(
+        '[Monitor] WARNING: L2b RPC does not support debug_traceTransaction (callTracer). ' +
+        '4-byte wrapper contracts calling submitReplication cannot be traced on this RPC.'
+      )
+    }
+    return 'unsupported'
+  }
+  if (typeof provider.send !== 'function') {
+    state.status = 'unsupported'
+    state.lastWarnedAt = nowMs
+    warnFn(
+      '[Monitor] WARNING: L2b RPC provider does not expose send() for debug_traceTransaction (callTracer). ' +
+      '4-byte wrapper contracts calling submitReplication cannot be traced on this RPC.'
+    )
+    return 'unsupported'
+  }
+  try {
+    await provider.send('debug_traceTransaction', ['0x' + '00'.repeat(32), { tracer: 'callTracer' }])
+    state.status = 'supported'
+    return 'supported'
+  } catch (probeErr: any) {
+    const msg = String(probeErr?.shortMessage ?? probeErr?.message ?? probeErr ?? '')
+    if (TX_NOT_FOUND_TRACE_RE.test(msg)) {
+      state.status = 'supported'
+      return 'supported'
+    }
+    if (isTransientTraceError(probeErr)) {
+      // Leave status === 'unknown' so the next monitor cycle retries without false warning
+      return 'transient'
+    }
+    state.status = 'unsupported'
+    state.lastWarnedAt = nowMs
+    warnFn(
+      `[Monitor] WARNING: L2b RPC does not support debug_traceTransaction (callTracer) (${msg}). ` +
+      `4-byte wrapper contracts calling submitReplication cannot be traced on this RPC.`
+    )
+    return 'unsupported'
+  }
 }
 
 function isUnsupportedTraceError(err: any): boolean {
@@ -6236,29 +6300,34 @@ function isTransientTraceError(err: any): boolean {
 
 /**
  * Zero-copy static ABI header pre-check before calling parseTransaction():
- * submitReplication(uint32 networkId, uint256 startCheckpointId, uint256 endCheckpointId,
- *                   bytes packedActions, bytes32[] r, bytes32 merkleRoot, bytes32 entryHash)
- * Head layout: 4-byte selector (8 hex) + 7 static 32-byte words (448 hex) = 456 hex chars.
+ * derives word offsets directly from ARCHIVE_SUBMIT_IFACE and checks ONLY the
+ * 5 static value slots (networkId, startCheckpointId, endCheckpointId,
+ * merkleRoot, entryHash), never the dynamic offset words for packedActions / r.
  */
 function matchesStaticSubmitHeader(data: string, expected?: ArchiveSubmissionExpected): boolean {
   if (!expected) return true
   const hex = (data.startsWith('0x') ? data.slice(2) : data).toLowerCase()
-  if (hex.length < 456) return false
+  if (hex.length < SUBMIT_HEAD_HEX_LEN) return false
   if (hex.slice(0, 8) !== SUBMIT_REPLICATION_SELECTOR_HEX) return false
   try {
     if (expected.networkId !== undefined) {
-      if (BigInt('0x' + hex.slice(8, 72)) !== BigInt(expected.networkId)) return false
+      const s = SUBMIT_WORD_OFFSETS.networkId
+      if (BigInt('0x' + hex.slice(s, s + 64)) !== BigInt(expected.networkId)) return false
     }
     if (expected.startCheckpointId !== undefined) {
-      if (BigInt('0x' + hex.slice(72, 136)) !== BigInt(expected.startCheckpointId)) return false
+      const s = SUBMIT_WORD_OFFSETS.startCheckpointId
+      if (BigInt('0x' + hex.slice(s, s + 64)) !== BigInt(expected.startCheckpointId)) return false
     }
     if (expected.endCheckpointId !== undefined) {
-      if (BigInt('0x' + hex.slice(136, 200)) !== BigInt(expected.endCheckpointId)) return false
+      const s = SUBMIT_WORD_OFFSETS.endCheckpointId
+      if (BigInt('0x' + hex.slice(s, s + 64)) !== BigInt(expected.endCheckpointId)) return false
     }
     if (expected.merkleRoot !== undefined) {
-      if ('0x' + hex.slice(328, 392) !== expected.merkleRoot.toLowerCase()) return false
+      const s = SUBMIT_WORD_OFFSETS.merkleRoot
+      if ('0x' + hex.slice(s, s + 64) !== expected.merkleRoot.toLowerCase()) return false
     }
-    if ('0x' + hex.slice(392, 456) !== expected.entryHash.toLowerCase()) return false
+    const e = SUBMIT_WORD_OFFSETS.entryHash
+    if ('0x' + hex.slice(e, e + 64) !== expected.entryHash.toLowerCase()) return false
     return true
   } catch {
     return false

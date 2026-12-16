@@ -5,8 +5,10 @@ import {
   decodeArchiveSubmissionFromTx,
   decodeArchiveSubmissionFromTxDetailed,
   matchesArchiveCommitments,
+  probeTraceCapability,
   rebuildSubmitterView,
   type ArchiveSubmissionExpected,
+  type TraceProbeState,
 } from '../../../src/services/ValidatorService/index'
 
 const ARCHIVE_SUBMIT_IFACE = new Interface([
@@ -471,5 +473,141 @@ describe('WRP-01: decodeArchiveSubmissionFromTx 3-tier fallback & commitment ver
       assert.deepEqual(firstRes.submission.r, r)
       assert.deepEqual(secondRes.submission.r, secondR)
     }
+  })
+
+  it('13. decodes non-canonical ABI offsets (r placed before packedActions) embedded in a wrapper', async () => {
+    const padWord = (n: bigint | number) => BigInt(n).toString(16).padStart(64, '0')
+    const strip0x = (h: string) => (h.startsWith('0x') ? h.slice(2) : h)
+
+    const selector = strip0x(ARCHIVE_SUBMIT_IFACE.getFunction('submitReplication')!.selector)
+    // Head is 7 words = 224 bytes (0xe0).
+    // Place `r` FIRST at offset 224 (0xe0): length word (32B) + 32 * 32B = 1056B.
+    // Place `packedActions` AFTER `r` at offset 224 + 1056 = 1280 (0x500).
+    const rOffset = 7 * 32 // 224
+    const rTail = padWord(r.length) + r.map(strip0x).join('')
+    const rTailBytes = rTail.length / 2
+    const packedOffset = rOffset + rTailBytes
+    const packedRaw = strip0x(packedActions)
+    const packedByteLen = packedRaw.length / 2
+    const packedPad = (32 - (packedByteLen % 32)) % 32
+    const packedTail = padWord(packedByteLen) + packedRaw + '00'.repeat(packedPad)
+
+    const nonCanonicalCalldata =
+      '0x' +
+      selector +
+      padWord(1) + // networkId
+      padWord(1) + // startCheckpointId
+      padWord(1) + // endCheckpointId
+      padWord(packedOffset) + // packedActions offset (AFTER r!)
+      padWord(rOffset) + // r offset (BEFORE packedActions!)
+      strip0x(fraudulentRoot) + // merkleRoot
+      strip0x(entryHash) + // entryHash
+      rTail +
+      packedTail
+
+    const outerData = '0x12345678' + strip0x(nonCanonicalCalldata)
+    const fullExpected: ArchiveSubmissionExpected = {
+      ...expected,
+      networkId: 1,
+      startCheckpointId: 1,
+      endCheckpointId: 1,
+      merkleRoot: fraudulentRoot,
+    }
+
+    const decoded = await decodeArchiveSubmissionFromTx(
+      { getTransaction: async () => ({ data: outerData }) },
+      '0xnon-canonical',
+      fullExpected,
+      archiveAddr,
+    )
+    assert.ok(decoded, 'Tier 2 must decode non-canonical ABI layout where r precedes packedActions')
+    assert.equal(decoded.packedActions, packedActions)
+    assert.deepEqual(decoded.r, r)
+    assert.equal(decoded.entryHash, entryHash)
+  })
+
+  it('14. probeTraceCapability handles tx-not-found (supported), -32601 (unsupported + 4h re-warn), and timeout (transient retry)', async () => {
+    // 1. tx not found -> supported
+    const s1: TraceProbeState = { status: 'unknown', lastWarnedAt: 0 }
+    let calls1 = 0
+    const p1 = {
+      send: async () => {
+        calls1++
+        throw new Error('transaction 0x00... not found')
+      },
+    }
+    assert.equal(await probeTraceCapability(p1, s1, 1000, () => assert.fail('must not warn')), 'supported')
+    assert.equal(await probeTraceCapability(p1, s1, 2000, () => assert.fail('must not warn')), 'supported')
+    assert.equal(calls1, 1, 'once supported, probe must not run again')
+
+    // 2. -32601 -> unsupported + warn immediately, suppress within 4h, re-warn at 4h
+    const s2: TraceProbeState = { status: 'unknown', lastWarnedAt: 0 }
+    const warnings: string[] = []
+    const p2 = {
+      send: async () => {
+        const err: any = new Error('method not found')
+        err.code = -32601
+        throw err
+      },
+    }
+    assert.equal(await probeTraceCapability(p2, s2, 10_000, (m) => warnings.push(m)), 'unsupported')
+    assert.equal(warnings.length, 1)
+    assert.equal(await probeTraceCapability(p2, s2, 10_000 + 60_000, (m) => warnings.push(m)), 'unsupported')
+    assert.equal(warnings.length, 1, 'must not re-warn within 4h')
+    assert.equal(await probeTraceCapability(p2, s2, 10_000 + 4 * 60 * 60 * 1000, (m) => warnings.push(m)), 'unsupported')
+    assert.equal(warnings.length, 2, 'must re-warn after 4h')
+
+    // 3. timeout -> transient (remains unknown, no warning, retried next cycle)
+    const s3: TraceProbeState = { status: 'unknown', lastWarnedAt: 0 }
+    let calls3 = 0
+    const p3 = {
+      send: async () => {
+        calls3++
+        throw new Error('ETIMEDOUT')
+      },
+    }
+    assert.equal(await probeTraceCapability(p3, s3, 1000, () => assert.fail('must not warn on transient')), 'transient')
+    assert.equal(s3.status, 'unknown')
+    assert.equal(await probeTraceCapability(p3, s3, 2000, () => assert.fail('must not warn on transient')), 'transient')
+    assert.equal(calls3, 2, 'transient error must retry on next cycle')
+  })
+
+  it('15. backs off failedArchiveDecodeCache TTL from 5m -> 15m -> 60m', async () => {
+    let traceCalls = 0
+    const attackData = WRAPPER_IFACE.encodeFunctionData('attack', [])
+    const provider = {
+      getTransaction: async () => ({ data: attackData }),
+      send: async () => {
+        traceCalls++
+        const err: any = new Error('method not found')
+        err.code = -32601
+        throw err
+      },
+    }
+
+    const t0 = 1_000_000
+    // 1st failure -> 5m TTL
+    await decodeArchiveSubmissionFromTxDetailed(provider, '0xbackoff', expected, archiveAddr, t0)
+    assert.equal(traceCalls, 1)
+    // Still cached at +4m59s
+    await decodeArchiveSubmissionFromTxDetailed(provider, '0xbackoff', expected, archiveAddr, t0 + 5 * 60_000 - 1)
+    assert.equal(traceCalls, 1)
+    // Expired at +5m -> 2nd failure -> 15m TTL
+    const t1 = t0 + 5 * 60_000
+    await decodeArchiveSubmissionFromTxDetailed(provider, '0xbackoff', expected, archiveAddr, t1)
+    assert.equal(traceCalls, 2)
+    // Still cached at +14m59s
+    await decodeArchiveSubmissionFromTxDetailed(provider, '0xbackoff', expected, archiveAddr, t1 + 15 * 60_000 - 1)
+    assert.equal(traceCalls, 2)
+    // Expired at +15m -> 3rd failure -> 60m TTL
+    const t2 = t1 + 15 * 60_000
+    await decodeArchiveSubmissionFromTxDetailed(provider, '0xbackoff', expected, archiveAddr, t2)
+    assert.equal(traceCalls, 3)
+    // Still cached at +59m59s
+    await decodeArchiveSubmissionFromTxDetailed(provider, '0xbackoff', expected, archiveAddr, t2 + 60 * 60_000 - 1)
+    assert.equal(traceCalls, 3)
+    // Expired at +60m -> 4th failure
+    await decodeArchiveSubmissionFromTxDetailed(provider, '0xbackoff', expected, archiveAddr, t2 + 60 * 60_000)
+    assert.equal(traceCalls, 4)
   })
 })
