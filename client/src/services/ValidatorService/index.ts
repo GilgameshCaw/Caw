@@ -5402,6 +5402,7 @@ console.log("succeededKeys", succeededKeys)
      * Logs warnings on mismatch (actual challenge submission is a follow-up).
      */
     let lastMonitorTransientDecodeError: string | null = null
+    let traceCapabilityProbed = false
     async function monitorOptimisticSubmissions() {
       lastMonitorTransientDecodeError = null
       try {
@@ -5413,6 +5414,23 @@ console.log("succeededKeys", succeededKeys)
         // submitter's submissions are not skipped as "our own" — the monitor
         // wants to challenge them during the slash test.
         const { archiveRead: archive, l2bProvider: provider, l2bMonitor: w } = await getL2bContracts()
+
+        // One-time startup probe: warn operator immediately if the L2b RPC
+        // disables debug_traceTransaction (callTracer), since 4-byte wrappers
+        // require Tier 3 tracing.
+        if (!traceCapabilityProbed && provider && typeof (provider as any).send === 'function') {
+          traceCapabilityProbed = true
+          try {
+            await (provider as any).send('debug_traceTransaction', ['0x' + '00'.repeat(32), { tracer: 'callTracer' }])
+          } catch (probeErr: any) {
+            if (isUnsupportedTraceError(probeErr)) {
+              console.error(
+                `[Monitor] WARNING: L2b RPC does not support debug_traceTransaction (callTracer) (${probeErr?.shortMessage || probeErr?.message || String(probeErr)}). ` +
+                `4-byte wrapper contracts calling submitReplication cannot be traced on this RPC.`
+              )
+            }
+          }
+        }
 
         const latestBlock = await provider!.getBlockNumber()
         // Look back ~3 days of blocks
@@ -6151,34 +6169,100 @@ const ARCHIVE_SUBMIT_IFACE = new Interface([
 const SUBMIT_REPLICATION_SELECTOR_HEX = ARCHIVE_SUBMIT_IFACE.getFunction('submitReplication')!.selector.slice(2).toLowerCase()
 const ARCHIVE_DECODE_CACHE_MAX = 1000
 const ARCHIVE_DECODE_NEGATIVE_TTL_MS = 5 * 60 * 1000
-const UNSUPPORTED_TRACE_RE = /method not found|unsupported|not available|does not exist/i
+const MAX_TRANSIENT_TRACE_FAILURES = 3
+const UNSUPPORTED_TRACE_RE = /method not found|unsupported|not available|does not exist|not enabled|forbidden|plan|disabled|too large|response size|exceeds/i
+const TRANSIENT_TRACE_RE = /timeout|timed out|etimedout|econnreset|econnrefused|enotfound|eai_again|epipe|socket hang up|network error|rate limit|too many requests|429|500|502|503|504/i
 
-type ArchiveDecodeCacheEntry = {
-  result: ArchiveDecodeResult
-  expiresAt: number // Infinity for 'decoded'
-}
-
-const archiveDecodeCache = new Map<string, ArchiveDecodeCacheEntry>()
+const decodedArchiveCache = new Map<string, DecodedArchiveSubmission>()
+const failedArchiveDecodeCache = new Map<string, { result: ArchiveDecodeResult; expiresAt: number }>()
+const transientTraceFailureCounts = new Map<string, number>()
 
 export function clearArchiveDecodeCache(): void {
-  archiveDecodeCache.clear()
+  decodedArchiveCache.clear()
+  failedArchiveDecodeCache.clear()
+  transientTraceFailureCounts.clear()
 }
 
-function setArchiveDecodeCache(key: string, result: ArchiveDecodeResult, nowMs: number): void {
-  if (result.status === 'transient_error') return
-  if (archiveDecodeCache.size >= ARCHIVE_DECODE_CACHE_MAX && !archiveDecodeCache.has(key)) {
-    const oldestKey = archiveDecodeCache.keys().next().value as string | undefined
-    if (oldestKey !== undefined) archiveDecodeCache.delete(oldestKey)
+function makeArchiveDecodeCacheKey(txHash: string, expected?: ArchiveSubmissionExpected): string {
+  return [
+    txHash.toLowerCase(),
+    expected?.packedHash?.toLowerCase() ?? '',
+    expected?.rHash?.toLowerCase() ?? '',
+    expected?.entryHash?.toLowerCase() ?? '',
+  ].join(':')
+}
+
+function setDecodedArchiveCache(key: string, submission: DecodedArchiveSubmission): void {
+  if (decodedArchiveCache.size >= ARCHIVE_DECODE_CACHE_MAX && !decodedArchiveCache.has(key)) {
+    const oldestKey = decodedArchiveCache.keys().next().value as string | undefined
+    if (oldestKey !== undefined) decodedArchiveCache.delete(oldestKey)
   }
-  const expiresAt = result.status === 'decoded' ? Number.POSITIVE_INFINITY : nowMs + ARCHIVE_DECODE_NEGATIVE_TTL_MS
-  archiveDecodeCache.set(key, { result, expiresAt })
+  decodedArchiveCache.set(key, submission)
+  failedArchiveDecodeCache.delete(key)
+  transientTraceFailureCounts.delete(key)
+}
+
+function setFailedArchiveDecodeCache(key: string, result: ArchiveDecodeResult, nowMs: number): void {
+  if (result.status === 'decoded' || result.status === 'transient_error') return
+  if (failedArchiveDecodeCache.size >= ARCHIVE_DECODE_CACHE_MAX && !failedArchiveDecodeCache.has(key)) {
+    const oldestKey = failedArchiveDecodeCache.keys().next().value as string | undefined
+    if (oldestKey !== undefined) failedArchiveDecodeCache.delete(oldestKey)
+  }
+  failedArchiveDecodeCache.set(key, { result, expiresAt: nowMs + ARCHIVE_DECODE_NEGATIVE_TTL_MS })
 }
 
 function isUnsupportedTraceError(err: any): boolean {
   const code = err?.code ?? err?.error?.code
-  if (code === -32601 || code === '-32601') return true
+  if (code === -32601 || code === '-32601' || code === -32600 || code === '-32600') return true
+  const httpStatus = err?.status ?? err?.statusCode ?? err?.info?.responseStatus
+  const statusNum = typeof httpStatus === 'number' ? httpStatus : Number(String(httpStatus ?? '').match(/\b(400|401|403)\b/)?.[1])
+  if (statusNum === 400 || statusNum === 401 || statusNum === 403) return true
   const msg = String(err?.message ?? err?.shortMessage ?? err ?? '')
   return UNSUPPORTED_TRACE_RE.test(msg)
+}
+
+function isTransientTraceError(err: any): boolean {
+  if (isUnsupportedTraceError(err)) return false
+  const httpStatus = err?.status ?? err?.statusCode ?? err?.info?.responseStatus
+  const statusNum = typeof httpStatus === 'number' ? httpStatus : Number(String(httpStatus ?? '').match(/\b(429|5\d\d)\b/)?.[1])
+  if (statusNum === 429 || (statusNum >= 500 && statusNum < 600)) return true
+  const code = String(err?.code ?? '').toUpperCase()
+  if (['ETIMEDOUT', 'ECONNRESET', 'ECONNREFUSED', 'ENOTFOUND', 'EAI_AGAIN', 'EPIPE', 'TIMEOUT', 'NETWORK_ERROR'].includes(code)) {
+    return true
+  }
+  const msg = String(err?.message ?? err?.shortMessage ?? err ?? '')
+  return TRANSIENT_TRACE_RE.test(msg)
+}
+
+/**
+ * Zero-copy static ABI header pre-check before calling parseTransaction():
+ * submitReplication(uint32 networkId, uint256 startCheckpointId, uint256 endCheckpointId,
+ *                   bytes packedActions, bytes32[] r, bytes32 merkleRoot, bytes32 entryHash)
+ * Head layout: 4-byte selector (8 hex) + 7 static 32-byte words (448 hex) = 456 hex chars.
+ */
+function matchesStaticSubmitHeader(data: string, expected?: ArchiveSubmissionExpected): boolean {
+  if (!expected) return true
+  const hex = (data.startsWith('0x') ? data.slice(2) : data).toLowerCase()
+  if (hex.length < 456) return false
+  if (hex.slice(0, 8) !== SUBMIT_REPLICATION_SELECTOR_HEX) return false
+  try {
+    if (expected.networkId !== undefined) {
+      if (BigInt('0x' + hex.slice(8, 72)) !== BigInt(expected.networkId)) return false
+    }
+    if (expected.startCheckpointId !== undefined) {
+      if (BigInt('0x' + hex.slice(72, 136)) !== BigInt(expected.startCheckpointId)) return false
+    }
+    if (expected.endCheckpointId !== undefined) {
+      if (BigInt('0x' + hex.slice(136, 200)) !== BigInt(expected.endCheckpointId)) return false
+    }
+    if (expected.merkleRoot !== undefined) {
+      if ('0x' + hex.slice(328, 392) !== expected.merkleRoot.toLowerCase()) return false
+    }
+    if ('0x' + hex.slice(392, 456) !== expected.entryHash.toLowerCase()) return false
+    return true
+  } catch {
+    return false
+  }
 }
 
 /**
@@ -6210,28 +6294,11 @@ function tryParseSubmitReplication(
   data: string,
   expected?: ArchiveSubmissionExpected,
 ): DecodedArchiveSubmission | null {
+  // Zero-copy static ABI header pre-check BEFORE parseTransaction() / bytes copy / keccak256
+  if (!matchesStaticSubmitHeader(data, expected)) return null
   try {
     const parsed = ARCHIVE_SUBMIT_IFACE.parseTransaction({ data })
     if (!parsed || parsed.name !== 'submitReplication') return null
-
-    // Cheap header pre-filter BEFORE expensive keccak256 hashing
-    if (expected) {
-      if (expected.networkId !== undefined && Number(parsed.args.networkId) !== expected.networkId) {
-        return null
-      }
-      if (expected.startCheckpointId !== undefined && Number(parsed.args.startCheckpointId) !== expected.startCheckpointId) {
-        return null
-      }
-      if (expected.endCheckpointId !== undefined && Number(parsed.args.endCheckpointId) !== expected.endCheckpointId) {
-        return null
-      }
-      if (expected.merkleRoot !== undefined && String(parsed.args.merkleRoot).toLowerCase() !== expected.merkleRoot.toLowerCase()) {
-        return null
-      }
-      if (String(parsed.args.entryHash).toLowerCase() !== expected.entryHash.toLowerCase()) {
-        return null
-      }
-    }
 
     const candidate: DecodedArchiveSubmission = {
       packedActions: String(parsed.args.packedActions),
@@ -6271,29 +6338,38 @@ export async function decodeArchiveSubmissionFromTxDetailed(
   archiveAddress?: string,
   nowMs: number = Date.now(),
 ): Promise<ArchiveDecodeResult> {
-  const cacheKey = `${txHash}:${expected?.packedHash ?? ''}`
-  const cached = archiveDecodeCache.get(cacheKey)
-  if (cached && nowMs < cached.expiresAt) {
-    return cached.result
+  const cacheKey = makeArchiveDecodeCacheKey(txHash, expected)
+  const cachedDecoded = decodedArchiveCache.get(cacheKey)
+  if (cachedDecoded) {
+    return { status: 'decoded', submission: cachedDecoded }
+  }
+  const cachedFailure = failedArchiveDecodeCache.get(cacheKey)
+  if (cachedFailure && nowMs < cachedFailure.expiresAt) {
+    return cachedFailure.result
   }
 
   let tx: { data?: string } | null = null
   try {
     tx = await provider.getTransaction(txHash)
   } catch (err: any) {
-    return {
-      status: 'transient_error',
-      reason: `getTransaction failed: ${err?.shortMessage || err?.message || String(err)}`,
+    const reason = `getTransaction failed: ${err?.shortMessage || err?.message || String(err)}`
+    const count = (transientTraceFailureCounts.get(cacheKey) ?? 0) + 1
+    if (count > MAX_TRANSIENT_TRACE_FAILURES) {
+      transientTraceFailureCounts.delete(cacheKey)
+      const demoted: ArchiveDecodeResult = { status: 'unsupported_trace', reason: `demoted after ${MAX_TRANSIENT_TRACE_FAILURES} transient failures: ${reason}` }
+      setFailedArchiveDecodeCache(cacheKey, demoted, nowMs)
+      return demoted
     }
+    transientTraceFailureCounts.set(cacheKey, count)
+    return { status: 'transient_error', reason }
   }
 
   if (tx?.data && tx.data !== '0x') {
     // Tier 1: Direct top-level submitReplication call
     const direct = tryParseSubmitReplication(tx.data, expected)
     if (direct) {
-      const res: ArchiveDecodeResult = { status: 'decoded', submission: direct }
-      setArchiveDecodeCache(cacheKey, res, nowMs)
-      return res
+      setDecodedArchiveCache(cacheKey, direct)
+      return { status: 'decoded', submission: direct }
     }
 
     // Tier 2: Full byte-aligned selector scan across tx.data (naturally bounded
@@ -6307,9 +6383,8 @@ export async function decodeArchiveSubmissionFromTxDetailed(
       if (idx % 2 !== 0) continue // require byte alignment
       const embedded = tryParseSubmitReplication('0x' + hex.slice(idx), expected)
       if (embedded) {
-        const res: ArchiveDecodeResult = { status: 'decoded', submission: embedded }
-        setArchiveDecodeCache(cacheKey, res, nowMs)
-        return res
+        setDecodedArchiveCache(cacheKey, embedded)
+        return { status: 'decoded', submission: embedded }
       }
     }
   }
@@ -6320,7 +6395,7 @@ export async function decodeArchiveSubmissionFromTxDetailed(
       status: 'unsupported_trace',
       reason: 'provider does not expose send() for debug_traceTransaction',
     }
-    setArchiveDecodeCache(cacheKey, res, nowMs)
+    setFailedArchiveDecodeCache(cacheKey, res, nowMs)
     return res
   }
 
@@ -6346,21 +6421,32 @@ export async function decodeArchiveSubmissionFromTxDetailed(
     }
     const traced = walk(trace)
     if (traced) {
-      const res: ArchiveDecodeResult = { status: 'decoded', submission: traced }
-      setArchiveDecodeCache(cacheKey, res, nowMs)
-      return res
+      setDecodedArchiveCache(cacheKey, traced)
+      return { status: 'decoded', submission: traced }
     }
     const notFound: ArchiveDecodeResult = { status: 'not_found' }
-    setArchiveDecodeCache(cacheKey, notFound, nowMs)
+    setFailedArchiveDecodeCache(cacheKey, notFound, nowMs)
     return notFound
   } catch (err: any) {
     const reason = err?.shortMessage || err?.message || String(err)
-    if (isUnsupportedTraceError(err)) {
-      const res: ArchiveDecodeResult = { status: 'unsupported_trace', reason }
-      setArchiveDecodeCache(cacheKey, res, nowMs)
-      return res
+    if (isTransientTraceError(err)) {
+      const count = (transientTraceFailureCounts.get(cacheKey) ?? 0) + 1
+      if (count > MAX_TRANSIENT_TRACE_FAILURES) {
+        transientTraceFailureCounts.delete(cacheKey)
+        const demoted: ArchiveDecodeResult = {
+          status: 'unsupported_trace',
+          reason: `demoted after ${MAX_TRANSIENT_TRACE_FAILURES} transient trace failures: ${reason}`,
+        }
+        setFailedArchiveDecodeCache(cacheKey, demoted, nowMs)
+        return demoted
+      }
+      transientTraceFailureCounts.set(cacheKey, count)
+      return { status: 'transient_error', reason }
     }
-    return { status: 'transient_error', reason }
+    // Unsupported or unknown trace errors fail safe to unsupported_trace (no restart loop)
+    const res: ArchiveDecodeResult = { status: 'unsupported_trace', reason }
+    setFailedArchiveDecodeCache(cacheKey, res, nowMs)
+    return res
   }
 }
 

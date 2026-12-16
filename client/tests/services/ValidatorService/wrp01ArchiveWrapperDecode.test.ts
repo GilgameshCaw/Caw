@@ -371,4 +371,105 @@ describe('WRP-01: decodeArchiveSubmissionFromTx 3-tier fallback & commitment ver
     assert.equal(u3.status, 'unsupported_trace')
     assert.equal(traceCalls, 2, 'unsupported_trace must be cached within 5m TTL and retried after expiry')
   })
+
+  it('10. Tier 2 skips 65 header-identical decoys (only packedActions differs) and decodes the real submitReplication', async () => {
+    const fakePacked = '0x' + 'ff'.repeat(2 + 32 * 25)
+    const headerCloneDecoy = ARCHIVE_SUBMIT_IFACE.encodeFunctionData('submitReplication', [
+      1,
+      1n,
+      1n,
+      fakePacked,
+      r,
+      fraudulentRoot,
+      entryHash,
+    ])
+    const sixtyFiveClones = Array.from({ length: 65 }, () => headerCloneDecoy.slice(2)).join('')
+    const outerData = '0x12345678' + sixtyFiveClones + innerSubmitCalldata.slice(2)
+
+    const fullExpected: ArchiveSubmissionExpected = {
+      ...expected,
+      networkId: 1,
+      startCheckpointId: 1,
+      endCheckpointId: 1,
+      merkleRoot: fraudulentRoot,
+    }
+    const decoded = await decodeArchiveSubmissionFromTx(
+      { getTransaction: async () => ({ data: outerData }) },
+      '0xheader-clones-65',
+      fullExpected,
+      archiveAddr,
+    )
+    assert.ok(decoded, 'must continue past 65 header-identical decoys with mismatched packedHash')
+    assert.equal(decoded.packedActions, packedActions)
+    assert.deepEqual(decoded.r, r)
+    assert.equal(decoded.entryHash, entryHash)
+  })
+
+  it('11. demotes consecutive transient_error after 3 failures to unsupported_trace (stopping heartbeatDegraded escalation)', async () => {
+    const attackData = WRAPPER_IFACE.encodeFunctionData('attack', [])
+    const timeoutProvider = {
+      getTransaction: async () => ({ data: attackData }),
+      send: async () => {
+        throw new Error('ETIMEDOUT: upstream RPC timed out')
+      },
+    }
+
+    const r1 = await decodeArchiveSubmissionFromTxDetailed(timeoutProvider, '0xdemote', expected, archiveAddr, 1000)
+    const r2 = await decodeArchiveSubmissionFromTxDetailed(timeoutProvider, '0xdemote', expected, archiveAddr, 2000)
+    const r3 = await decodeArchiveSubmissionFromTxDetailed(timeoutProvider, '0xdemote', expected, archiveAddr, 3000)
+    const r4 = await decodeArchiveSubmissionFromTxDetailed(timeoutProvider, '0xdemote', expected, archiveAddr, 4000)
+
+    assert.equal(r1.status, 'transient_error')
+    assert.equal(r2.status, 'transient_error')
+    assert.equal(r3.status, 'transient_error')
+    assert.equal(r4.status, 'unsupported_trace', '4th consecutive transient failure must demote to unsupported_trace')
+  })
+
+  it('12. classifies HTTP 403, -32600, and unknown trace errors as unsupported_trace and isolates cache keys per (txHash, packedHash, rHash, entryHash)', async () => {
+    const attackData = WRAPPER_IFACE.encodeFunctionData('attack', [])
+    const errors: any[] = [
+      Object.assign(new Error('Forbidden'), { status: 403 }),
+      Object.assign(new Error('Invalid Request'), { code: -32600 }),
+      new Error('some completely unknown provider error'),
+    ]
+
+    for (let i = 0; i < errors.length; i++) {
+      const res = await decodeArchiveSubmissionFromTxDetailed(
+        {
+          getTransaction: async () => ({ data: attackData }),
+          send: async () => {
+            throw errors[i]
+          },
+        },
+        `0xerr-class-${i}`,
+        expected,
+        archiveAddr,
+      )
+      assert.equal(res.status, 'unsupported_trace')
+    }
+
+    // Same txHash with two distinct ActionsArchived commitments must not collide in cache
+    const secondR = Array.from({ length: 32 }, (_, i) => keccak256(toUtf8Bytes(`r2-${i}`)))
+    const secondExpected = makeExpected(packedActions, secondR, entryHash)
+    const secondCalldata = ARCHIVE_SUBMIT_IFACE.encodeFunctionData('submitReplication', [
+      1,
+      1n,
+      1n,
+      packedActions,
+      secondR,
+      fraudulentRoot,
+      entryHash,
+    ])
+    const multiData = '0x12345678' + innerSubmitCalldata.slice(2) + secondCalldata.slice(2)
+    const multiProvider = { getTransaction: async () => ({ data: multiData }) }
+
+    const firstRes = await decodeArchiveSubmissionFromTxDetailed(multiProvider, '0xmulti-tx', expected, archiveAddr)
+    const secondRes = await decodeArchiveSubmissionFromTxDetailed(multiProvider, '0xmulti-tx', secondExpected, archiveAddr)
+    assert.equal(firstRes.status, 'decoded')
+    assert.equal(secondRes.status, 'decoded')
+    if (firstRes.status === 'decoded' && secondRes.status === 'decoded') {
+      assert.deepEqual(firstRes.submission.r, r)
+      assert.deepEqual(secondRes.submission.r, secondR)
+    }
+  })
 })
