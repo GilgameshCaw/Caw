@@ -319,6 +319,48 @@ function requireUniswapRouter(chainKey) {
   return v;
 }
 
+// Canonical Ethereum mainnet Uniswap V2 CAW/WETH pair.
+// Used by CawL1PriceReader, deploy-time bootstrap ratio, Phase 8 @cawai seed,
+// and frontend CAW_PAIR_ADDRESS.
+const MAINNET_CAW_WETH_PAIR = '0x48D20b3e529fB3DD7D91293f80638dF582AB2Daa';
+
+/**
+ * Resolve the CAW/WETH Uniswap V2 pair address for the current deploy env.
+ *
+ * - If CAW_WETH_PAIR is explicitly set in the environment, it must be a valid
+ *   non-zero EVM address (otherwise throw FatalDeployError rather than
+ *   silently baking address(0) into immutable CawProfile.priceReader).
+ * - If unset on mainnet, fall back to the canonical mainnet pair so
+ *   CawL1PriceReader is never silently skipped on mainnet.
+ * - If unset on dev/testnet, return state.external.cawWethPair (if valid) or
+ *   null (preserving the no-oracle testnet/dev deploy mode).
+ */
+function resolveCawWethPair(state, env) {
+  const raw = process.env.CAW_WETH_PAIR;
+  if (raw !== undefined && String(raw).trim() !== '') {
+    const trimmed = String(raw).trim();
+    if (!ethers.isAddress(trimmed) || trimmed.toLowerCase() === ethers.ZeroAddress.toLowerCase()) {
+      throw new FatalDeployError(
+        `Invalid CAW_WETH_PAIR="${raw}": must be a valid non-zero EVM address.`
+      );
+    }
+    if (env === 'mainnet' && trimmed.toLowerCase() !== MAINNET_CAW_WETH_PAIR.toLowerCase()) {
+      console.warn(
+        `   WARNING: CAW_WETH_PAIR="${trimmed}" overrides canonical mainnet pair ${MAINNET_CAW_WETH_PAIR}.`
+      );
+    }
+    return trimmed;
+  }
+  if (env === 'mainnet') {
+    return MAINNET_CAW_WETH_PAIR;
+  }
+  const ext = state?.external?.cawWethPair;
+  if (ext && ethers.isAddress(ext) && ext.toLowerCase() !== ethers.ZeroAddress.toLowerCase()) {
+    return ext;
+  }
+  return null;
+}
+
 // Pre-existing contracts (don't redeploy these)
 const EXISTING_CONTRACTS = {
   testnet: {
@@ -416,13 +458,12 @@ const CONTRACTS = {
     // and CawProfile accepts address(0) for priceReader (no oracle).
     constructorArgs: (state, _chain, env) => {
       const cawToken = state.addresses.MintableCaw;
-      const pairAddr = process.env.CAW_WETH_PAIR || ethers.ZeroAddress;
+      const pairAddr = resolveCawWethPair(state, env) || ethers.ZeroAddress;
       return [pairAddr, cawToken];
     },
-    // Only deploy if CAW_WETH_PAIR is configured. Without a pair address
-    // the price oracle has nothing to read, and the contract reverts at
-    // construction time (token0()/token1() on address(0)).
-    condition: () => !!process.env.CAW_WETH_PAIR,
+    // Deploy whenever a CAW/WETH pair resolves (always true on mainnet via
+    // MAINNET_CAW_WETH_PAIR fallback; optional on dev/testnet).
+    condition: (state, _deployer, env) => !!resolveCawWethPair(state, env),
   },
   CawProfile: {
     chain: 'L1',
@@ -453,27 +494,39 @@ const CONTRACTS = {
     // future address as the `_minter` immutable. Replaces the old
     // post-deploy setMinter() linking step.
     predictedSiblingKey: 'CawProfileMinter',
-    constructorArgs: (state, chain) => [
-      state.addresses.MintableCaw,
-      state.addresses.CawProfileURI,
-      state.addresses.CawBuyAndBurn,
-      state.addresses.CawNetworkManager,
-      CHAINS[chain].lzEndpoint,
-      CHAINS[chain].lzEid,
-      state.addresses.CawL1PriceReader || ethers.ZeroAddress,
-      // _cawProfileLedger: the BYPASS-LZ local mirror. NOT a cross-chain peer.
-      // Used by every synchronous mainnet-direct call (lzDestId == mainnetLzId).
-      // Cross-chain L2s (Base, Arbitrum, etc.) are registered later via
-      // PathwayExpander.addPeer on their own eids.
-      state.addresses.CawProfileLedger_L1 || ethers.ZeroAddress,
-      // _pathwayExpander: constructor transfers OApp ownership to it so the
-      // deployer EOA never holds owner authority on CawProfile.
-      state.addresses.PathwayExpander_L1 || ethers.ZeroAddress,
-      // _minter: predicted at CawProfile's nonce+1. CawProfileMinter MUST
-      // deploy immediately after CawProfile on L1 or the address mismatches
-      // and the system bricks at first mint.
-      state.predictedAddresses?.CawProfileMinter || ethers.ZeroAddress,
-    ],
+    constructorArgs: (state, chain, env) => {
+      const priceReader = state.addresses.CawL1PriceReader;
+      if (
+        env === 'mainnet' &&
+        (!priceReader || priceReader.toLowerCase() === ethers.ZeroAddress.toLowerCase())
+      ) {
+        throw new FatalDeployError(
+          'MAINNET ORACLE MISSING: CawL1PriceReader must be deployed before CawProfile on mainnet ' +
+          '(CawProfile.priceReader is immutable and cannot be set post-deploy).'
+        );
+      }
+      return [
+        state.addresses.MintableCaw,
+        state.addresses.CawProfileURI,
+        state.addresses.CawBuyAndBurn,
+        state.addresses.CawNetworkManager,
+        CHAINS[chain].lzEndpoint,
+        CHAINS[chain].lzEid,
+        priceReader || ethers.ZeroAddress,
+        // _cawProfileLedger: the BYPASS-LZ local mirror. NOT a cross-chain peer.
+        // Used by every synchronous mainnet-direct call (lzDestId == mainnetLzId).
+        // Cross-chain L2s (Base, Arbitrum, etc.) are registered later via
+        // PathwayExpander.addPeer on their own eids.
+        state.addresses.CawProfileLedger_L1 || ethers.ZeroAddress,
+        // _pathwayExpander: constructor transfers OApp ownership to it so the
+        // deployer EOA never holds owner authority on CawProfile.
+        state.addresses.PathwayExpander_L1 || ethers.ZeroAddress,
+        // _minter: predicted at CawProfile's nonce+1. CawProfileMinter MUST
+        // deploy immediately after CawProfile on L1 or the address mismatches
+        // and the system bricks at first mint.
+        state.predictedAddresses?.CawProfileMinter || ethers.ZeroAddress,
+      ];
+    },
   },
   // SessionMessageParser is a separately-deployed library whose `external pure`
   // functions are link-substituted into CawProfileLedger bytecode at deploy time.
@@ -571,8 +624,9 @@ const CONTRACTS = {
   CawProfileQuoter: {
     chain: 'L1',
     phase: 2,
-    // See CawProfileMinter comment above — same ordering constraint applies.
-    dependencies: ['CawProfile', 'CawActionsERC1271_L1'],
+    // Depend on CawProfileMinter explicitly so topological ordering alone
+    // guarantees CawProfileMinter lands immediately after CawProfile (nonce+1).
+    dependencies: ['CawProfile', 'CawProfileMinter', 'CawActionsERC1271_L1'],
     constructorArgs: (state) => [state.addresses.CawProfile],
   },
   CawProfileLens: {
@@ -604,8 +658,9 @@ const CONTRACTS = {
   CawProfileMarketplace: {
     chain: 'L1',
     phase: 2,
-    // See CawProfileMinter comment above — same ordering constraint applies.
-    dependencies: ['CawProfile', 'CawActionsERC1271_L1'],
+    // Depend on CawProfileMinter explicitly so topological ordering alone
+    // guarantees CawProfileMinter lands immediately after CawProfile (nonce+1).
+    dependencies: ['CawProfile', 'CawProfileMinter', 'CawActionsERC1271_L1'],
     constructorArgs: (state, chainKey, env) => {
       const erc20Tokens = (MARKETPLACE_PAYMENT_TOKENS[env] || []).slice();
       // CAW (per env) — added on top of the static list. Skip if not deployed.
@@ -1513,6 +1568,70 @@ for (const consumerKey of ['CawNetworkManager', 'CawBuyAndBurn']) {
   });
 }
 
+// Phase 7 read-back assert (DEP-01): on mainnet (or whenever CawL1PriceReader
+// was deployed), verify CawProfile.priceReader() is non-zero and matches
+// state.addresses.CawL1PriceReader. priceReader is immutable on CawProfile.
+LINKING_STEPS.push({
+  name: 'Assert CawProfile.priceReader == CawL1PriceReader (oracle read-back)',
+  chain: 'L1',
+  phase: 7,
+  condition: (state, _deployer, env) =>
+    !!state.addresses.CawProfile && (env === 'mainnet' || !!state.addresses.CawL1PriceReader),
+  custom: async (state, deployer, chainConfig) => {
+    const profile = deployer.getContract('CawProfile');
+    if (!profile) {
+      throw new FatalDeployError(
+        'CawProfile handle missing — cannot verify priceReader wiring.'
+      );
+    }
+    const env = chainConfig?.env ?? deployer.env;
+    const expectedRaw = state.addresses.CawL1PriceReader;
+    if (!expectedRaw || expectedRaw.toLowerCase() === ethers.ZeroAddress.toLowerCase()) {
+      throw new FatalDeployError(
+        `MAINNET ORACLE MISSING: CawL1PriceReader is not deployed (env=${env}). ` +
+        `CawProfile.priceReader is immutable and cannot be set post-deploy.`
+      );
+    }
+    const expected = expectedRaw.toLowerCase();
+    const actual = (await profile.priceReader()).toLowerCase();
+    if (actual === ethers.ZeroAddress.toLowerCase() || actual !== expected) {
+      throw new FatalDeployError(
+        `PRICE READER MISMATCH: CawProfile.priceReader()=${actual} ` +
+        `but CawL1PriceReader deployed at ${expectedRaw} (expected ${expected}). ` +
+        `priceReader is immutable on CawProfile — ABORT and redeploy.`
+      );
+    }
+    console.log(`   Assertion passed: CawProfile.priceReader()==CawL1PriceReader (${expected})`);
+  },
+});
+
+// Phase 7 read-back assert (DEP-02): verify CawProfile.minter() matches the
+// actually deployed CawProfileMinter (predicted at CawProfile's nonce+1).
+LINKING_STEPS.push({
+  name: 'Assert CawProfile.minter == CawProfileMinter (nonce+1 prediction read-back)',
+  chain: 'L1',
+  phase: 7,
+  condition: (state) => !!state.addresses.CawProfile && !!state.addresses.CawProfileMinter,
+  custom: async (state, deployer) => {
+    const profile = deployer.getContract('CawProfile');
+    if (!profile) {
+      throw new FatalDeployError(
+        'CawProfile handle missing — cannot verify minter wiring.'
+      );
+    }
+    const expected = state.addresses.CawProfileMinter.toLowerCase();
+    const actual = (await profile.minter()).toLowerCase();
+    if (actual !== expected) {
+      throw new FatalDeployError(
+        `NONCE PREDICTION MISMATCH: CawProfile.minter()=${actual} ` +
+        `but CawProfileMinter deployed at ${state.addresses.CawProfileMinter} (expected ${expected}). ` +
+        `minter is immutable on CawProfile — ABORT and redeploy.`
+      );
+    }
+    console.log(`   Assertion passed: CawProfile.minter()==CawProfileMinter (${expected})`);
+  },
+});
+
 // =============================================================================
 // Phase 7.9 — sponsor CAW approval for the Minter.
 // =============================================================================
@@ -1590,7 +1709,11 @@ LINKING_STEPS.push({
   // Gate: requires a live CAW/WETH Uniswap pool (same env var the priceReader uses).
   // On testnet this is intentionally absent — the step is silently skipped until
   // mainnet when CAW_WETH_PAIR will be set.
-  condition: (state, _deployer, _env) => {
+  condition: (state, _deployer, env) => {
+    if (env === 'mainnet' && !process.env.CAW_WETH_PAIR) {
+      console.log('   [Phase 8] Skipping @cawai seed: CAW_WETH_PAIR is unset (CawL1PriceReader uses canonical mainnet pair)');
+      return false;
+    }
     return !!process.env.CAW_WETH_PAIR && !!state.addresses.CawProfileMinter;
   },
   custom: async (state, deployer, chainConfig) => {
@@ -1819,7 +1942,7 @@ class MultiChainDeployer {
    * to see a fresh ratio, not a stale 12h-old one.
    */
   async computeBootstrap() {
-    const pairAddr = process.env.CAW_WETH_PAIR;
+    const pairAddr = resolveCawWethPair(this.state, this.env);
     if (!pairAddr) {
       console.log('\n   CAW_WETH_PAIR unset → bootstrap disabled (warm-up uses baseline).');
       this.state.bootstrap = { ratio: '0', expiry: '0' };
@@ -2821,11 +2944,7 @@ async function writeAddressesForLocalInstall(deployer) {
   // estimation in the new-user mint flow. On mainnet this is canonical;
   // on testnet it's whatever pair setup-pool-sepolia.js created (recorded
   // in state.external.cawWethPair, or pass via CAW_WETH_PAIR env var).
-  const cawPairAddress = env === 'mainnet'
-    ? '0x48D20b3e529fB3DD7D91293f80638dF582AB2Daa'
-    : (deployer.state.external?.cawWethPair
-        || process.env.CAW_WETH_PAIR
-        || '0x0000000000000000000000000000000000000000');
+  const cawPairAddress = resolveCawWethPair(deployer.state, env) || ethers.ZeroAddress;
   const staticConsts = {
     WETH_ADDRESS: '0xc02aaa39b223fe8d0a0e5c4f27ead9083c756cc2',
     USDC_ADDRESS: '0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48',
@@ -3092,7 +3211,17 @@ After deployment, ABIs are automatically regenerated for the frontend.
   }
 }
 
-main().catch(e => {
-  console.error('\nDeployment failed:', e);
-  process.exit(1);
-});
+if (require.main === module) {
+  main().catch(e => {
+    console.error('\nDeployment failed:', e);
+    process.exit(1);
+  });
+}
+
+module.exports = {
+  MAINNET_CAW_WETH_PAIR,
+  resolveCawWethPair,
+  CONTRACTS,
+  LINKING_STEPS,
+  FatalDeployError,
+};
