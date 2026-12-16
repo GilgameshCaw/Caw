@@ -4362,32 +4362,8 @@ console.log("succeededKeys", succeededKeys)
       'event ActionsArchived(uint256 indexed submissionId, uint32 indexed networkId, uint16 actionCount, bytes32 packedHash, bytes32 rHash, bytes32 entryHash)',
     ]
 
-    /**
-     * Pull packedActions + r[] + entryHash out of a CawActionsArchive tx that
-     * called submitReplication. Replaces the old "read from ActionsArchived
-     * event" path now that the event only carries commitments.
-     */
-    const archiveSubmitIface = new Interface([
-      'function submitReplication(uint32 networkId, uint256 startCheckpointId, uint256 endCheckpointId, bytes packedActions, bytes32[] r, bytes32 merkleRoot, bytes32 entryHash)',
-    ])
-    async function decodeArchiveSubmissionFromTx(
-      provider: { getTransaction: (h: string) => Promise<{ data?: string } | null> },
-      txHash: string
-    ): Promise<{ packedActions: string; r: string[]; entryHash: string } | null> {
-      const tx = await provider.getTransaction(txHash)
-      if (!tx?.data) return null
-      try {
-        const parsed = archiveSubmitIface.parseTransaction({ data: tx.data })
-        if (!parsed || parsed.name !== 'submitReplication') return null
-        return {
-          packedActions: parsed.args.packedActions as string,
-          r: parsed.args.r as string[],
-          entryHash: parsed.args.entryHash as string,
-        }
-      } catch {
-        return null
-      }
-    }
+    // decodeArchiveSubmissionFromTx is defined at module scope below so it can
+    // be unit-tested without triggering ValidatorService startup side effects.
 
     // Lazily initialized L2b provider + contracts (only when optimistic mode is enabled)
     let l2bProvider: JsonRpcProvider | null = null
@@ -5425,7 +5401,9 @@ console.log("succeededKeys", succeededKeys)
      * Checks that submitted checkpoint hashes match L2's on-chain hashes.
      * Logs warnings on mismatch (actual challenge submission is a follow-up).
      */
+    let lastMonitorDecodeFailureReason: string | null = null
     async function monitorOptimisticSubmissions() {
+      lastMonitorDecodeFailureReason = null
       try {
         // Same gate as the replication loop: without the archive RPC there
         // is nothing to monitor. Warned once at startup.
@@ -5537,9 +5515,28 @@ console.log("succeededKeys", succeededKeys)
             const archivedEv: any = archivedEvents[0]
             if (!archivedEv) throw new Error('ActionsArchived event missing')
             // The new event carries hashes only — fetch packedActions + r[] +
-            // entryHash from the originating tx's calldata.
-            const submitted = await decodeArchiveSubmissionFromTx(l2bProvider!, archivedEv.transactionHash)
-            if (!submitted) throw new Error('Could not decode submitReplication tx')
+            // entryHash from the originating tx's calldata (with embedded-calldata
+            // and callTracer fallbacks for wrapper-submitted replications).
+            const archivedExpected =
+              archivedEv?.args?.packedHash && archivedEv?.args?.rHash && archivedEv?.args?.entryHash
+                ? {
+                    packedHash: String(archivedEv.args.packedHash),
+                    rHash: String(archivedEv.args.rHash),
+                    entryHash: String(archivedEv.args.entryHash),
+                  }
+                : undefined
+            const submitted = await decodeArchiveSubmissionFromTx(
+              l2bProvider!,
+              archivedEv.transactionHash,
+              archivedExpected,
+              OPTIMISTIC_ARCHIVE_ADDRESS,
+            )
+            if (!submitted) {
+              const reason = `Submission ${submissionId} (tx ${archivedEv.transactionHash}) could not be decoded — verify L2b RPC supports debug_traceTransaction (callTracer)`
+              lastMonitorDecodeFailureReason = lastMonitorDecodeFailureReason ?? reason
+              console.error(`[Monitor] CRITICAL: ${reason}`)
+              throw new Error('Could not decode submitReplication tx')
+            }
             const rebuilt = rebuildSubmitterView(
               submitted,
               merkleRoot,
@@ -5813,8 +5810,26 @@ console.log("succeededKeys", succeededKeys)
                 )
                 const archivedEv: any = archivedEvents[0]
                 if (!archivedEv) throw new Error('ActionsArchived event missing')
-                const submitted = await decodeArchiveSubmissionFromTx(l2bProvider!, archivedEv.transactionHash)
-                if (!submitted) throw new Error('Could not decode submitReplication tx')
+                const archivedExpected =
+                  archivedEv?.args?.packedHash && archivedEv?.args?.rHash && archivedEv?.args?.entryHash
+                    ? {
+                        packedHash: String(archivedEv.args.packedHash),
+                        rHash: String(archivedEv.args.rHash),
+                        entryHash: String(archivedEv.args.entryHash),
+                      }
+                    : undefined
+                const submitted = await decodeArchiveSubmissionFromTx(
+                  l2bProvider!,
+                  archivedEv.transactionHash,
+                  archivedExpected,
+                  OPTIMISTIC_ARCHIVE_ADDRESS,
+                )
+                if (!submitted) {
+                  const reason = `Submission ${submissionId} (tx ${archivedEv.transactionHash}) could not be decoded for slashIncoherentRoot — verify L2b RPC supports debug_traceTransaction (callTracer)`
+                  lastMonitorDecodeFailureReason = lastMonitorDecodeFailureReason ?? reason
+                  console.error(`[Monitor] CRITICAL: ${reason}`)
+                  throw new Error('Could not decode submitReplication tx')
+                }
                 const submitterPackedHex = submitted.packedActions
                 const submitterR = submitted.r.map(x => String(x))
 
@@ -5979,7 +5994,11 @@ console.log("succeededKeys", succeededKeys)
       isMonitoring = true
       try {
         await monitorOptimisticSubmissions()
-        ctx.heartbeat('monitor')
+        if (lastMonitorDecodeFailureReason) {
+          ctx.heartbeatDegraded('monitor', lastMonitorDecodeFailureReason)
+        } else {
+          ctx.heartbeat('monitor')
+        }
       } catch (err) {
         console.error('[Monitor] Unhandled error:', err)
       } finally {
@@ -6088,6 +6107,171 @@ export function resolveReplicationChainMeta(replicationChain: string): {
     )
   }
   return { ...meta, lzEid }
+}
+
+export type ArchiveSubmissionExpected = {
+  packedHash: string
+  rHash: string
+  entryHash: string
+}
+
+export type DecodedArchiveSubmission = {
+  packedActions: string
+  r: string[]
+  entryHash: string
+}
+
+const ARCHIVE_SUBMIT_IFACE = new Interface([
+  'function submitReplication(uint32 networkId, uint256 startCheckpointId, uint256 endCheckpointId, bytes packedActions, bytes32[] r, bytes32 merkleRoot, bytes32 entryHash)',
+])
+const SUBMIT_REPLICATION_SELECTOR_HEX = ARCHIVE_SUBMIT_IFACE.getFunction('submitReplication')!.selector.slice(2).toLowerCase()
+const MAX_EMBEDDED_SUBMIT_CANDIDATES = 64
+const MAX_EMBEDDED_SELECTOR_SCANS = 4096
+
+/**
+ * Verify that a decoded submitReplication candidate matches the on-chain
+ * ActionsArchived event commitments (packedHash, rHash, entryHash).
+ */
+export function matchesArchiveCommitments(
+  candidate: DecodedArchiveSubmission,
+  expected?: ArchiveSubmissionExpected,
+): boolean {
+  if (!expected) return true
+  try {
+    if (keccak256(candidate.packedActions).toLowerCase() !== expected.packedHash.toLowerCase()) {
+      return false
+    }
+    if (keccak256(solidityPacked(['bytes32[]'], [candidate.r])).toLowerCase() !== expected.rHash.toLowerCase()) {
+      return false
+    }
+    if (candidate.entryHash.toLowerCase() !== expected.entryHash.toLowerCase()) {
+      return false
+    }
+    return true
+  } catch {
+    return false
+  }
+}
+
+function parseSubmitReplicationCandidate(data: string): DecodedArchiveSubmission | null {
+  try {
+    const parsed = ARCHIVE_SUBMIT_IFACE.parseTransaction({ data })
+    if (!parsed || parsed.name !== 'submitReplication') return null
+    return {
+      packedActions: String(parsed.args.packedActions),
+      r: Array.from(parsed.args.r as readonly unknown[]).map(x => String(x)),
+      entryHash: String(parsed.args.entryHash),
+    }
+  } catch {
+    return null
+  }
+}
+
+function tryParseSubmitReplication(
+  data: string,
+  expected?: ArchiveSubmissionExpected,
+): DecodedArchiveSubmission | null {
+  const candidate = parseSubmitReplicationCandidate(data)
+  if (!candidate) return null
+  return matchesArchiveCommitments(candidate, expected) ? candidate : null
+}
+
+/**
+ * Pull packedActions + r[] + entryHash out of a CawActionsArchive tx that
+ * called submitReplication, supporting:
+ *   1. Direct top-level tx.data calls
+ *   2. Wrapper/Multicall embedded calldata (byte-aligned selector scan;
+ *      only successfully ABI-parsed candidates count toward MAX_EMBEDDED_SUBMIT_CANDIDATES,
+ *      with MAX_EMBEDDED_SELECTOR_SCANS as a CPU guard)
+ *   3. debug_traceTransaction (callTracer) fallback for wrappers that construct
+ *      or forward submitReplication internally without embedding it in tx.data
+ *
+ * Operational requirement:
+ *   To reliably detect 4-byte-selector wrapper contracts that do not embed
+ *   submitReplication calldata in the outer tx.data, the Monitor's L2b RPC
+ *   (REPLICATION_RPC / archive HTTP RPC) MUST have `debug_traceTransaction`
+ *   with `callTracer` enabled. Many public RPC endpoints disable `debug_*`
+ *   methods; when unavailable, Tier 3 returns null and the Monitor logs a
+ *   CRITICAL error + marks the monitor heartbeat degraded for retry.
+ *
+ * When `expected` (from ActionsArchived) is supplied, every candidate must
+ * strictly match (packedHash, rHash, entryHash).
+ */
+export async function decodeArchiveSubmissionFromTx(
+  provider: {
+    getTransaction: (h: string) => Promise<{ data?: string } | null>
+    send?: (method: string, params: unknown[]) => Promise<unknown>
+  },
+  txHash: string,
+  expected?: ArchiveSubmissionExpected,
+  archiveAddress?: string,
+): Promise<DecodedArchiveSubmission | null> {
+  let tx: { data?: string } | null = null
+  try {
+    tx = await provider.getTransaction(txHash)
+  } catch {
+    tx = null
+  }
+
+  if (tx?.data && tx.data !== '0x') {
+    // Tier 1: Direct top-level submitReplication call
+    const direct = tryParseSubmitReplication(tx.data, expected)
+    if (direct) return direct
+
+    // Tier 2: Embedded submitReplication calldata inside a wrapper/Multicall tx.
+    // Decoy 4-byte selectors that fail ABI parsing do not consume the parsed-candidate cap;
+    // hitting either cap breaks out to Tier 3 (never early-returns null).
+    const hex = (tx.data.startsWith('0x') ? tx.data.slice(2) : tx.data).toLowerCase()
+    let searchFrom = 2 // skip offset 0 (already attempted in Tier 1)
+    let parsedCandidates = 0
+    let rawScans = 0
+    while (
+      parsedCandidates < MAX_EMBEDDED_SUBMIT_CANDIDATES &&
+      rawScans < MAX_EMBEDDED_SELECTOR_SCANS
+    ) {
+      const idx = hex.indexOf(SUBMIT_REPLICATION_SELECTOR_HEX, searchFrom)
+      if (idx === -1) break
+      searchFrom = idx + 2
+      if (idx % 2 !== 0) continue // require byte alignment
+      rawScans++
+      const candidate = parseSubmitReplicationCandidate('0x' + hex.slice(idx))
+      if (!candidate) continue
+      parsedCandidates++
+      if (matchesArchiveCommitments(candidate, expected)) return candidate
+    }
+  }
+
+  // Tier 3: debug_traceTransaction (callTracer) fallback
+  if (typeof provider.send === 'function') {
+    try {
+      const trace = await provider.send('debug_traceTransaction', [txHash, { tracer: 'callTracer' }])
+      const targetAddr = archiveAddress ? archiveAddress.toLowerCase() : null
+      const walk = (node: any): DecodedArchiveSubmission | null => {
+        if (!node || typeof node !== 'object') return null
+        // Skip reverted subcalls (and their children)
+        if (node.error) return null
+        const toMatches = !targetAddr || (typeof node.to === 'string' && node.to.toLowerCase() === targetAddr)
+        if (toMatches && typeof node.input === 'string' && node.input.length >= 10) {
+          const hit = tryParseSubmitReplication(node.input, expected)
+          if (hit) return hit
+        }
+        if (Array.isArray(node.calls)) {
+          for (const child of node.calls) {
+            const found = walk(child)
+            if (found) return found
+          }
+        }
+        return null
+      }
+      const traced = walk(trace)
+      if (traced) return traced
+    } catch {
+      // RPC does not support debug_traceTransaction or errored — fail gracefully
+      return null
+    }
+  }
+
+  return null
 }
 
 export function rebuildSubmitterView(
