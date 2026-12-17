@@ -36,6 +36,18 @@ import {
 import { getCawProfileLedger as _getCawProfileLedgerReal } from './cawProfileLedger'
 import { getCawActions as _getCawActionsReal } from './cawActionsContract'
 import { getNetworkId } from '../../utils/networkId'
+import {
+  PACKET_DELIVERED_TOPIC,
+  type LogLike,
+  type PendingDeposit,
+  type PendingDepositStore,
+  type Position,
+  dueBefore,
+  emptyStore,
+  isBefore,
+  markLanded,
+  pendingKey,
+} from './pendingDeposits'
 
 // Tests can override this to avoid real RPC calls.
 // eslint-disable-next-line prefer-const
@@ -738,6 +750,186 @@ export async function applyDepositToMemory(tokenId: number, amountWei: bigint, a
   const s = await ensureBooted()
   s.totalCaw += amountWei
   s.ownership.set(tokenId, afterOwnership)
+}
+
+// ---------------------------------------------------------------------------
+// Pending deposits: apply an L1 deposit where the chain applied it.
+//
+// CawProfileLedger adds a deposit to totalCaw / the token's balance only when
+// its LayerZero packet is executed on L2, minutes after the L1 `Deposited`
+// event DepositWatcher reads. Applying it at L1 time made every communal
+// action recorded in that window use a totalCaw the chain didn't have yet, so
+// the multiplier diverged and verifyMultiplier halted the ledger. Now
+// DepositWatcher queues the deposit with its packet id, and ActionProcessor
+// calls applyLandedDeposits() before each ActionsProcessed event so deposits
+// whose packet was delivered (L2 EndpointV2 `PacketDelivered`) before that
+// event are applied first, in chain order. See pendingDeposits.ts.
+// ---------------------------------------------------------------------------
+
+const pendingDepositsKey = () => `stake-ledger:${CAW_CLIENT_ID}:pending-deposits`
+// How far behind the action being recorded the first delivery scan starts, so
+// a deposit queued after its packet already landed is still found.
+const DELIVERY_SCAN_BACK = 3_000n
+const DELIVERY_SCAN_CHUNK = 2_000n
+
+interface PendingIO {
+  load(): Promise<PendingDepositStore>
+  save(store: PendingDepositStore): Promise<void>
+}
+
+const chainDataPendingIO: PendingIO = {
+  async load() {
+    const row = await prisma.chainData.findUnique({ where: { key: pendingDepositsKey() } })
+    const v = row?.value as unknown as PendingDepositStore | null | undefined
+    if (!v || !Array.isArray(v.deposits)) return emptyStore()
+    return { deposits: v.deposits, scanFrom: v.scanFrom ?? null }
+  },
+  async save(store) {
+    const key = pendingDepositsKey()
+    const value = store as unknown as object
+    await prisma.chainData.upsert({ where: { key }, update: { value }, create: { key, value } })
+  },
+}
+
+interface DeliverySource {
+  /** CawProfileLedger address, the receiver PacketDelivered must name. */
+  ledger: string
+  /** PacketDelivered logs of the L2 endpoint in [from, to]. */
+  getLogs(fromBlock: bigint, toBlock: bigint): Promise<LogLike[]>
+}
+
+let _deliverySource: DeliverySource | null = null
+async function getDeliverySource(): Promise<DeliverySource> {
+  if (_deliverySource) return _deliverySource
+  const ledger = _getCawProfileLedgerReal()
+  const endpoint: string = await (ledger as any).endpoint()
+  const provider = (ledger.runner as any)?.provider
+  if (!provider) throw new Error('[StakeLedger] no L2 provider for the delivery scan')
+  const ledgerAddress = String(await ledger.getAddress())
+  _deliverySource = {
+    ledger: ledgerAddress,
+    async getLogs(fromBlock, toBlock) {
+      const logs = await provider.getLogs({
+        address: endpoint,
+        topics: [PACKET_DELIVERED_TOPIC],
+        fromBlock: Number(fromBlock),
+        toBlock: Number(toBlock),
+      })
+      return logs as LogLike[]
+    },
+  }
+  return _deliverySource
+}
+
+/** Applies one landed deposit to DB + memory. Returns false if already recorded. */
+type DepositApplier = (d: PendingDeposit) => Promise<boolean>
+const defaultApplier: DepositApplier = async (d) => {
+  const result = await prisma.$transaction(async (tx) => recordDeposit(tx, {
+    tokenId: d.tokenId,
+    amountWei: BigInt(d.amountWei),
+    blockNumber: BigInt(d.blockNumber),
+    blockTimestamp: new Date(d.blockTimestamp),
+    txHash: d.txHash,
+    logIndex: d.logIndex,
+  }), { timeout: 15_000 })
+  if (!result) return false
+  await applyDepositToMemory(result.tokenId, result.amountWei, result.afterOwnership)
+  return true
+}
+
+let _pendingIO: PendingIO = chainDataPendingIO
+let _depositApplier: DepositApplier = defaultApplier
+
+// DepositWatcher and ActionProcessor run in the same process; serialise the
+// load-modify-save of the pending store between them.
+let _pendingLock: Promise<unknown> = Promise.resolve()
+function withPendingLock<T>(fn: () => Promise<T>): Promise<T> {
+  const run = _pendingLock.then(fn, fn)
+  _pendingLock = run.catch(() => {})
+  return run
+}
+
+/**
+ * Queue an L1 deposit until its LZ packet is executed on L2. Idempotent on
+ * the L1 (txHash, logIndex). Returns true if newly queued.
+ */
+export function queuePendingDeposit(d: Omit<PendingDeposit, 'landedBlock' | 'landedLogIndex'>): Promise<boolean> {
+  return withPendingLock(async () => {
+    const store = await _pendingIO.load()
+    const key = pendingKey(d)
+    if (store.deposits.some(x => pendingKey(x) === key)) return false
+    store.deposits.push({ ...d, landedBlock: null, landedLogIndex: null })
+    // Re-scan from behind the next action: this packet may already have landed.
+    store.scanFrom = null
+    await _pendingIO.save(store)
+    return true
+  })
+}
+
+/**
+ * Apply every queued deposit whose packet was delivered on L2 strictly
+ * before `before` (the ActionsProcessed event about to be recorded), in
+ * chain order. Call it outside any DB transaction: it does RPC reads.
+ * Returns the number of deposits applied.
+ */
+export function applyLandedDeposits(before: Position): Promise<number> {
+  return withPendingLock(async () => {
+    const s = await ensureBooted()
+    if (s.halted) return 0
+    const store = await _pendingIO.load()
+    if (store.deposits.length === 0) return 0
+
+    if (store.deposits.some(d => d.landedBlock === null)) {
+      const src = _deliverySource ?? await getDeliverySource()
+      let from = store.scanFrom !== null
+        ? BigInt(store.scanFrom)
+        : (before.blockNumber > DELIVERY_SCAN_BACK ? before.blockNumber - DELIVERY_SCAN_BACK : 0n)
+      while (from <= before.blockNumber) {
+        const end = from + DELIVERY_SCAN_CHUNK - 1n < before.blockNumber ? from + DELIVERY_SCAN_CHUNK - 1n : before.blockNumber
+        markLanded(store.deposits, await src.getLogs(from, end), src.ledger)
+        from = end + 1n
+      }
+      // Next scan starts at this same block: a delivery later in it can
+      // still precede a later ActionsProcessed event of the block.
+      store.scanFrom = before.blockNumber.toString()
+      await _pendingIO.save(store)
+    }
+
+    let applied = 0
+    const cursor = { blockNumber: s.lastBlock, logIndex: s.lastLogIndex }
+    for (const d of dueBefore(store.deposits, before)) {
+      const landed = { blockNumber: BigInt(d.landedBlock!), logIndex: d.landedLogIndex ?? 0 }
+      if (s.lastBlock > 0n && isBefore(landed, cursor)) {
+        // Landed before an action the ledger already recorded. Either the
+        // ledger was reseeded from chain after it landed (the seed already
+        // includes it; applying would count it twice) or DepositWatcher saw
+        // it late. Drop it rather than double count; the reseed / daily
+        // reconciler covers the late case.
+        console.warn(
+          `[StakeLedger] Dropping queued deposit tokenId=${d.tokenId} tx=${d.txHash}: ` +
+          `landed at L2 ${d.landedBlock}:${d.landedLogIndex}, before the ledger cursor ${s.lastBlock}:${s.lastLogIndex}`,
+        )
+      } else if (await _depositApplier(d)) {
+        applied++
+      }
+      const key = pendingKey(d)
+      store.deposits = store.deposits.filter(x => pendingKey(x) !== key)
+      if (store.deposits.length === 0) store.scanFrom = null
+      await _pendingIO.save(store)
+    }
+    return applied
+  })
+}
+
+/** For tests: swap the pending store, the delivery source and the applier. */
+export function _setPendingDepositDepsForTests(deps: {
+  io?: PendingIO | null
+  source?: DeliverySource | null
+  applier?: DepositApplier | null
+}): void {
+  if (deps.io !== undefined) _pendingIO = deps.io ?? chainDataPendingIO
+  if (deps.source !== undefined) _deliverySource = deps.source
+  if (deps.applier !== undefined) _depositApplier = deps.applier ?? defaultApplier
 }
 
 // Error message substrings that indicate the RPC endpoint does not retain

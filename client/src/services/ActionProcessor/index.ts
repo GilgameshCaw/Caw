@@ -19,7 +19,7 @@ import getActionType from '../../abi/getActionType'
 // rewriter does for static imports. No circular-import risk: StakeLedger
 // only `type`-imports from ActionProcessor/types (erased at compile time).
 // Reported by Zin running the standard .nvmrc environment.
-import { verifyMultiplier, recordAction } from '../StakeLedger'
+import { verifyMultiplier, recordAction, applyLandedDeposits } from '../StakeLedger'
 
 const Config = z.object({
   redisUrl: z.string().optional().default('redis://127.0.0.1:6379'),
@@ -350,6 +350,16 @@ async function handleRawEvent(raw: { id: number, chainId: number, data: any, blo
   let validatorId = 0
   if (topics[2]) {
     try { validatorId = Number(BigInt(String(topics[2]))) } catch {}
+  }
+
+  // Apply L1 deposits whose LZ packet landed on L2 before this event, so the
+  // ledger's totalCaw matches the chain's when these actions are costed.
+  // Outside any DB tx (it reads L2 logs). Best-effort: on failure the
+  // deposits stay queued and the next event retries.
+  try {
+    await applyLandedDeposits({ blockNumber: BigInt(raw.blockNumber), logIndex: raw.logIndex })
+  } catch (err: any) {
+    console.warn('[ActionProcessor] StakeLedger applyLandedDeposits failed:', err?.message ?? err)
   }
   let actionIndex = 0
   for (const rawAction of list) {

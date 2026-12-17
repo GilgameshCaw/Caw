@@ -26,8 +26,9 @@ import Redis from 'ioredis'
 import { getL1HttpRpcUrl, getL1HttpRpcUrls, makeResilientHttpProvider, makeVerifiedJsonRpcProvider, redactRpcUrl, type ResilientProvider } from '../../utils/rpcProvider'
 import { Service } from '../../Service'
 import { prisma } from '../../prismaClient'
-import { CAW_NAMES_ADDRESS } from '../../abi/addresses'
-import { recordDeposit, applyDepositToMemory } from '../StakeLedger'
+import { CAW_NAMES_ADDRESS, CAW_NAMES_L2_ADDRESS } from '../../abi/addresses'
+import { recordDeposit, applyDepositToMemory, queuePendingDeposit } from '../StakeLedger'
+import { findDepositPacket } from '../StakeLedger/pendingDeposits'
 import { getNetworkId } from '../../utils/networkId'
 
 const Config = z.object({
@@ -121,6 +122,23 @@ export const depositWatcherService: Service = {
         console.log(`[DepositWatcher] No checkpoint — starting from current head ${lastBlock}`)
       }
 
+      // L1 EndpointV2 the CawProfile OApp sends through. A deposit's LZ packet
+      // is read from that endpoint's PacketSent log in the deposit's receipt,
+      // so the ledger can apply the deposit when the packet lands on L2
+      // instead of now (see StakeLedger/pendingDeposits.ts). Read lazily; while
+      // unknown, deposits fall back to being applied at L1 time.
+      let l1Endpoint: string | null = null
+      const getL1Endpoint = async (): Promise<string | null> => {
+        if (l1Endpoint) return l1Endpoint
+        try {
+          const c = new ethers.Contract(contractAddress, ['function endpoint() view returns (address)'], provider)
+          l1Endpoint = String(await c.endpoint())
+        } catch (err: any) {
+          console.warn('[DepositWatcher] Could not read CawProfile.endpoint():', err?.message ?? err)
+        }
+        return l1Endpoint
+      }
+
       let behindAfterPoll = false
       // Consecutive record-failure count. Drives an exponential backoff on the
       // retry cadence (see the anyFailed branch and the setTimeout in finally):
@@ -191,6 +209,38 @@ export const depositWatcherService: Service = {
               const blockTimestamp = blockTsByNumber.get(ev.blockNumber) ?? new Date()
 
               try {
+                // Cross-chain deposit: hold it until its LZ packet is executed
+                // on L2, where CawProfileLedger actually adds it to totalCaw.
+                // A receipt read failure throws → checkpoint held, retried.
+                const endpoint = await getL1Endpoint()
+                if (endpoint) {
+                  const receipt = await provider.getTransactionReceipt(txHash)
+                  if (!receipt) throw new Error(`no receipt for ${txHash}`)
+                  const packet = findDepositPacket(receipt.logs, {
+                    endpoint,
+                    sender: contractAddress,
+                    receiver: CAW_NAMES_L2_ADDRESS,
+                    tokenId,
+                    amountWei: amount,
+                  })
+                  if (packet) {
+                    const queued = await queuePendingDeposit({
+                      txHash,
+                      logIndex,
+                      blockNumber: blockNumber.toString(),
+                      blockTimestamp: blockTimestamp.toISOString(),
+                      tokenId,
+                      amountWei: amount.toString(),
+                      packet,
+                    })
+                    if (queued) {
+                      console.log(`[DepositWatcher] Queued deposit tokenId=${tokenId} tx=${txHash} until LZ nonce ${packet.nonce} lands on L2`)
+                    }
+                    continue
+                  }
+                }
+                // No LZ packet to the ledger in this tx (co-deployed/bypassLZ
+                // ledger, or the endpoint is unknown): apply now, as before.
                 const result = await prisma.$transaction(async (tx) => {
                   return await recordDeposit(tx, {
                     tokenId,
