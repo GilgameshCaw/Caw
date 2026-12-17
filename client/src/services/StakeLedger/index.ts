@@ -121,6 +121,12 @@ export interface RuntimeState {
   // actions on warm restart.
   lastBlock: bigint
   lastLogIndex: number
+  // Tx of the last recorded action (lowercase), or null when unknown
+  // (fresh boot). RawEvent logIndex values are the ActionsProcessed log
+  // index PLUS the action's position in its batch, so two batches in one
+  // block can produce overlapping values. lastLogIndex is only comparable
+  // within the same tx.
+  lastTxHash?: string | null
   // Halts writes after a multiplier-checksum mismatch. Cleared by the
   // operator once they reseed.
   halted: boolean
@@ -177,6 +183,7 @@ export async function ensureBooted(): Promise<RuntimeState> {
           ownership,
           lastBlock: BigInt(persisted.lastBlock),
           lastLogIndex: persisted.lastLogIndex,
+          lastTxHash: null,
           halted: false,
         }
       : {
@@ -187,6 +194,7 @@ export async function ensureBooted(): Promise<RuntimeState> {
           ownership,
           lastBlock: 0n,
           lastLogIndex: -1,
+          lastTxHash: null,
           halted: false,
         }
     state = next
@@ -212,6 +220,42 @@ interface RecordParams {
   txHash: string
   logIndex: number
   actionIndex: number
+}
+
+/**
+ * Has this action already been applied?
+ *
+ * - An earlier block: yes (the cursor is past it).
+ * - A later block: no.
+ * - The cursor's block: RawEvent logIndex is the batch's log index plus the
+ *   action's position in the batch, so values from two batches in one block
+ *   overlap (a 10-action batch at log 2 uses 2..11; the next batch's log 3
+ *   uses 3..). Comparing logIndex is only valid within the same tx. For any
+ *   other tx in the block, look for the action's own snapshot rows.
+ *   An action that writes no snapshot (zero cost) changes no ledger state,
+ *   so re-running it is harmless.
+ */
+async function isAlreadyRecorded(
+  tx: PrismaTransactionClient,
+  s: RuntimeState,
+  params: Pick<RecordParams, 'blockNumber' | 'txHash' | 'logIndex' | 'actionIndex'>,
+): Promise<boolean> {
+  if (params.blockNumber < s.lastBlock) return true
+  if (params.blockNumber > s.lastBlock) return false
+  if (s.lastTxHash != null && params.txHash.toLowerCase() === s.lastTxHash) {
+    return params.logIndex <= s.lastLogIndex
+  }
+  const row = await tx.cawOwnershipSnapshot.findFirst({
+    where: {
+      blockNumber: params.blockNumber,
+      txHash: params.txHash,
+      logIndex: params.logIndex,
+      actionIndex: params.actionIndex,
+      reason: { not: 'DEPOSIT' },
+    },
+    select: { id: true },
+  })
+  return row !== null
 }
 
 /**
@@ -245,10 +289,7 @@ export async function recordAction(
 
   // Skip already-processed actions on warm restart. ActionProcessor
   // resumes from lastId; we resume from (lastBlock, lastLogIndex).
-  if (
-    params.blockNumber < s.lastBlock ||
-    (params.blockNumber === s.lastBlock && params.logIndex <= s.lastLogIndex)
-  ) {
+  if (await isAlreadyRecorded(tx, s, params)) {
     return null
   }
 
@@ -613,6 +654,7 @@ export async function recordAction(
     s.totalCaw = localTotalCaw
     s.lastBlock = blockNumber
     s.lastLogIndex = logIndex
+    s.lastTxHash = txHash.toLowerCase()
     for (const [tokenId, own] of stagedOwnership) {
       s.ownership.set(tokenId, own)
     }
