@@ -2845,6 +2845,15 @@ async function writeAddressesForLocalInstall(deployer) {
     if (v) lines.push(`export const ${k} = "${v}" as const;`);
     else lines.push(`// export const ${k} = '...' — not deployed for ${env}/${storageChainKey} yet`);
   }
+  // CawActions' deploy-time bootstrap (constructor _bootstrapRatio /
+  // _bootstrapExpiry). The contract has no getter for it, but StakeLedger
+  // must cost actions with it during the bootstrap window exactly like
+  // CawActions._getCost does, or its multiplier diverges from the chain.
+  const boot = deployer.state.bootstrap;
+  if (boot && boot.ratio && boot.ratio !== '0' && boot.expiry && boot.expiry !== '0') {
+    lines.push(`export const CAW_ACTIONS_BOOTSTRAP_RATIO = "${boot.ratio}" as const;`);
+    lines.push(`export const CAW_ACTIONS_BOOTSTRAP_EXPIRY = "${boot.expiry}" as const;`);
+  }
   const out = lines.join('\n') + '\n';
   const outPath = path.join(__dirname, '../../client/src/abi/addresses.ts');
   fs.writeFileSync(outPath, out);
