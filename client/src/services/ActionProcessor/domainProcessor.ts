@@ -87,7 +87,11 @@ export async function processDomainEffects(
   action: any,
   rawAction: RawAction,
   resolved: ResolvedUsers,
-  fromReconciliation = false
+  fromReconciliation = false,
+  // Block time of the event carrying this action (see blockTime.ts). Poll
+  // deadlines and the late-vote check use it. Unset (reconciliation paths)
+  // falls back to the row's createdAt / the current time, as before.
+  blockTime?: Date,
 ): Promise<void> {
   const { authorId } = resolved
 
@@ -117,7 +121,7 @@ export async function processDomainEffects(
   switch (action.actionType) {
     case 'CAW':
       if (!isOurClient) return
-      await handleCawAction(tx, action, rawAction, authorId, parentCawId)
+      await handleCawAction(tx, action, rawAction, authorId, parentCawId, blockTime)
       break
 
     case 'RECAW':
@@ -149,7 +153,7 @@ export async function processDomainEffects(
       break
 
     case 'OTHER':
-      await handleOtherAction(tx, action, rawAction, authorId, parentCawId)
+      await handleOtherAction(tx, action, rawAction, authorId, parentCawId, blockTime)
       break
 
     case 'WITHDRAW':
