@@ -55,7 +55,12 @@ export const actionProcessorService: Service = {
         orderBy: { id: 'desc' },
         select: { rawEventId: true }
       })
-      let lastId = lastAction?.rawEventId ?? 0
+      // Start AT that event, not after it: a stop between its Tx2 (domain
+      // rows, which make it the newest Action) and its Tx3 (stake ledger)
+      // would otherwise never be revisited. Re-running it is idempotent —
+      // the existing-action path skips the domain rows, and recordAction
+      // skips what it has already applied.
+      let lastId = Math.max(0, (lastAction?.rawEventId ?? 0) - 1)
       console.log(`[ActionProcessor] Resuming from lastId=${lastId}`)
 
       // Page through the backlog in chunks so restart after a large gap doesn't
@@ -460,7 +465,14 @@ async function handleRawAction(raw: { id: number, chainId: number, blockNumber: 
       }
     }
 
-    if (!shouldProcessDomain) return
+    if (!shouldProcessDomain) {
+      // Domain rows already exist, so this is a replay. The stake-ledger
+      // step may still be outstanding: a Tx3 that failed, or a restart
+      // between Tx2 and Tx3, leaves exactly this state. recordAction skips
+      // anything it has already applied, so running it here is safe.
+      await recordStakeLedger(raw, rawAction, validatorId, actionIndex)
+      return
+    }
 
     // Tx2: domain side effects (Like/Follow/Reply/Tip rows, count bumps,
     // hashtags, notifications). If this throws — most often
@@ -521,14 +533,36 @@ async function handleRawAction(raw: { id: number, chainId: number, blockNumber: 
       console.error('[ActionProcessor] Domain processing failed (Action row persisted):', err)
     }
 
-    // Tx3: StakeLedger snapshot. Independent commit per
-    // feedback_two_tx_split_pattern — a ledger bug must NOT roll back
-    // the domain rows from Tx2. Ledger writes are append-only mirror
-    // facts and tolerate replay; the (blockNumber, logIndex,
-    // actionIndex) primary key dedupes RewardMultiplierSnapshot. On
-    // ledger failure we log and continue — the per-event multiplier
-    // checksum in handleRawEvent will halt the writer if state has
-    // drifted.
+    // Tx3: StakeLedger snapshot.
+    await recordStakeLedger(raw, rawAction, validatorId, actionIndex)
+  })
+}
+
+// Back-off between Tx3 attempts. Every later event waits behind this one
+// (processing is serialized), so keep the total to a few seconds.
+const LEDGER_RETRY_DELAYS_MS = [500, 2_000, 5_000]
+
+/**
+ * Tx3: StakeLedger snapshot. Independent commit per
+ * feedback_two_tx_split_pattern — a ledger bug must NOT roll back the
+ * domain rows from Tx2.
+ *
+ * A failed write used to be logged and dropped. Nothing brought it back:
+ * the event counted as handled, and a later replay found the domain rows
+ * and returned before reaching this step. The ledger then lacked the
+ * action for good and the next multiplier check halted it. Now a failure
+ * is retried in place (the ledger is still at this action, so a retry
+ * applies it in order); if it keeps failing, the error propagates so the
+ * event lands in the failed-event registry, whose replay reaches this
+ * step again through the existing-action path.
+ */
+async function recordStakeLedger(
+  raw: { blockNumber: bigint, logIndex: number, transactionHash: string, createdAt: Date },
+  rawAction: RawAction,
+  validatorId: number,
+  actionIndex: number,
+): Promise<void> {
+  for (let attempt = 0; ; attempt++) {
     try {
       const postCommit = await prisma.$transaction(async (tx) => {
         return await recordAction(tx, {
@@ -546,10 +580,17 @@ async function handleRawAction(raw: { id: number, chainId: number, blockNumber: 
       // must never lead the DB (orphan mutation on rollback / double count on
       // Prisma deadlock retry).
       postCommit?.()
+      return
     } catch (err: any) {
-      console.error('[ActionProcessor] StakeLedger snapshot failed (domain rows committed):', err?.message ?? err)
+      if (attempt >= LEDGER_RETRY_DELAYS_MS.length) {
+        console.error(`[ActionProcessor] StakeLedger snapshot failed after ${attempt + 1} attempts (domain rows committed); queuing the event for retry:`, err?.message ?? err)
+        throw err
+      }
+      const delayMs = LEDGER_RETRY_DELAYS_MS[attempt]
+      console.warn(`[ActionProcessor] StakeLedger snapshot failed (attempt ${attempt + 1}), retrying in ${delayMs}ms:`, err?.message ?? err)
+      await new Promise(resolve => setTimeout(resolve, delayMs))
     }
-  })
+  }
 }
 
 // NOTE: Helper functions moved to separate modules:
