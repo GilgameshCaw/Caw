@@ -13,8 +13,19 @@
 // and update CawOwnershipCurrent so the activity page reflects it.
 // Imprecise on timing (we can only attribute "sometime in the last
 // 24h"), but the chart is a daily-bucket view anyway.
+//
+// Both sides of the comparison must describe the SAME point in the chain.
+// The ledger trails the chain head (RawEvents poll, confirmation lag,
+// catch-up after downtime), so reading cawOwnership at HEAD counts every
+// credit the ledger hasn't processed yet (a LIKE/RECAW/FOLLOW received, a
+// tip, a validator fee) as a "deposit". The reconciler wrote it into
+// CawOwnershipCurrent, and when the ledger then processed the action it
+// added the same credit again. So the chain is read at the block BEFORE
+// the ledger's cursor (the cursor block itself may still have unprocessed
+// events), and tokens the ledger has touched after that block are skipped
+// for this run: their cached value already reflects later actions.
 
-import { prisma } from '../../prismaClient'
+import { prisma as defaultPrisma } from '../../prismaClient'
 import { getCawProfileLedger } from './cawProfileLedger'
 
 const ONE_DAY_MS = 24 * 60 * 60 * 1000
@@ -25,52 +36,98 @@ interface ReconcileResult {
   mismatched: number
   depositsDiscovered: number
   totalDepositAmount: bigint
+  skipped: number
 }
 
-export async function runDailyReconciliation(): Promise<ReconcileResult> {
-  const since = new Date(Date.now() - ONE_DAY_MS)
-  // Distinct active tokenIds from yesterday's ledger activity.
-  const activeRows = await prisma.cawOwnershipSnapshot.findMany({
-    where: { blockTimestamp: { gte: since } },
-    select: { tokenId: true },
-    distinct: ['tokenId'],
+export interface ReconcileDeps {
+  db?: any
+  /** cawOwnership(tokenId) as of `blockTag`. */
+  readOwnership?: (tokenId: number, blockTag: bigint) => Promise<bigint>
+}
+
+/**
+ * The last L2 block the ledger recorded an action in. Taken from the
+ * action snapshots rather than StakeLedgerState.lastBlock, which a deposit
+ * overwrites with its L1 block number. Newest rows first by primary key,
+ * so this stops at the first action row.
+ */
+async function ledgerCursorBlock(db: any): Promise<bigint | null> {
+  const row = await db.cawOwnershipSnapshot.findFirst({
+    where: { reason: { not: 'DEPOSIT' }, blockNumber: { gt: 0n } },
+    orderBy: { id: 'desc' },
+    select: { blockNumber: true },
   })
-  const tokenIds = activeRows.map(r => r.tokenId)
-  if (tokenIds.length === 0) {
-    return { checked: 0, matched: 0, mismatched: 0, depositsDiscovered: 0, totalDepositAmount: 0n }
-  }
+  return row ? BigInt(row.blockNumber) : null
+}
 
-  let contract
-  try {
-    contract = getCawProfileLedger()
-  } catch (err: any) {
-    console.error('[StakeLedger] Reconciler: cannot get L2 contract:', err?.message ?? err)
-    return { checked: 0, matched: 0, mismatched: 0, depositsDiscovered: 0, totalDepositAmount: 0n }
-  }
-
+export async function runDailyReconciliation(deps: ReconcileDeps = {}): Promise<ReconcileResult> {
+  const db = deps.db ?? defaultPrisma
   const result: ReconcileResult = {
     checked: 0,
     matched: 0,
     mismatched: 0,
     depositsDiscovered: 0,
     totalDepositAmount: 0n,
+    skipped: 0,
+  }
+
+  const since = new Date(Date.now() - ONE_DAY_MS)
+  // Distinct active tokenIds from yesterday's ledger activity.
+  const activeRows = await db.cawOwnershipSnapshot.findMany({
+    where: { blockTimestamp: { gte: since } },
+    select: { tokenId: true },
+    distinct: ['tokenId'],
+  })
+  const tokenIds: number[] = activeRows.map((r: { tokenId: number }) => r.tokenId)
+  if (tokenIds.length === 0) return result
+
+  const cursor = await ledgerCursorBlock(db)
+  if (cursor === null || cursor < 2n) {
+    console.warn('[StakeLedger] Reconciler: the ledger has recorded no action yet; nothing to compare against')
+    return result
+  }
+  const pinned = cursor - 1n
+
+  let readOwnership = deps.readOwnership
+  if (!readOwnership) {
+    let contract: any
+    try {
+      contract = getCawProfileLedger()
+    } catch (err: any) {
+      console.error('[StakeLedger] Reconciler: cannot get L2 contract:', err?.message ?? err)
+      return result
+    }
+    readOwnership = async (tokenId, blockTag) =>
+      BigInt(await contract.cawOwnership(tokenId, { blockTag: Number(blockTag) }))
   }
 
   // Sequential rather than parallel — RPC providers throttle hard, and
   // the active-user set in v1 is small. If this becomes slow we can
   // chunk into Promise.all batches of ~10.
   for (const tokenId of tokenIds) {
-    result.checked++
     let onChain: bigint
     try {
-      onChain = BigInt(await contract.cawOwnership(tokenId))
+      onChain = await readOwnership(tokenId, pinned)
     } catch (err: any) {
-      console.warn(`[StakeLedger] Reconciler: tokenId=${tokenId} read failed: ${err?.message ?? err}`)
+      // No fallback to HEAD: that is exactly the comparison this avoids.
+      console.warn(`[StakeLedger] Reconciler: tokenId=${tokenId} read at block ${pinned} failed: ${err?.message ?? err}`)
       continue
     }
 
-    const currentRow = await prisma.cawOwnershipCurrent.findUnique({ where: { tokenId } })
+    // Read our value first, then make sure the ledger hasn't touched the
+    // token after the pinned block. If an action lands between the two
+    // reads, the check sees it and the token is skipped.
+    const currentRow = await db.cawOwnershipCurrent.findUnique({ where: { tokenId } })
     const cached = currentRow ? BigInt(currentRow.ownership) : 0n
+    const touchedLater = await db.cawOwnershipSnapshot.findFirst({
+      where: { tokenId, reason: { not: 'DEPOSIT' }, blockNumber: { gt: pinned } },
+      select: { id: true },
+    })
+    if (touchedLater) {
+      result.skipped++
+      continue
+    }
+    result.checked++
 
     if (onChain === cached) {
       result.matched++
@@ -90,13 +147,13 @@ export async function runDailyReconciliation(): Promise<ReconcileResult> {
       // wei) and we approximate that as ownership_diff × current
       // multiplier / 1e18 — which is what the user actually sees
       // because the multiplier in effect during display is the same.
-      const stateRow = await prisma.stakeLedgerState.findFirst()
+      const stateRow = await db.stakeLedgerState.findFirst()
       const multiplier = stateRow ? BigInt(stateRow.multiplier) : 10n ** 18n
       const balanceDelta = (diff * multiplier) / (10n ** 18n)
       const balance = (onChain * multiplier) / (10n ** 18n)
       const now = new Date()
 
-      await prisma.$transaction(async (tx) => {
+      await db.$transaction(async (tx: any) => {
         await tx.cawOwnershipSnapshot.create({
           data: {
             tokenId,
@@ -133,14 +190,14 @@ export async function runDailyReconciliation(): Promise<ReconcileResult> {
     // investigate).
     result.mismatched++
     console.error(
-      `[StakeLedger] Reconciler MISMATCH: tokenId=${tokenId} chain=${onChain} cached=${cached}. ` +
+      `[StakeLedger] Reconciler MISMATCH: tokenId=${tokenId} chain=${onChain} cached=${cached} at block ${pinned}. ` +
         `Ledger over-counted this user. Investigate before reseeding.`,
     )
   }
 
   console.log(
-    `[StakeLedger] Reconciler done: checked=${result.checked} matched=${result.matched} ` +
-      `mismatched=${result.mismatched} deposits=${result.depositsDiscovered} ` +
+    `[StakeLedger] Reconciler done at block ${pinned}: checked=${result.checked} matched=${result.matched} ` +
+      `mismatched=${result.mismatched} deposits=${result.depositsDiscovered} skipped=${result.skipped} ` +
       `(total ~${result.totalDepositAmount} wei)`,
   )
   return result
