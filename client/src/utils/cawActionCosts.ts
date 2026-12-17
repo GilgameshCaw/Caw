@@ -31,9 +31,45 @@ export const ACTION_BASELINE_AND_CAP = {
 export const CAP_STALE_THRESHOLD_SECONDS = 86400n // 24 hours (solidity/contracts/CawActions.sol:229)
 
 /**
+ * CawActions' deploy-time bootstrap ratio (constructor args `_bootstrapRatio`,
+ * `_bootstrapExpiry`, packed into the internal immutable `_bootstrap`).
+ * While `block.timestamp < expiry` and the oracle has no fresh sample,
+ * `_getCost` caps costs with this ratio instead of returning the baseline.
+ * The contract exposes no getter for it, so it has to come from the deploy.
+ */
+export interface CostBootstrap {
+  ratio: bigint
+  expiry: bigint
+}
+
+function parseUint(raw: unknown): bigint | null {
+  if (typeof raw !== 'string' || !/^\d+$/.test(raw.trim())) return null
+  return BigInt(raw.trim())
+}
+
+/**
+ * Resolve the bootstrap for the configured CawActions deployment.
+ * CAW_ACTIONS_BOOTSTRAP_RATIO / CAW_ACTIONS_BOOTSTRAP_EXPIRY (env) win; else
+ * the values solidity/scripts/deploy.js writes into abi/addresses.ts. Returns
+ * null when neither is set or the pair is disabled (0, 0) — then only the
+ * oracle path applies, as before.
+ */
+export function resolveCostBootstrap(
+  env: Record<string, string | undefined> = process.env,
+  generated: Record<string, unknown> = {},
+): CostBootstrap | null {
+  const ratio = parseUint(env.CAW_ACTIONS_BOOTSTRAP_RATIO) ?? parseUint(generated.CAW_ACTIONS_BOOTSTRAP_RATIO)
+  const expiry = parseUint(env.CAW_ACTIONS_BOOTSTRAP_EXPIRY) ?? parseUint(generated.CAW_ACTIONS_BOOTSTRAP_EXPIRY)
+  if (ratio === null || expiry === null || ratio === 0n || expiry === 0n) return null
+  return { ratio, expiry }
+}
+
+/**
  * Compute the effective action cost taking into account CawActions._getCost dynamic capping.
- * If capRatio == 0 or if the oracle sample is older than CAP_STALE_THRESHOLD (24h),
- * baseline manifesto costs apply.
+ * Ratio selection mirrors the contract:
+ *   1. a fresh oracle sample (capRatio != 0 and no older than CAP_STALE_THRESHOLD);
+ *   2. otherwise the deploy-time bootstrap ratio while the block is before its expiry;
+ *   3. otherwise baseline manifesto costs.
  * Mirrors CawActions._getCost and CawActions._applyAction split logic.
  */
 export function getActionCost(
@@ -41,6 +77,7 @@ export function getActionCost(
   capRatio: bigint = 0n,
   lastUpdatedAt: bigint = 0n,
   currentTimestampSeconds: bigint = 0n,
+  bootstrap: CostBootstrap | null = null,
 ): ActionCost {
   const spec = ACTION_BASELINE_AND_CAP[typeName]
   let cost: bigint = spec.baseline
@@ -52,8 +89,20 @@ export function getActionCost(
       (currentTimestampSeconds >= lastUpdatedAt &&
         currentTimestampSeconds - lastUpdatedAt <= CAP_STALE_THRESHOLD_SECONDS))
 
+  let ratio = 0n
   if (isFresh) {
-    let capped = ((spec.ethCap << 112n) / capRatio) / 10n**18n
+    ratio = capRatio
+  } else if (
+    bootstrap &&
+    bootstrap.ratio > 0n &&
+    currentTimestampSeconds > 0n &&
+    currentTimestampSeconds < bootstrap.expiry
+  ) {
+    ratio = bootstrap.ratio
+  }
+
+  if (ratio > 0n) {
+    let capped = ((spec.ethCap << 112n) / ratio) / 10n**18n
     if (capped === 0n) capped = 1n
     if (capped < spec.baseline) cost = capped
   }

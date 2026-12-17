@@ -23,9 +23,12 @@ import { prisma } from '../../prismaClient'
 import type { PrismaTransactionClient, RawAction } from '../ActionProcessor/types'
 import {
   ACTION_TYPE_NUM_TO_NAME,
+  type CostBootstrap,
   type FixedCostActionType,
   getActionCost,
+  resolveCostBootstrap,
 } from '../../utils/cawActionCosts'
+import * as generatedAddresses from '../../abi/addresses'
 import {
   PRECISION,
   balanceOf,
@@ -36,6 +39,24 @@ import {
 import { getCawProfileLedger as _getCawProfileLedgerReal } from './cawProfileLedger'
 import { getCawActions as _getCawActionsReal } from './cawActionsContract'
 import { getNetworkId } from '../../utils/networkId'
+
+// CawActions' deploy-time bootstrap ratio. _getCost uses it during the first
+// window after deploy (until its expiry) whenever the oracle has no fresh
+// sample; costing those actions at the baseline instead diverges the running
+// multiplier from the chain on the first CAW/LIKE/RECAW/FOLLOW, live or on a
+// replay of that window. Resolved lazily so env loaded after import counts.
+let _costBootstrap: CostBootstrap | null | undefined
+function getCostBootstrap(): CostBootstrap | null {
+  if (_costBootstrap === undefined) {
+    _costBootstrap = resolveCostBootstrap(process.env, generatedAddresses as unknown as Record<string, unknown>)
+  }
+  return _costBootstrap
+}
+
+/** For tests: set (or with undefined, re-resolve) the bootstrap. */
+export function _setCostBootstrapForTests(b: CostBootstrap | null | undefined): void {
+  _costBootstrap = b
+}
 
 // Tests can override this to avoid real RPC calls.
 // eslint-disable-next-line prefer-const
@@ -318,7 +339,7 @@ export async function recordAction(
     rawTypeName === 'FOLLOW'
   ) {
     const blockSec = BigInt(Math.floor(blockTimestamp.getTime() / 1000))
-    const cost = getActionCost(rawTypeName as FixedCostActionType, s.capRatio, s.capLastUpdatedAt, blockSec)
+    const cost = getActionCost(rawTypeName as FixedCostActionType, s.capRatio, s.capLastUpdatedAt, blockSec, getCostBootstrap())
     const senderOwn = getOwn(senderId)
     const senderBalBefore = balanceOf(senderOwn, localMultiplier)
     let r: ReturnType<typeof spendAndDistribute>
