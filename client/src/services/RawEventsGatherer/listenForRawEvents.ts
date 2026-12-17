@@ -6,7 +6,8 @@ import { makeFallbackJsonRpcProvider, makeVerifiedFallbackJsonRpcProvider, makeW
 import { scanLogsForward } from '../../utils/chunkedLogs'
 import delay from '../../tools/delay'
 import SmlTxt from 'smltxt'
-import { unpackActions } from '../../utils/packActions'
+import { unpackActions, getPackedActionSlices } from '../../utils/packActions'
+import { resolveRejectedActions, parseSigGroupSizes, sigGroupEntry, isAuthStageReason, type Rejection } from './rejectedActions'
 import { span } from '../../utils/trace'
 import { recordIndexerProgress } from '../../utils/indexerHealth'
 
@@ -62,69 +63,146 @@ const ACTION_REJECTED_IFACE = new Interface([
 ])
 const ACTION_REJECTED_TOPIC = ACTION_REJECTED_IFACE.getEvent('ActionRejected')!.topicHash
 
+function hexToBytes(hex: string): Uint8Array {
+  return new Uint8Array((hex.startsWith('0x') ? hex.slice(2) : hex).match(/.{2}/g)!.map(b => parseInt(b, 16)))
+}
+
 
 // Cache packedActions per txHash so multiple events from the same tx don't
 // re-fetch (rare with the new event since one tx → one event, but cheap to
 // keep and protects against future safeProcessActions partial-success cases).
-const txDataCache = new Map<string, string>()
+const txDataCache = new Map<string, { data: string; call: PackedCall }>()
 const TX_CACHE_MAX = 200
 
-// Cache the rejected-(senderId,cawonce) set per txHash, mirroring txDataCache.
+// Cache the parsed ActionRejected logs per txHash, mirroring txDataCache.
 // A tx can contain many rejected actions from multiple sig groups; we only
 // want to fetch+parse the receipt once per tx even though processEvents/the
 // WS handlers may see multiple ActionsProcessed-derived batches reference it
-// (e.g. sig path + ERC-1271 sibling emitting for the same underlying tx is
-// not expected, but historical + live paths can both touch the same tx during
-// backfill overlap).
-const rejectedSetCache = new Map<string, Set<string>>()
+// (historical + live paths can both touch the same tx during backfill
+// overlap).
+type LoggedRejection = Rejection & { address: string }
+const rejectionLogCache = new Map<string, LoggedRejection[]>()
 const REJECTED_CACHE_MAX = 200
 
 function rejectedKey(senderId: number | bigint, cawonce: number | bigint): string {
   return `${senderId}:${cawonce}`
 }
 
-// Fetch the tx receipt and extract the set of rejected (senderId, cawonce)
-// keys from its ActionRejected logs. Distinguishes "receipt fetch/parse
-// failed" (caller must treat this like fetch_failed — abort and retry,
-// never guess) from "no rejections" (empty set is a perfectly normal,
-// successful result).
-type FetchRejectedSetResult =
-  | { kind: 'ok'; rejected: Set<string> }
-  | { kind: 'fetch_failed' }
+type ReceiptLogs = { logs: ReadonlyArray<{ address: string; topics: ReadonlyArray<string>; data: string }> }
 
-async function fetchRejectedSetFromTx(
-  provider: { getTransactionReceipt: (h: string) => Promise<{ logs: ReadonlyArray<{ topics: ReadonlyArray<string>; data: string }> } | null> },
+// Fetch the tx receipt and extract its ActionRejected logs, in log order.
+// Distinguishes "receipt fetch/parse failed" (caller must treat this like
+// fetch_failed — abort and retry, never guess) from "no rejections" (an
+// empty list is a perfectly normal, successful result).
+async function fetchRejectionLogsFromTx(
+  provider: { getTransactionReceipt: (h: string) => Promise<ReceiptLogs | null> },
   txHash: string,
-): Promise<FetchRejectedSetResult> {
-  const hit = rejectedSetCache.get(txHash)
-  if (hit !== undefined) return { kind: 'ok', rejected: hit }
-  let receipt: { logs: ReadonlyArray<{ topics: ReadonlyArray<string>; data: string }> } | null
+): Promise<{ kind: 'ok'; logs: LoggedRejection[] } | { kind: 'fetch_failed' }> {
+  const hit = rejectionLogCache.get(txHash)
+  if (hit !== undefined) return { kind: 'ok', logs: hit }
+  let receipt: ReceiptLogs | null
   try {
     receipt = await provider.getTransactionReceipt(txHash)
   } catch {
     return { kind: 'fetch_failed' }
   }
   if (!receipt) return { kind: 'fetch_failed' }
-  const rejected = new Set<string>()
+  const logs: LoggedRejection[] = []
   try {
     for (const log of receipt.logs) {
       if (!log.topics || log.topics[0] !== ACTION_REJECTED_TOPIC) continue
       const parsed = ACTION_REJECTED_IFACE.parseLog({ topics: log.topics as string[], data: log.data })
       if (!parsed) continue
-      rejected.add(rejectedKey(parsed.args.senderId, parsed.args.cawonce))
+      logs.push({
+        address:  String(log.address).toLowerCase(),
+        senderId: Number(parsed.args.senderId),
+        cawonce:  Number(parsed.args.cawonce),
+        reason:   String(parsed.args.reason),
+      })
     }
   } catch {
     // Malformed log data for what looked like an ActionRejected topic --
-    // can't trust a partial rejection set (could under-count and let a
+    // can't trust a partial rejection list (could under-count and let a
     // rejected action through as if it succeeded). Treat as fetch failure.
     return { kind: 'fetch_failed' }
   }
-  if (rejectedSetCache.size >= REJECTED_CACHE_MAX) {
-    const firstKey = rejectedSetCache.keys().next().value as string | undefined
-    if (firstKey) rejectedSetCache.delete(firstKey)
+  if (rejectionLogCache.size >= REJECTED_CACHE_MAX) {
+    const firstKey = rejectionLogCache.keys().next().value as string | undefined
+    if (firstKey) rejectionLogCache.delete(firstKey)
   }
-  rejectedSetCache.set(txHash, rejected)
-  return { kind: 'ok', rejected }
+  rejectionLogCache.set(txHash, logs)
+  return { kind: 'ok', logs }
+}
+
+/**
+ * Batch positions the contract rejected, for one ActionsProcessed event.
+ *
+ * Only ActionRejected logs emitted by the same contract as the event count.
+ * They are matched to sig groups by position (see rejectedActions.ts), not
+ * by (senderId, cawonce) alone, because a batch can carry the same pair more
+ * than once with only one copy applied.
+ */
+async function fetchRejectedIndices(
+  provider: {
+    getTransactionReceipt: (h: string) => Promise<ReceiptLogs | null>
+    call: (tx: { to: string; data: string; blockTag?: number }) => Promise<string>
+  },
+  txHash: string,
+  emitter: string,
+  blockNumber: number,
+  packedBuf: Uint8Array,
+  actions: ReadonlyArray<{ senderId: number; cawonce: number }>,
+  call: PackedCall,
+): Promise<{ kind: 'ok'; rejected: Set<number> } | { kind: 'fetch_failed' }> {
+  const res = await fetchRejectionLogsFromTx(provider, txHash)
+  if (res.kind !== 'ok') return res
+  const emitterLc = emitter.toLowerCase()
+  const rejections = res.logs.filter(l => l.address === emitterLc)
+  if (rejections.length === 0) return { kind: 'ok', rejected: new Set() }
+
+  const groupSizes = call.name === 'safeProcessActions' ? parseSigGroupSizes(call.sigs) : null
+  const slices = getPackedActionSlices(packedBuf)
+  const starts: number[] = []
+  if (groupSizes) { let s = 0; for (const n of groupSizes) { starts.push(s); s += n } }
+
+  // Would group g pass authentication? Re-run just that group through
+  // safeProcessActions with eth_call at this block: a group whose signature
+  // is fine gets past authentication and then fails on its (now burned)
+  // cawonce, or succeeds; a bad one fails at the signature stage again.
+  const passesAuth = async (g: number): Promise<boolean> => {
+    const n = groupSizes![g]
+    const header = new Uint8Array([n >> 8, n & 0xff])
+    const groupPacked = concat([header, ...slices.slice(starts[g], starts[g] + n)])
+    const groupSigs = concat([new Uint8Array([0, 1]), sigGroupEntry(call.sigs, g)])
+    const data = PROCESS_ACTIONS_IFACE.encodeFunctionData('safeProcessActions', [call.validatorId, groupPacked, groupSigs, 0, 0])
+    let ret: string
+    try {
+      ret = await provider.call({ to: emitter, data, blockTag: blockNumber })
+    } catch (err: any) {
+      // Group failures are caught inside the contract, so a whole-call
+      // revert (e.g. NoWithdrawFee) only follows a group that passed.
+      const revertData = err?.data ?? err?.info?.error?.data
+      if (typeof revertData === 'string' && revertData.length > 2) return true
+      throw err
+    }
+    const [, rejectionsOut] = PROCESS_ACTIONS_IFACE.decodeFunctionResult('safeProcessActions', ret)
+    const reason = String(rejectionsOut[0] ?? '0x')
+    return reason === '0x' || !isAuthStageReason(reason)
+  }
+
+  try {
+    const resolution = await resolveRejectedActions({ actions, groupSizes, rejections, passesAuth })
+    if (resolution.kind === 'ok') return resolution
+    // Not reachable for a batch the contract accepted unless the logs and
+    // calldata disagree. Fall back to matching by pair and say so loudly.
+    console.error(`[RawEventsGatherer] Could not place ActionRejected logs for tx ${txHash} by position (${resolution.detail}); falling back to (senderId, cawonce) matching`)
+    const rk = new Set(rejections.map(r => rejectedKey(r.senderId, r.cawonce)))
+    const rejected = new Set<number>()
+    actions.forEach((a, i) => { if (rk.has(rejectedKey(a.senderId, a.cawonce))) rejected.add(i) })
+    return { kind: 'ok', rejected }
+  } catch {
+    return { kind: 'fetch_failed' }
+  }
 }
 
 // Max blocks per eth_getLogs window. Default 10K suits Infura/Alchemy, but many
@@ -146,24 +224,47 @@ const L2_LOG_CHUNK_BLOCKS = Number(process.env.L2_LOG_CHUNK_BLOCKS) || 10_000
 //     know what the tx actually was -- silently skipping this one is how
 //     actions get permanently lost, since the caller uses this signal to
 //     decide whether it's safe to advance the block cursor.
+type PackedCall = {
+  name: string
+  to: string
+  validatorId: number
+  /** Packed `sigs` bytes (safeProcessActions/processActions); '0x' for ERC-1271. */
+  sigs: string
+}
+
 type FetchPackedActionsResult =
-  | { kind: 'ok'; data: string }
+  | { kind: 'ok'; data: string; call: PackedCall }
   | { kind: 'not_applicable' }
   | { kind: 'fetch_failed' }
 
+/**
+ * @param emitter the contract that emitted the ActionsProcessed event. The
+ *   calldata is only the batch the contract applied when the tx called that
+ *   contract directly; any other `to` (a contract exposing a function with the
+ *   same selector, say) can hand us different bytes, so it is not_applicable.
+ */
 async function fetchPackedActionsFromTx(
-  provider: { getTransaction: (h: string) => Promise<{ data?: string } | null> },
+  provider: { getTransaction: (h: string) => Promise<{ data?: string; to?: string | null } | null> },
   txHash: string,
+  emitter: string,
 ): Promise<FetchPackedActionsResult> {
+  const emitterLc = emitter.toLowerCase()
   const hit = txDataCache.get(txHash)
-  if (hit !== undefined) return { kind: 'ok', data: hit }
-  let tx: { data?: string } | null
+  if (hit !== undefined) {
+    return hit.call.to === emitterLc ? { kind: 'ok', data: hit.data, call: hit.call } : { kind: 'not_applicable' }
+  }
+  let tx: { data?: string; to?: string | null } | null
   try {
     tx = await provider.getTransaction(txHash)
   } catch {
     return { kind: 'fetch_failed' }
   }
   if (!tx?.data) return { kind: 'fetch_failed' }
+  const to = String(tx.to ?? '').toLowerCase()
+  if (to !== emitterLc) {
+    console.warn(`[RawEventsGatherer] tx ${txHash} emitted ActionsProcessed from ${emitter} but was sent to ${tx.to ?? '(contract creation)'}; not reading its calldata`)
+    return { kind: 'not_applicable' }
+  }
   try {
     const parsed = PROCESS_ACTIONS_IFACE.parseTransaction({ data: tx.data })
     if (!parsed) return { kind: 'not_applicable' }
@@ -173,12 +274,18 @@ async function fetchPackedActionsFromTx(
       parsed.name !== 'processActionsERC1271'
     ) return { kind: 'not_applicable' }
     const packed = parsed.args.packedActions as string
+    const call: PackedCall = {
+      name: parsed.name,
+      to,
+      validatorId: Number(parsed.args.validatorId),
+      sigs: parsed.name === 'processActionsERC1271' ? '0x' : String(parsed.args.sigs),
+    }
     if (txDataCache.size >= TX_CACHE_MAX) {
       const firstKey = txDataCache.keys().next().value as string | undefined
       if (firstKey) txDataCache.delete(firstKey)
     }
-    txDataCache.set(txHash, packed)
-    return { kind: 'ok', data: packed }
+    txDataCache.set(txHash, { data: packed, call })
+    return { kind: 'ok', data: packed, call }
   } catch {
     // parseTransaction threw on malformed calldata -- we can't tell if this
     // was a genuinely unrelated tx or corrupted data from a bad RPC
@@ -393,7 +500,7 @@ export default async function listenForRawEvents(
   // batch method.
   async function processEvents(events: Log[], _contract: Contract) {
     for (const ev of events) {
-      const packedResult = await fetchPackedActionsFromTx(httpProvider, ev.transactionHash)
+      const packedResult = await fetchPackedActionsFromTx(httpProvider, ev.transactionHash, ev.address)
       if (packedResult.kind === 'not_applicable') {
         // Tx fetched and parsed fine; it just isn't a (safe)processActions/
         // processActionsERC1271 call. Nothing to recover -- correctly skip.
@@ -410,18 +517,19 @@ export default async function listenForRawEvents(
         // tick (or RPC fallback rotation) instead.
         throw new Error(`[RawEventsGatherer] Could not fetch/parse packedActions calldata for tx ${ev.transactionHash} (block ${ev.blockNumber}) — aborting batch to retry`)
       }
-      const packedHex = packedResult.data
-      const packedBuf = new Uint8Array((packedHex.startsWith('0x') ? packedHex.slice(2) : packedHex).match(/.{2}/g)!.map(b => parseInt(b, 16)))
+      const packedBuf = hexToBytes(packedResult.data)
       const actions = unpackActions(packedBuf)
 
       // packedActions is the FULL submitted batch, INCLUDING actions the
       // contract rejected per-item in safeProcessActions (bad sig, senderId=0/
       // ownerOf revert, cawonce race, insufficient balance, etc.) — see the
       // contract's own comment above its ActionsProcessed emit. Cross-reference
-      // ActionRejected logs from the same receipt to know which (senderId,
-      // cawonce) pairs never actually applied to chain state, so we don't
+      // ActionRejected logs from the same receipt to know which batch
+      // positions never actually applied to chain state, so we don't
       // persist a RawEvent for something the contract discarded.
-      const rejectedResult = await fetchRejectedSetFromTx(httpProvider, ev.transactionHash)
+      const rejectedResult = await fetchRejectedIndices(
+        httpProvider as any, ev.transactionHash, ev.address, ev.blockNumber, packedBuf, actions, packedResult.call,
+      )
       if (rejectedResult.kind === 'fetch_failed') {
         // Same load-bearing reasoning as the packedActions fetch_failed path
         // above: we cannot tell which actions were rejected, so persisting
@@ -470,7 +578,7 @@ export default async function listenForRawEvents(
         // chain must mirror that ordering or it diverges from the on-chain
         // commitment.
         lastHash = hashNext(lastHash, action)
-        if (rejectedSet.has(rejectedKey(a.senderId, a.cawonce))) {
+        if (rejectedSet.has(i)) {
           // Contract rejected this action -- it never took effect on-chain,
           // so it must not become a processable RawEvent downstream.
           skippedCount++
@@ -646,7 +754,7 @@ export default async function listenForRawEvents(
       ) => {
         console.log("[RawEventsGatherer] Raw event received via WebSocket", ev)
         try {
-          const packedResult = await fetchPackedActionsFromTx(httpProvider, ev.log.transactionHash)
+          const packedResult = await fetchPackedActionsFromTx(httpProvider, ev.log.transactionHash, ev.log.address)
           if (packedResult.kind !== 'ok') {
             // WebSocket path has no block-cursor to protect (HTTP polling
             // is the source of truth for lastSyncedBlock), so there's
@@ -660,8 +768,7 @@ export default async function listenForRawEvents(
             }
             return
           }
-          const packedHex = packedResult.data
-          const packedBuf = new Uint8Array((packedHex.startsWith('0x') ? packedHex.slice(2) : packedHex).match(/.{2}/g)!.map(b => parseInt(b, 16)))
+          const packedBuf = hexToBytes(packedResult.data)
           const wsActions = unpackActions(packedBuf)
 
           // Cross-reference ActionRejected logs from the same receipt — see
@@ -669,7 +776,9 @@ export default async function listenForRawEvents(
           // reasoning as the packedActions fetch above: on failure, skip this
           // one WS event rather than throw; the HTTP poller's own fetch of
           // this tx will retry correctly if it was a genuine RPC hiccup.
-          const rejectedResult = await fetchRejectedSetFromTx(httpProvider, ev.log.transactionHash)
+          const rejectedResult = await fetchRejectedIndices(
+            httpProvider as any, ev.log.transactionHash, ev.log.address, ev.log.blockNumber, packedBuf, wsActions, packedResult.call,
+          )
           if (rejectedResult.kind !== 'ok') {
             console.warn(`[RawEventsGatherer] WS: could not fetch ActionRejected logs for tx ${ev.log.transactionHash} — skipping (HTTP poller will retry if this was an RPC error)`)
             return
@@ -699,7 +808,7 @@ export default async function listenForRawEvents(
             // ALWAYS advance the hash chain, rejected included — see
             // processEvents() for why this must mirror on-chain batchHash order.
             lastHash = hashNext(lastHash, action)
-            if (wsRejectedSet.has(rejectedKey(a.senderId, a.cawonce))) {
+            if (wsRejectedSet.has(i)) {
               wsSkippedCount++
               wsSkippedKeys.push(rejectedKey(a.senderId, a.cawonce))
               continue
@@ -743,7 +852,7 @@ export default async function listenForRawEvents(
         ) => {
           console.log("[RawEventsGatherer] ERC-1271 raw event received via WebSocket", ev)
           try {
-            const packedResult = await fetchPackedActionsFromTx(httpProvider, ev.log.transactionHash)
+            const packedResult = await fetchPackedActionsFromTx(httpProvider, ev.log.transactionHash, ev.log.address)
             if (packedResult.kind !== 'ok') {
               // Same reasoning as the sibling WS handler above: no
               // block-cursor to protect here, and the HTTP poller's own
@@ -754,14 +863,15 @@ export default async function listenForRawEvents(
               }
               return
             }
-            const packedHex = packedResult.data
-            const packedBuf = new Uint8Array((packedHex.startsWith('0x') ? packedHex.slice(2) : packedHex).match(/.{2}/g)!.map(b => parseInt(b, 16)))
+            const packedBuf = hexToBytes(packedResult.data)
             const wsActions = unpackActions(packedBuf)
 
             // Cross-reference ActionRejected logs from the same receipt — see
             // processEvents() for the full rationale. No cursor to protect
             // here either; skip this one event on failure rather than throw.
-            const rejectedResult = await fetchRejectedSetFromTx(httpProvider, ev.log.transactionHash)
+            const rejectedResult = await fetchRejectedIndices(
+              httpProvider as any, ev.log.transactionHash, ev.log.address, ev.log.blockNumber, packedBuf, wsActions, packedResult.call,
+            )
             if (rejectedResult.kind !== 'ok') {
               console.warn(`[RawEventsGatherer] WS ERC-1271: could not fetch ActionRejected logs for tx ${ev.log.transactionHash} — skipping (HTTP poller will retry if this was an RPC error)`)
               return
@@ -788,7 +898,7 @@ export default async function listenForRawEvents(
               // ALWAYS advance the hash chain, rejected included — see
               // processEvents() for why this must mirror on-chain batchHash order.
               lastHash = hashNext(lastHash, action)
-              if (wsRejectedSet.has(rejectedKey(a.senderId, a.cawonce))) {
+              if (wsRejectedSet.has(i)) {
                 wsSkippedCount++
                 wsSkippedKeys.push(rejectedKey(a.senderId, a.cawonce))
                 continue
