@@ -412,7 +412,15 @@ async function handleRawAction(raw: { id: number, chainId: number, blockNumber: 
       resolved = await resolveActionUsers(rawAction)
     } catch (err: any) {
       if (err instanceof StaleTokenError) {
-        console.warn(`[ActionProcessor] Skipping stale action (sender=${rawAction.senderId}): ${err.message}`)
+        // A profile this action names (sender, receiver, or tip recipient)
+        // has no owner on L1. CawActions doesn't check that: a LIKE, FOLLOW,
+        // RECAW or tip to an unminted tokenId applies on chain, the sender
+        // is charged, and the credit lands on the empty tokenId. Skip the
+        // Action/domain rows (there is no profile to attach them to), but
+        // still mirror the chain's balance changes, or the ledger is short
+        // by this action's cost and the next multiplier check halts it.
+        console.warn(`[ActionProcessor] Skipping domain rows for action with an unknown profile (sender=${rawAction.senderId}): ${err.message}; recording its stake-ledger effect`)
+        await recordStakeLedger(raw, rawAction, validatorId, actionIndex)
         return
       }
       console.error('[ActionProcessor] Failed to resolve action users:', err)
@@ -521,35 +529,45 @@ async function handleRawAction(raw: { id: number, chainId: number, blockNumber: 
       console.error('[ActionProcessor] Domain processing failed (Action row persisted):', err)
     }
 
-    // Tx3: StakeLedger snapshot. Independent commit per
-    // feedback_two_tx_split_pattern — a ledger bug must NOT roll back
-    // the domain rows from Tx2. Ledger writes are append-only mirror
-    // facts and tolerate replay; the (blockNumber, logIndex,
-    // actionIndex) primary key dedupes RewardMultiplierSnapshot. On
-    // ledger failure we log and continue — the per-event multiplier
-    // checksum in handleRawEvent will halt the writer if state has
-    // drifted.
-    try {
-      const postCommit = await prisma.$transaction(async (tx) => {
-        return await recordAction(tx, {
-          rawAction,
-          validatorId,
-          blockNumber: raw.blockNumber,
-          blockTimestamp: raw.createdAt,
-          txHash: raw.transactionHash,
-          logIndex: raw.logIndex,
-          actionIndex,
-        })
-      }, { timeout: 30_000 })
-      // Apply in-memory mutation strictly AFTER the DB transaction commits
-      // successfully. NEVER move this inside the $transaction callback: memory
-      // must never lead the DB (orphan mutation on rollback / double count on
-      // Prisma deadlock retry).
-      postCommit?.()
-    } catch (err: any) {
-      console.error('[ActionProcessor] StakeLedger snapshot failed (domain rows committed):', err?.message ?? err)
-    }
+    // Tx3: StakeLedger snapshot.
+    await recordStakeLedger(raw, rawAction, validatorId, actionIndex)
   })
+}
+
+/**
+ * Tx3: StakeLedger snapshot. Independent commit per
+ * feedback_two_tx_split_pattern — a ledger bug must NOT roll back the
+ * domain rows from Tx2. Ledger writes are append-only mirror facts and
+ * tolerate replay (recordAction skips anything at or before its cursor).
+ * On ledger failure we log and continue — the per-event multiplier
+ * checksum in handleRawEvent will halt the writer if state has drifted.
+ */
+async function recordStakeLedger(
+  raw: { blockNumber: bigint, logIndex: number, transactionHash: string, createdAt: Date },
+  rawAction: RawAction,
+  validatorId: number,
+  actionIndex: number,
+): Promise<void> {
+  try {
+    const postCommit = await prisma.$transaction(async (tx) => {
+      return await recordAction(tx, {
+        rawAction,
+        validatorId,
+        blockNumber: raw.blockNumber,
+        blockTimestamp: raw.createdAt,
+        txHash: raw.transactionHash,
+        logIndex: raw.logIndex,
+        actionIndex,
+      })
+    }, { timeout: 30_000 })
+    // Apply in-memory mutation strictly AFTER the DB transaction commits
+    // successfully. NEVER move this inside the $transaction callback: memory
+    // must never lead the DB (orphan mutation on rollback / double count on
+    // Prisma deadlock retry).
+    postCommit?.()
+  } catch (err: any) {
+    console.error('[ActionProcessor] StakeLedger snapshot failed (domain rows committed):', err?.message ?? err)
+  }
 }
 
 // NOTE: Helper functions moved to separate modules:
