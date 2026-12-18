@@ -218,7 +218,7 @@ interface RecordParams {
  * Apply one action to running state and write ledger rows. Mirrors
  * CawActions._applyAction step-by-step. Idempotent on
  * (blockNumber, logIndex, actionIndex) — re-running the same action is
- * a no-op (the (blockNumber, logIndex, actionIndex) primary key on
+ * a no-op (the (blockNumber, txHash, logIndex, actionIndex) primary key on
  * RewardMultiplierSnapshot would conflict, and we skip CawOwnershipSnapshot
  * inserts that would duplicate the same key shape).
  *
