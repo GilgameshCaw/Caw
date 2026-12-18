@@ -228,6 +228,25 @@ const countManager = {
   },
 
   // =========================================================================
+  // onCawUnhidden
+  // Reverse of onCawHidden, for an optimistic hide whose on-chain hide:caw:
+  // action failed (see txQueueFailure.undoFailedHide). Same cases: only a
+  // top-level post or quote counts toward user.cawCount.
+  // =========================================================================
+  async onCawUnhidden(
+    tx: TxClient,
+    caw: {
+      userId: number
+      action: string
+      isReply?: boolean
+    }
+  ): Promise<void> {
+    if (caw.action === 'RECAW' || caw.isReply) return
+    await safeIncrement(tx, 'User', 'tokenId', caw.userId, 'cawCount')
+    log(`cawCount +1 on user ${caw.userId} (failed hide undone)`)
+  },
+
+  // =========================================================================
   // onReplyCreated
   // Called when a pending Reply record is created, linking a reply caw to its
   // parent. Increments commentCount on the parent caw.
