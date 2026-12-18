@@ -219,6 +219,22 @@ const CONTRACT_ABI = [
   'event ActionsProcessed(uint32 indexed networkId, uint32 indexed validatorId, uint16 actionCount, bytes32 batchHash)'
 ]
 
+/**
+ * The live poll's ActionsProcessed filter: every network's batches.
+ *
+ * No networkId topic, the same as the historical scan below (see the NOTE
+ * there): rewardMultiplier moves with any client's actions, and other
+ * clients' likes/follows/tips on our caws have to land in our domain rows.
+ * The poll used to pass our own networkId here, so lastSyncedBlock moved past
+ * every other network's batch. Those batches were picked up only by a later
+ * restart's historical scan, and not at all when they sat below the newest
+ * stored event, which is where that scan resumes. In the meantime StakeLedger
+ * missed their multiplier steps and halted on DIVERGENCE.
+ */
+export function liveActionsProcessedFilter(contract: Contract) {
+  return contract.filters.ActionsProcessed()
+}
+
 
 /**
  * The HTTP poll interval, read lazily.
@@ -975,7 +991,7 @@ export default async function listenForRawEvents(
           console.log(`[RawEventsGatherer] Polling for events ${lastSyncedBlock + 1}..${toBlock}`)
         }
         const sigEvents = await httpContract.queryFilter(
-          httpContract.filters.ActionsProcessed(config.networkId),
+          liveActionsProcessedFilter(httpContract),
           lastSyncedBlock + 1,
           toBlock
         ) as unknown as Log[]
@@ -983,7 +999,7 @@ export default async function listenForRawEvents(
         // Also poll the ERC-1271 sibling when deployed.
         const erc1271Events: Log[] = httpContractERC1271
           ? (await httpContractERC1271.queryFilter(
-              httpContractERC1271.filters.ActionsProcessed(config.networkId),
+              liveActionsProcessedFilter(httpContractERC1271),
               lastSyncedBlock + 1,
               toBlock
             ) as unknown as Log[])
