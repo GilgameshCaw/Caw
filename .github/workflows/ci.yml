@@ -1,0 +1,190 @@
+name: CI
+
+on:
+  push:
+    branches: [ master ]
+  pull_request:
+    branches: [ master ]
+
+# Automatically cancel out-of-date runs when a branch is updated
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  typecheck:
+    name: TypeScript TypeCheck
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: 'npm'
+          cache-dependency-path: 'client/package-lock.json'
+
+      - name: Install dependencies & TypeCheck
+        working-directory: ./client
+        run: |
+          npm ci
+          npx prisma generate
+          npx tsc --noEmit
+
+  typecheck-frontend:
+    name: Frontend TypeCheck
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: 'yarn'
+          cache-dependency-path: 'client/src/services/FrontEnd/yarn.lock'
+
+      - name: Install dependencies & TypeCheck
+        working-directory: ./client/src/services/FrontEnd
+        run: |
+          yarn install --frozen-lockfile
+          yarn typecheck
+
+  backend-tests:
+    name: Backend Tests (mocha)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    # Not blocking yet. On master four tests fail, and none of them is a new
+    # bug: three SponsorService tests describe code that has since changed
+    # (#299 brings them up to date), and inviteGiftCap.test.ts fails because
+    # inviteQuote.ts now defaults the gift cap to 50M while SponsorService
+    # still defaults SPONSOR_MAX_DEPOSIT_CAW to 10M. That one stays red on
+    # purpose until the maintainer picks the default. Drop continue-on-error
+    # once both are settled.
+    continue-on-error: true
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: caw_test_ci
+        ports: [ '5432:5432' ]
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s --health-timeout 5s --health-retries 10
+      redis:
+        image: redis:7
+        ports: [ '6379:6379' ]
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 5s --health-timeout 5s --health-retries 10
+    env:
+      # tests/helpers/isolatedEnv.ts refuses any database not named caw_test_*.
+      DATABASE_URL: postgresql://postgres:postgres@localhost:5432/caw_test_ci
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: 'npm'
+          cache-dependency-path: 'client/package-lock.json'
+
+      - name: Install dependencies & schema
+        working-directory: ./client
+        run: |
+          npm ci
+          npx prisma generate
+          npx prisma db push --skip-generate
+
+      - name: Mocha
+        working-directory: ./client
+        # tests/api/bookmarks.test.ts and tests/api/caws.test.ts target the API
+        # before /api/bookmarks required a session and /api/caws returned
+        # { items }, and an older User/Caw schema. They need a rewrite, so
+        # they are left out rather than kept red.
+        run: >-
+          npx mocha --import=tsx --exit
+          --ignore 'tests/api/bookmarks.test.ts'
+          --ignore 'tests/api/caws.test.ts'
+          'tests/**/*.test.ts'
+
+  frontend-tests:
+    name: Frontend Tests (vitest)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    # Not blocking yet: on master 12 tests fail (Recovery page, identity
+    # bootstrap, useWalletPopulation) and the IdentitySection, Onboarding and
+    # passkey test files fail to load.
+    continue-on-error: true
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: 'yarn'
+          cache-dependency-path: 'client/src/services/FrontEnd/yarn.lock'
+
+      - name: Install dependencies & vitest
+        working-directory: ./client/src/services/FrontEnd
+        # --dir src keeps the Playwright specs in e2e/ out of vitest.
+        run: |
+          yarn install --frozen-lockfile
+          npx vitest run --dir src
+
+  solidity:
+    name: Solidity (forge)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    # Scope: forge runs test-foundry/ only (foundry.toml `test`). The legacy
+    # Truffle/Hardhat JS tests in solidity/test/ and the fork tests in
+    # solidity/test-fork/ are not run here.
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: 'npm'
+          cache-dependency-path: 'solidity/package-lock.json'
+
+      - name: Install dependencies
+        working-directory: ./solidity
+        run: npm ci --ignore-scripts
+
+      - name: Install Foundry
+        uses: foundry-rs/foundry-toolchain@v1
+        with:
+          version: v1.5.1
+
+      - name: Build & test
+        working-directory: ./solidity
+        env:
+          # foundry.toml sets 1000 fuzz runs for local work; 256 keeps CI fast.
+          FOUNDRY_FUZZ_RUNS: 256
+        # lib/forge-std is gitignored and not a submodule.
+        run: |
+          forge install foundry-rs/forge-std@v1.9.7 --no-git
+          forge build
+          forge test
