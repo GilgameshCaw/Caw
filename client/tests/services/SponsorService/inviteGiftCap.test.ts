@@ -21,9 +21,9 @@ import { expect } from 'chai'
 import { MAX_INVITE_GIFT_CAW, quoteSponsorInviteCostCaw } from '../../../src/services/SponsorService/inviteQuote'
 
 describe('invite gift cap (MAX_INVITE_GIFT_CAW)', () => {
-  it('defaults to 50M whole CAW when SPONSOR_MAX_DEPOSIT_CAW is unset', () => {
+  it('defaults to 10M whole CAW when SPONSOR_MAX_DEPOSIT_CAW is unset', () => {
     // No env override is set in the test runner, so the default applies.
-    expect(MAX_INVITE_GIFT_CAW).to.equal(50_000_000n)
+    expect(MAX_INVITE_GIFT_CAW).to.equal(10_000_000n)
   })
 
   it('is a positive bigint (never 0 / negative, which would block all codes)', () => {

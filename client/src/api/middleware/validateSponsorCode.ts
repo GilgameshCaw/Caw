@@ -349,8 +349,8 @@ export function computeRedemptionBudget(opts: {
  * @param rawCode   The raw code string supplied by the caller.
  * @param params    Bootstrap params (username + depositAmountCAW used for checks).
  * @param ip        The caller's IP address (from req.ip).
- * @param budget    Optional pre-computed budget breakdown. Kept for the
- *                  redemption audit row; it no longer rejects (see step 10).
+ * @param budget    Optional pre-computed budget breakdown. If provided and
+ *                  total > code.budgetCapUsdCents, returns BUDGET_EXCEEDED.
  */
 export async function validateSponsorCode(
   rawCode: string,
