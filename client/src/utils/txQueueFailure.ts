@@ -53,7 +53,7 @@ export async function markTxQueueFailed(
     where: { id: txQueueId },
     data: { status: 'failed', reason }
   })
-  await cleanupOptimisticRows(prisma, senderId, actionData, reason)
+  await cleanupOptimisticRows(prisma, senderId, actionData, reason, txQueueId, rawForChecks.includes('Cawonce already used'))
 
   // Don't notify for "Cawonce already used" — the action already succeeded
   // on-chain. This happens when the validator detects a revert but the tx
@@ -90,7 +90,9 @@ async function cleanupOptimisticRows(
   prisma: PrismaClient,
   senderId: number,
   actionData: any,
-  reason: string
+  reason: string,
+  txQueueId?: number,
+  cawonceAlreadyUsed = false
 ): Promise<void> {
   const actionType = typeof actionData?.actionType === 'number'
     ? actionData.actionType
@@ -252,6 +254,20 @@ async function cleanupOptimisticRows(
       // before touching PinnedCaw. On the origin node the target caw is
       // always local, so this resolves; if it somehow doesn't, there's no
       // optimistic row to roll back anyway.
+      // DELETE POST (hide:caw:{cawonce}): POST /api/actions flipped the
+      // caw to HIDDEN and lowered cawCount before submitting. If the hide
+      // never lands on chain, the post is still live on chain and on every
+      // other node, so put it back here. hide:recaw: is not undone: the
+      // optimistic path deletes the recaw row, so there is nothing to flip.
+      // "Cawonce already used" means the action most likely did land, so
+      // the hide stands; the indexer confirms it.
+      if (text.startsWith('hide:caw:') && !cawonceAlreadyUsed) {
+        const targetCawonce = parseInt(text.slice('hide:caw:'.length), 10)
+        if (!isNaN(targetCawonce) && targetCawonce >= 0) {
+          await undoFailedHide(prisma, senderId, targetCawonce, txQueueId)
+        }
+      }
+
       if (text.startsWith('pi:')) {
         const targetCawonce = parseInt(text.replace('pi:', '').trim())
         if (!isNaN(targetCawonce) && targetCawonce >= 0) {
@@ -284,6 +300,69 @@ async function cleanupOptimisticRows(
   } catch (err: any) {
     console.warn(`[markTxQueueFailed] Optimistic cleanup failed for sender ${senderId}:`, err.message)
   }
+}
+
+/**
+ * Undo the optimistic hide of a failed hide:caw: action, unless something
+ * else explains why the caw is HIDDEN. Re-publishing a post the author
+ * really deleted (or a moderator hid) is worse than leaving it hidden, so
+ * the caw is left alone when any of these holds:
+ *   - the latest moderator action on it is hide_caw;
+ *   - a hide:caw: for it is already confirmed on chain (an Action row);
+ *   - another hide:caw: for it is still queued or in flight.
+ */
+async function undoFailedHide(
+  prisma: PrismaClient,
+  senderId: number,
+  targetCawonce: number,
+  failedTxQueueId?: number
+): Promise<void> {
+  const caw = await prisma.caw.findUnique({
+    where: { userId_cawonce: { userId: senderId, cawonce: targetCawonce } },
+    select: { id: true, action: true, status: true },
+  })
+  if (!caw || caw.status !== 'HIDDEN') return
+
+  const lastModeration = await prisma.moderatorAction.findFirst({
+    where: { targetCawId: caw.id, type: { in: ['hide_caw', 'unhide_caw'] } },
+    orderBy: { createdAt: 'desc' },
+    select: { type: true },
+  })
+  if (lastModeration?.type === 'hide_caw') return
+
+  const hideText = `hide:caw:${targetCawonce}`
+  const isThisHide = (data: any) => decompressActionText(data?.text) === hideText
+
+  const confirmed = await prisma.action.findMany({
+    where: { senderId, actionType: 'OTHER' },
+    select: { data: true },
+  })
+  if (confirmed.some(a => isThisHide(a.data))) return
+
+  const inFlight = await prisma.txQueue.findMany({
+    where: {
+      senderId,
+      status: { notIn: ['failed', 'done', 'completed'] },
+      ...(failedTxQueueId != null ? { id: { not: failedTxQueueId } } : {}),
+    },
+    select: { payload: true },
+  })
+  if (inFlight.some(r => isThisHide((r.payload as any)?.data))) return
+
+  await prisma.$transaction(async (tx) => {
+    const result = await tx.caw.updateMany({
+      where: { id: caw.id, status: 'HIDDEN' },
+      data: { status: 'SUCCESS' },
+    })
+    if (result.count > 0) {
+      const isReply = (await tx.reply.findFirst({
+        where: { replyCawId: caw.id },
+        select: { id: true },
+      })) !== null
+      await countManager.onCawUnhidden(tx as any, { userId: senderId, action: caw.action, isReply })
+    }
+  })
+  console.log(`[markTxQueueFailed] Undid optimistic hide of caw ${caw.id} (sender ${senderId}, cawonce ${targetCawonce}): the hide failed`)
 }
 
 /**
