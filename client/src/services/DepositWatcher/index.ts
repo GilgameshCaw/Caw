@@ -29,6 +29,7 @@ import { prisma } from '../../prismaClient'
 import { CAW_NAMES_ADDRESS } from '../../abi/addresses'
 import { recordDeposit, applyDepositToMemory } from '../StakeLedger'
 import { getNetworkId } from '../../utils/networkId'
+import { readBlockCheckpoint, saveBlockCheckpoint } from '../../utils/blockCheckpoint'
 
 const Config = z.object({
   l1RpcUrl:          z.string().optional(),
@@ -105,10 +106,12 @@ export const depositWatcherService: Service = {
 
       const cpKey = checkpointKey(cfg.chainId, contractAddress)
       let lastBlock: number
-      const cp = await redis.get(cpKey)
+      // DB first, then Redis: see utils/blockCheckpoint.ts. A lost Redis key
+      // used to drop us to startBlock / the head and skip the blocks between.
+      const cp = await readBlockCheckpoint(redis, prisma, cpKey)
       if (cp) {
-        lastBlock = parseInt(cp, 10)
-        console.log(`[DepositWatcher] Resuming from checkpoint block ${lastBlock}`)
+        lastBlock = cp.block
+        console.log(`[DepositWatcher] Resuming from ${cp.source} checkpoint block ${lastBlock}`)
       } else if (cfg.startBlock !== undefined) {
         lastBlock = cfg.startBlock
         console.log(`[DepositWatcher] No checkpoint — starting from configured startBlock ${lastBlock}`)
@@ -229,7 +232,7 @@ export const depositWatcherService: Service = {
             } else {
               consecutiveFailures = 0
               lastBlock = toBlock
-              await redis.set(cpKey, String(lastBlock))
+              await saveBlockCheckpoint(redis, prisma, cpKey, lastBlock)
             }
           }
           ctx.heartbeat('poll')
