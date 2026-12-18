@@ -101,41 +101,40 @@ export async function processHashtagsForCaw(cawId: number, content: string, txCl
 }
 
 /**
+ * Drop the hashtag associations of caws that are about to be deleted, and
+ * lower each tag's usageCount by the associations dropped (never below 0).
+ *
+ * Call it in the same transaction as the delete, before it. CawHashtag rows
+ * go away with their caw through onDelete: Cascade, but nothing lowers the
+ * count then, so a deleted caw kept counting toward its tags. The rows are
+ * deleted here, in one statement with the count update, so the cascade finds
+ * nothing left and a second call for the same caws changes nothing.
+ */
+export async function releaseHashtagsForCaws(
+  db: Pick<TxClient, '$executeRaw'>,
+  cawIds: number[],
+): Promise<void> {
+  if (cawIds.length === 0) return
+  await db.$executeRaw`
+    WITH gone AS (
+      DELETE FROM "CawHashtag" WHERE "cawId" = ANY(${cawIds}::int[]) RETURNING "hashtagId"
+    ), dropped AS (
+      SELECT "hashtagId", COUNT(*)::int AS n FROM gone GROUP BY "hashtagId"
+    )
+    UPDATE "Hashtag" h
+    SET "usageCount" = GREATEST(h."usageCount" - dropped.n, 0), "updatedAt" = NOW()
+    FROM dropped
+    WHERE h.id = dropped."hashtagId"
+  `
+}
+
+/**
  * Remove hashtag associations for a caw and update usage counts
  * Used when a caw is deleted or modified
  */
 export async function removeHashtagsForCaw(cawId: number): Promise<void> {
   try {
-    // Get all hashtag associations for this caw
-    const cawHashtags = await prisma.cawHashtag.findMany({
-      where: { cawId },
-      include: { hashtag: true }
-    })
-
-    // Remove associations and decrement usage counts
-    for (const cawHashtag of cawHashtags) {
-      // Delete the association
-      await prisma.cawHashtag.delete({
-        where: { id: cawHashtag.id }
-      })
-
-      // Decrement usage count
-      await prisma.hashtag.update({
-        where: { id: cawHashtag.hashtagId },
-        data: {
-          usageCount: {
-            decrement: 1
-          },
-          updatedAt: new Date()
-        }
-      })
-
-      // Optionally, remove hashtags with 0 usage
-      // (You might want to keep them for historical purposes)
-      // await prisma.hashtag.deleteMany({
-      //   where: { usageCount: { lte: 0 } }
-      // })
-    }
+    await releaseHashtagsForCaws(prisma, [cawId])
   } catch (error) {
     console.error(`Error removing hashtags for caw ${cawId}:`, error)
   }

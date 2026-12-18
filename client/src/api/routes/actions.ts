@@ -4,6 +4,7 @@ import { createHash } from 'crypto'
 import { makeVerifiedJsonRpcProvider, makeVerifiedWebSocketProvider, getL2HttpRpcUrl } from '../../utils/rpcProvider'
 import SmlTxt from 'smltxt'
 import { prisma } from '../../prismaClient'
+import { releaseHashtagsForCaws } from '../../tools/hashtags'
 
 // smltxt singleton for decompressing the `bytes text` field signed by clients.
 // `data.text` arrives as 0x-hex of compressed bytes — keep it that way for the
@@ -959,8 +960,13 @@ router.post('/', async (req, res) => {
             })
             if (originalCaw) {
               await prisma.$transaction(async (tx) => {
+                const recaws = await tx.caw.findMany({
+                  where: { userId: data.senderId, originalCawId: originalCaw.id, action: 'RECAW' },
+                  select: { id: true },
+                })
+                await releaseHashtagsForCaws(tx, recaws.map(c => c.id))
                 const deleted = await tx.caw.deleteMany({
-                  where: { userId: data.senderId, originalCawId: originalCaw.id, action: 'RECAW' }
+                  where: { id: { in: recaws.map(c => c.id) } }
                 })
                 if (deleted.count > 0) {
                   await countManager.onRecawRemoved(tx, { originalCawId: originalCaw.id, senderId: data.senderId, amount: deleted.count })
@@ -1149,13 +1155,20 @@ router.post('/', async (req, res) => {
 
         // Clean up old FAILED caws with the same content (retries)
         if (textContent) {
-          const deleted = await prisma.caw.deleteMany({
-            where: {
-              userId: data.senderId,
-              content: textContent,
-              status: 'FAILED',
-              id: { not: caw.id }
-            }
+          const deleted = await prisma.$transaction(async (tx) => {
+            const stale = await tx.caw.findMany({
+              where: {
+                userId: data.senderId,
+                content: textContent,
+                status: 'FAILED',
+                id: { not: caw.id }
+              },
+              select: { id: true },
+            })
+            await releaseHashtagsForCaws(tx, stale.map(c => c.id))
+            return tx.caw.deleteMany({
+              where: { id: { in: stale.map(c => c.id) }, status: 'FAILED' }
+            })
           })
           if (deleted.count > 0) {
             console.log(`Cleaned up ${deleted.count} old failed caw(s) replaced by retry`)
