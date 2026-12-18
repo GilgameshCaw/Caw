@@ -1021,7 +1021,10 @@ model RewardMultiplierSnapshot {
   /// level. Nullable for legacy rows from before this column existed.
   actionType       String?
 
-  @@id([blockNumber, logIndex, actionIndex])
+  /// txHash is part of the key. RawEvent logIndex is the batch's log
+  /// index plus the action's position in the batch, so two batches in one
+  /// block can produce the same (blockNumber, logIndex, actionIndex).
+  @@id([blockNumber, txHash, logIndex, actionIndex])
   @@index([blockTimestamp])
 }
 

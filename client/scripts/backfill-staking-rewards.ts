@@ -66,11 +66,13 @@ async function main() {
 
   // Pre-fetch existing keys so we can skip without N round-trips.
   const existing = await prisma.rewardMultiplierSnapshot.findMany({
-    select: { blockNumber: true, logIndex: true, actionIndex: true },
+    select: { blockNumber: true, txHash: true, logIndex: true, actionIndex: true },
   })
+  // Same shape as the table's primary key. txHash is part of it because
+  // two batches in one block can share (blockNumber, logIndex, actionIndex).
   const existingKey = new Set<string>()
   for (const e of existing) {
-    existingKey.add(`${e.blockNumber}|${e.logIndex}|${e.actionIndex}`)
+    existingKey.add(`${e.blockNumber}|${e.txHash}|${e.logIndex}|${e.actionIndex}`)
   }
   logProgress(`existing RewardMultiplierSnapshot rows: ${existing.length}`)
 
@@ -91,7 +93,7 @@ async function main() {
   for (const r of senderRows) {
     if (r.actionIndex == null) continue
     const liveActionIndex = r.actionIndex * 16
-    const key = `${r.blockNumber}|${r.logIndex}|${liveActionIndex}`
+    const key = `${r.blockNumber}|${r.txHash}|${r.logIndex}|${liveActionIndex}`
     if (existingKey.has(key)) {
       skipped++
       continue
