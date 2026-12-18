@@ -48,6 +48,7 @@ import {
   getL2HttpRpcUrl,
   redactRpcUrl,
 } from '../../utils/rpcProvider'
+import { resolveRelayEids } from './lzEndpointIds'
 import { scanLogsForward } from '../../utils/chunkedLogs'
 import { requireValidatorSigner } from '../../utils/signer'
 import { CAW_NAMES_ADDRESS, CAW_NAMES_L2_ADDRESS } from '../../abi/addresses'
@@ -103,9 +104,8 @@ const GUID_LEN   = 32
 const DEFAULT_L1_SENDER = CAW_NAMES_ADDRESS          // CawProfile (L1)
 const DEFAULT_L2_RECEIVER = CAW_NAMES_L2_ADDRESS      // CawProfileLedger (L2)
 
-// LZ endpoint IDs
-const SRC_EID = 40161  // Sepolia
-const DST_EID = 40245  // Base Sepolia
+// LZ endpoint IDs come from the configured l1ChainId / l2ChainId (see
+// lzEndpointIds.ts); they used to be fixed to Sepolia -> Base Sepolia.
 
 // State file for cursor persistence across restarts
 const STATE_FILE = path.join('/tmp', 'lz-relay-state.json')
@@ -128,16 +128,18 @@ interface Pathway {
   dstEid: number
 }
 
-const PATHWAYS: Pathway[] = [
-  {
-    label: 'CawProfile→CawProfileLedger',
-    senderL1: DEFAULT_L1_SENDER.toLowerCase(),
-    receiverL2: DEFAULT_L2_RECEIVER,
-    srcEid: SRC_EID,
-    dstEid: DST_EID,
-  },
-  // Future pathways go here — same shape, just add a row.
-]
+function buildPathways(srcEid: number, dstEid: number): Pathway[] {
+  return [
+    {
+      label: 'CawProfile→CawProfileLedger',
+      senderL1: DEFAULT_L1_SENDER.toLowerCase(),
+      receiverL2: DEFAULT_L2_RECEIVER,
+      srcEid,
+      dstEid,
+    },
+    // Future pathways go here — same shape, just add a row.
+  ]
+}
 
 // ============================================================================
 // Packet parsing helpers
@@ -262,6 +264,10 @@ const Config = z.object({
   l2RpcUrl:        z.string().optional(),
   l1ChainId:       z.number().int().positive().default(11155111), // Sepolia
   l2ChainId:       z.number().int().positive().default(84532),    // Base Sepolia
+  // LayerZero EIDs. Derived from l1ChainId / l2ChainId when unset; set them
+  // only for a chain lzEndpointIds.ts does not list.
+  srcEid:          z.number().int().positive().optional(),
+  dstEid:          z.number().int().positive().optional(),
   pollIntervalMs:  z.number().int().positive().default(60_000),
   // Startup margin: re-scan this many blocks behind the saved checkpoint to
   // recover packets discovered after a crash/restart.
@@ -287,6 +293,8 @@ export const lzRelayService: Service = {
 
   start(configParam: unknown, ctx: import('../../Service').HeartbeatContext) {
     const cfg = Config.parse(configParam)
+    const { srcEid, dstEid } = resolveRelayEids(cfg)
+    const PATHWAYS = buildPathways(srcEid, dstEid)
     // Declare a generous timeout — each poll may commit+lzReceive multiple
     // packets, each of which costs a separate L2 tx. With 60s polls and up to
     // a handful of txs, 5 min is plenty of headroom.
