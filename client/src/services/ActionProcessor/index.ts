@@ -409,14 +409,22 @@ async function handleRawAction(raw: { id: number, chainId: number, blockNumber: 
     // idempotent, so it doesn't need tx semantics anyway.
     let resolved
     try {
-      resolved = await resolveActionUsers(rawAction)
+      resolved = await resolveActionUsersWithRetry(rawAction)
     } catch (err: any) {
       if (err instanceof StaleTokenError) {
         console.warn(`[ActionProcessor] Skipping stale action (sender=${rawAction.senderId}): ${err.message}`)
         return
       }
-      console.error('[ActionProcessor] Failed to resolve action users:', err)
-      return
+      // Resolving reads L1 the first time this node sees a profile, so an
+      // L1 RPC outage lands here. Returning would count the event as handled:
+      // no Action row, no domain rows, no ledger entry, never retried. Instead
+      // apply the ledger step now (it needs only rawAction), so the ledger
+      // stays in block order, and throw so the event goes to the failed-event
+      // registry. The retry writes the Action and domain rows; recordAction
+      // skips the ledger step then, since its cursor is already past it.
+      console.error('[ActionProcessor] Failed to resolve action users (queued for retry):', err)
+      await recordStakeLedger(raw, rawAction, validatorId, actionIndex)
+      throw new Error(`Could not resolve the profiles of action (sender=${rawAction.senderId}): ${err?.message ?? err}`)
     }
 
     // Tx1: persist the Action row. This MUST land independently of domain
@@ -521,35 +529,63 @@ async function handleRawAction(raw: { id: number, chainId: number, blockNumber: 
       console.error('[ActionProcessor] Domain processing failed (Action row persisted):', err)
     }
 
-    // Tx3: StakeLedger snapshot. Independent commit per
-    // feedback_two_tx_split_pattern — a ledger bug must NOT roll back
-    // the domain rows from Tx2. Ledger writes are append-only mirror
-    // facts and tolerate replay; the (blockNumber, logIndex,
-    // actionIndex) primary key dedupes RewardMultiplierSnapshot. On
-    // ledger failure we log and continue — the per-event multiplier
-    // checksum in handleRawEvent will halt the writer if state has
-    // drifted.
-    try {
-      const postCommit = await prisma.$transaction(async (tx) => {
-        return await recordAction(tx, {
-          rawAction,
-          validatorId,
-          blockNumber: raw.blockNumber,
-          blockTimestamp: raw.createdAt,
-          txHash: raw.transactionHash,
-          logIndex: raw.logIndex,
-          actionIndex,
-        })
-      }, { timeout: 30_000 })
-      // Apply in-memory mutation strictly AFTER the DB transaction commits
-      // successfully. NEVER move this inside the $transaction callback: memory
-      // must never lead the DB (orphan mutation on rollback / double count on
-      // Prisma deadlock retry).
-      postCommit?.()
-    } catch (err: any) {
-      console.error('[ActionProcessor] StakeLedger snapshot failed (domain rows committed):', err?.message ?? err)
-    }
+    // Tx3: StakeLedger snapshot (see recordStakeLedger).
+    await recordStakeLedger(raw, rawAction, validatorId, actionIndex)
   })
+}
+
+// Delays between attempts when resolving an action's profiles fails for a
+// reason other than StaleTokenError. Live events are processed one at a time,
+// so waiting here holds the next event back instead of reordering it.
+const RESOLVE_RETRY_DELAYS_MS = [500, 2_000, 5_000]
+
+async function resolveActionUsersWithRetry(rawAction: RawAction) {
+  for (let attempt = 0; ; attempt++) {
+    try {
+      return await resolveActionUsers(rawAction)
+    } catch (err) {
+      if (err instanceof StaleTokenError || attempt >= RESOLVE_RETRY_DELAYS_MS.length) throw err
+      const delay = RESOLVE_RETRY_DELAYS_MS[attempt]
+      console.warn(`[ActionProcessor] Resolving action users failed (attempt ${attempt + 1}), retrying in ${delay}ms:`, (err as any)?.message ?? err)
+      await new Promise(r => setTimeout(r, delay))
+    }
+  }
+}
+
+/**
+ * Tx3: StakeLedger snapshot. Independent commit per
+ * feedback_two_tx_split_pattern — a ledger bug must NOT roll back the domain
+ * rows from Tx2. Ledger writes are append-only mirror facts and tolerate
+ * replay: recordAction skips anything at or before its (block, logIndex)
+ * cursor. On ledger failure we log and continue — the per-event multiplier
+ * checksum in handleRawEvent will halt the writer if state has drifted.
+ */
+async function recordStakeLedger(
+  raw: { blockNumber: bigint, logIndex: number, transactionHash: string, createdAt: Date },
+  rawAction: RawAction,
+  validatorId: number,
+  actionIndex: number,
+): Promise<void> {
+  try {
+    const postCommit = await prisma.$transaction(async (tx) => {
+      return await recordAction(tx, {
+        rawAction,
+        validatorId,
+        blockNumber: raw.blockNumber,
+        blockTimestamp: raw.createdAt,
+        txHash: raw.transactionHash,
+        logIndex: raw.logIndex,
+        actionIndex,
+      })
+    }, { timeout: 30_000 })
+    // Apply in-memory mutation strictly AFTER the DB transaction commits
+    // successfully. NEVER move this inside the $transaction callback: memory
+    // must never lead the DB (orphan mutation on rollback / double count on
+    // Prisma deadlock retry).
+    postCommit?.()
+  } catch (err: any) {
+    console.error('[ActionProcessor] StakeLedger snapshot failed (domain rows committed):', err?.message ?? err)
+  }
 }
 
 // NOTE: Helper functions moved to separate modules:
