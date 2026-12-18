@@ -26,7 +26,7 @@ import { describe, it, before, beforeEach, after } from 'mocha'
 import { expect } from 'chai'
 import request from 'supertest'
 import express, { Express } from 'express'
-import { Wallet, keccak256, toUtf8Bytes, AbiCoder, zeroPadValue, toBeHex } from 'ethers'
+import { Wallet, keccak256, toUtf8Bytes, AbiCoder, zeroPadValue, toBeHex, id, ZeroAddress } from 'ethers'
 import {
   SponsorService,
   isSponsorError,
@@ -55,6 +55,16 @@ interface MockProviderOpts {
  * Minimal mock provider implementing only what SponsorService needs.
  * Extends the methods that the ethers Provider interface calls internally.
  */
+const selectorOf = (sig: string) => id(sig).slice(0, 10)
+const noFee = AbiCoder.defaultAbiCoder().encode(['uint256', 'address'], [0n, ZeroAddress])
+const FEE_QUOTE_RESULTS: Record<string, string> = {
+  [selectorOf('lzQuote(uint32,bytes4,uint256,bytes,uint32,bool)')]:
+    AbiCoder.defaultAbiCoder().encode(['uint256', 'uint256'], [1_000_000_000_000n, 0n]),
+  [selectorOf('getMintFeeAndAddress(uint32)')]: noFee,
+  [selectorOf('getDepositFeeAndAddress(uint32)')]: noFee,
+  [selectorOf('getAuthFeeAndAddress(uint32)')]: noFee,
+}
+
 function makeMockProvider(opts: MockProviderOpts = {}): any {
   const balance = opts.balance ?? 100_000_000_000_000_000n  // 0.1 ETH by default
   const chainId = opts.chainId ?? 11155111
@@ -98,7 +108,13 @@ function makeMockProvider(opts: MockProviderOpts = {}): any {
         err.reason = opts.simulateRevert
         throw err
       }
-      // Return encoded idByUsername result for all calls (simplification)
+      // sponsorBootstrap's fee quotes: lzQuote → MessagingFee(nativeFee,
+      // lzTokenFee), a small fee under the cap; the NetworkManager fee getters
+      // → (fee, feeAddress), 0 here.
+      const selector = typeof tx?.data === 'string' ? tx.data.slice(0, 10) : ''
+      const fixed = FEE_QUOTE_RESULTS[selector]
+      if (fixed) return fixed
+      // Return encoded idByUsername result for all other calls (simplification)
       return idEncoded
     },
     async broadcastTransaction(_signedTx: string): Promise<{ hash: string }> {
@@ -107,7 +123,8 @@ function makeMockProvider(opts: MockProviderOpts = {}): any {
         err.reason = opts.simulateRevert
         throw err
       }
-      return { hash: txHash }
+      // A mined, successful receipt with no logs (no minted tokenId to poke).
+      return { hash: txHash, wait: async () => ({ status: 1, logs: [] }) }
     },
     async estimateGas(): Promise<bigint> {
       return 200_000n

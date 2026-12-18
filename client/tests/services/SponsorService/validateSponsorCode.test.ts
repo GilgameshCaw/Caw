@@ -70,6 +70,11 @@ const prismaMock = {
       _createdRedemptions.push(args.data)
       return { id: _createdRedemptions.length }
     },
+    update: async (args: { where: { id: number }; data: object }) => {
+      const row = _createdRedemptions[args.where.id - 1] as Record<string, unknown>
+      Object.assign(row, args.data)
+      return row
+    },
   },
 }
 
@@ -125,7 +130,8 @@ class MockRedis {
 
 import {
   validateSponsorCode,
-  commitRedemption,
+  reserveRedemption,
+  finalizeRedemption,
   computeRedemptionBudget,
   _setRedisForTest,
   _setPrismaForTest,
@@ -279,7 +285,10 @@ describe('validateSponsorCode', () => {
 
   // ── Budget exceeded ──────────────────────────────────────────────────────
 
-  it('budget exceeded → BUDGET_EXCEEDED', async () => {
+  // The BUDGET_EXCEEDED gate was removed (validateSponsorCode step 10): fixed
+  // cross-chain costs exceed a small gift's USD value, so it rejected every
+  // small invite. A budget over the cap must not reject the code.
+  it('a budget over budgetCapUsdCents no longer rejects the code', async () => {
     _mockCode = makeCode({ budgetCapUsdCents: 100 })  // $1 cap
     const budget = {
       gasCostUsdCents: 80,
@@ -294,8 +303,7 @@ describe('validateSponsorCode', () => {
       '1.2.3.4',
       budget,
     )
-    expect(result.ok).to.equal(false)
-    if (!result.ok) expect(result.error).to.equal('BUDGET_EXCEEDED')
+    expect(result.ok).to.equal(true)
   })
 
   // ── usesRemaining = 0 ────────────────────────────────────────────────────
@@ -435,9 +443,9 @@ describe('validateSponsorCode', () => {
   })
 })
 
-// ─── commitRedemption tests ───────────────────────────────────────────────────
+// ─── reserveRedemption / finalizeRedemption tests ───────────────────────────────────────────────────
 
-describe('commitRedemption', () => {
+describe('reserveRedemption / finalizeRedemption', () => {
   before(() => {
     _setPrismaForTest(prismaMock as any)
   })
@@ -452,9 +460,14 @@ describe('commitRedemption', () => {
     _mockCode = null
   })
 
-  it('commits usesRemaining decrement + redemption row', async () => {
-    await commitRedemption({
-      codeHash: 'abc123',
+  it('reserve decrements usesRemaining and creates the row; finalize fills it', async () => {
+    _mockCode = makeCode({ codeHash: 'abc123', usesRemaining: 3 })
+    const id = await reserveRedemption({ codeHash: 'abc123' })
+    expect(id).to.equal(1)
+    expect(_updatedCodes).to.have.length(1)
+    expect((_createdRedemptions[0] as any).status).to.equal('reserved')
+    await finalizeRedemption({
+      redemptionId: id!,
       recipient: '0x' + 'a'.repeat(40),
       txHash: '0x' + 'b'.repeat(64),
       budget: {
@@ -465,8 +478,8 @@ describe('commitRedemption', () => {
         totalUsdCents: 95,
       },
     })
-    expect(_updatedCodes).to.have.length(1)
     expect(_createdRedemptions).to.have.length(1)
+    expect((_createdRedemptions[0] as any).status).to.equal('finalized')
     expect((_createdRedemptions[0] as any).totalUsdCents).to.equal(95)
   })
 })
