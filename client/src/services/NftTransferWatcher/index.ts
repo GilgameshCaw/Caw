@@ -14,6 +14,7 @@ import { makeVerifiedJsonRpcProvider, getL1HttpRpcUrl, getL1HttpRpcUrls, makeRes
 import { Service } from '../../Service'
 import { prisma } from '../../prismaClient'
 import { CAW_NAMES_ADDRESS } from '../../abi/addresses'
+import { readBlockCheckpoint, saveBlockCheckpoint } from '../../utils/blockCheckpoint'
 import { findOrCreateUser, StaleTokenError } from '../UserService'
 import { pruneTokenIdFromAllSessions } from '../../api/sessionStore'
 import dmWebSocketService from '../DmService/websocket'
@@ -282,10 +283,12 @@ export const nftTransferWatcherService: Service = {
       // what you want for this use case).
       const cpKey = checkpointKey(cfg.chainId, contractAddress)
       let lastBlock: number
-      const cp = await redis.get(cpKey)
+      // DB first, then Redis: see utils/blockCheckpoint.ts. A lost Redis key
+      // used to drop us to startBlock / the head and skip the blocks between.
+      const cp = await readBlockCheckpoint(redis, prisma, cpKey)
       if (cp) {
-        lastBlock = parseInt(cp, 10)
-        console.log(`[NftTransferWatcher] Resuming from checkpoint block ${lastBlock}`)
+        lastBlock = cp.block
+        console.log(`[NftTransferWatcher] Resuming from ${cp.source} checkpoint block ${lastBlock}`)
       } else if (cfg.startBlock !== undefined) {
         lastBlock = cfg.startBlock
         console.log(`[NftTransferWatcher] No checkpoint — starting from configured startBlock ${lastBlock}`)
@@ -437,7 +440,7 @@ export const nftTransferWatcherService: Service = {
               consecutiveFailures++
             } else {
               lastBlock = toBlock
-              await redis.set(cpKey, String(lastBlock))
+              await saveBlockCheckpoint(redis, prisma, cpKey, lastBlock)
               consecutiveFailures = 0
             }
           }
