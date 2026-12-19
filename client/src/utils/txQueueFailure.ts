@@ -3,6 +3,7 @@ import { countManager } from '../services/CountManager'
 import { decompressActionText } from './decompressActionText'
 import { createNotificationWithGroup } from '../services/NotificationService'
 import { sanitizeFailureReason } from './sanitizeFailureReason'
+import { readRecawUndoSnapshot, dropRecawUndoSnapshot } from './recawUndoSnapshot'
 
 /**
  * THE single choke point for marking a TxQueue row as failed.
@@ -257,15 +258,18 @@ async function cleanupOptimisticRows(
       // DELETE POST (hide:caw:{cawonce}): POST /api/actions flipped the
       // caw to HIDDEN and lowered cawCount before submitting. If the hide
       // never lands on chain, the post is still live on chain and on every
-      // other node, so put it back here. hide:recaw: is not undone: the
-      // optimistic path deletes the recaw row, so there is nothing to flip.
-      // "Cawonce already used" means the action most likely did land, so
-      // the hide stands; the indexer confirms it.
+      // other node, so put it back here. hide:recaw: is undone from the copy
+      // POST /api/actions kept before deleting the repost (see
+      // undoFailedRecawDelete). "Cawonce already used" means the action
+      // most likely did land, so the hide stands; the indexer confirms it.
       if (text.startsWith('hide:caw:') && !cawonceAlreadyUsed) {
         const targetCawonce = parseInt(text.slice('hide:caw:'.length), 10)
         if (!isNaN(targetCawonce) && targetCawonce >= 0) {
           await undoFailedHide(prisma, senderId, targetCawonce, txQueueId)
         }
+      }
+      if (text.startsWith('hide:recaw:') && !cawonceAlreadyUsed && cawonce != null) {
+        await undoFailedRecawDelete(prisma, senderId, cawonce, text, txQueueId)
       }
 
       if (text.startsWith('pi:')) {
@@ -363,6 +367,72 @@ async function undoFailedHide(
     }
   })
   console.log(`[markTxQueueFailed] Undid optimistic hide of caw ${caw.id} (sender ${senderId}, cawonce ${targetCawonce}): the hide failed`)
+}
+
+/**
+ * Put back the repost(s) POST /api/actions deleted for a hide:recaw: action
+ * that then failed on chain. Left alone when:
+ *   - the hide is confirmed on chain after all (an Action row at its cawonce);
+ *   - another hide:recaw: for the same post is still queued or in flight;
+ *   - the sender has reposted that post again since (a RECAW row exists).
+ */
+async function undoFailedRecawDelete(
+  prisma: PrismaClient,
+  senderId: number,
+  hideCawonce: number,
+  hideText: string,
+  failedTxQueueId?: number
+): Promise<void> {
+  const rows = await readRecawUndoSnapshot(prisma, senderId, hideCawonce)
+  if (!rows || rows.length === 0) return
+
+  const landed = await prisma.action.findFirst({
+    where: { senderId, cawonce: hideCawonce },
+    select: { id: true },
+  })
+  if (landed) {
+    await dropRecawUndoSnapshot(prisma, senderId, hideCawonce)
+    return
+  }
+
+  const inFlight = await prisma.txQueue.findMany({
+    where: {
+      senderId,
+      status: { notIn: ['failed', 'done', 'completed'] },
+      ...(failedTxQueueId != null ? { id: { not: failedTxQueueId } } : {}),
+    },
+    select: { payload: true },
+  })
+  if (inFlight.some(r => decompressActionText((r.payload as any)?.data?.text) === hideText)) return
+
+  const originalCawId = rows[0].originalCawId
+  if (originalCawId == null) return
+  const reposted = await prisma.caw.findFirst({
+    where: { userId: senderId, originalCawId, action: 'RECAW' },
+    select: { id: true },
+  })
+  if (reposted) {
+    await dropRecawUndoSnapshot(prisma, senderId, hideCawonce)
+    return
+  }
+
+  await prisma.$transaction(async (tx) => {
+    let restored = 0
+    for (const row of rows) {
+      const taken = await tx.caw.findFirst({
+        where: { OR: [{ id: row.id }, { userId: row.userId, cawonce: row.cawonce }] },
+        select: { id: true },
+      })
+      if (taken) continue
+      await tx.caw.create({ data: row as any })
+      restored++
+    }
+    if (restored > 0) {
+      await countManager.onRecawRestored(tx as any, { originalCawId, senderId, amount: restored })
+    }
+    await dropRecawUndoSnapshot(tx, senderId, hideCawonce)
+  })
+  console.log(`[markTxQueueFailed] Put back ${rows.length} repost row(s) of caw ${originalCawId} (sender ${senderId}): the undo failed`)
 }
 
 /**

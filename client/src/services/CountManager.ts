@@ -622,6 +622,27 @@ const countManager = {
   },
 
   // =========================================================================
+  // onRecawRestored
+  // Reverse of onRecawRemoved, for a repost whose optimistic undo is put
+  // back because the hide:recaw: action failed on chain.
+  // =========================================================================
+  async onRecawRestored(
+    tx: TxClient,
+    params: {
+      originalCawId: number
+      senderId: number
+      amount?: number
+    }
+  ): Promise<void> {
+    const amount = params.amount ?? 1
+    await safeIncrement(tx, 'Caw', 'id', params.originalCawId, 'recawCount', amount)
+    log(`recawCount +${amount} on caw ${params.originalCawId} (failed undo of user ${params.senderId}'s recaw)`)
+
+    await safeIncrement(tx, 'User', 'tokenId', params.senderId, 'recawCount', amount)
+    log(`recawCount +${amount} on user ${params.senderId} (failed undo of recaw of caw ${params.originalCawId})`)
+  },
+
+  // =========================================================================
   // onFollowRemoved
   // Called when a follow is deleted (unfollow action). Decrements
   // followingCount on the follower and followerCount on the target.

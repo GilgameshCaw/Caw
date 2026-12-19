@@ -160,6 +160,7 @@ function contentFingerprint(data: any): string {
 // is Redis-backed — the previous in-memory version was bypassable by
 // spreading requests across worker processes.
 import { checkFreeActionRate } from '../freeActionRateLimit'
+import { saveRecawUndoSnapshot } from '../../utils/recawUndoSnapshot'
 
 // Lazy-initialized read-only provider for on-chain session key verification
 let _readProvider: JsonRpcProvider | WebSocketProvider | null = null
@@ -959,6 +960,16 @@ router.post('/', async (req, res) => {
             })
             if (originalCaw) {
               await prisma.$transaction(async (tx) => {
+                // Keep a copy of what is deleted, so markTxQueueFailed can
+                // put the repost back if this hide:recaw: fails on chain
+                // (the repost is then still live on chain and on every other
+                // node). handleHideAction drops the copy once the hide lands.
+                const rows = await tx.caw.findMany({
+                  where: { userId: data.senderId, originalCawId: originalCaw.id, action: 'RECAW' }
+                })
+                if (rows.length > 0) {
+                  await saveRecawUndoSnapshot(tx, data.senderId, data.cawonce, rows)
+                }
                 const deleted = await tx.caw.deleteMany({
                   where: { userId: data.senderId, originalCawId: originalCaw.id, action: 'RECAW' }
                 })
