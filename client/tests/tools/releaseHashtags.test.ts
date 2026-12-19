@@ -116,4 +116,41 @@ const TAGS = ['relhtaga', 'relhtagb']
     expect(await counts()).to.deep.equal({ relhtaga: 0, relhtagb: 0 })
     expect(await prisma.cawHashtag.count({ where: { cawId: id } })).to.equal(0)
   })
+
+  // A FAILED caw can be confirmed by the indexer (set to SUCCESS) while a
+  // delete path is cleaning it up. The delete must then leave it, tags and all.
+  it('leaves a caw that was confirmed after it was selected', async () => {
+    const id = await post(1, 'late #relhtagA', 'FAILED')
+    const deleted = await prisma.$transaction(async (tx) => {
+      const seen = await tx.caw.findMany({ where: { id, status: 'FAILED' }, select: { id: true } })
+      expect(seen).to.have.length(1)
+      // Another connection confirms it and commits.
+      await prisma.caw.update({ where: { id }, data: { status: 'SUCCESS' } })
+      const locked = await hashtags.lockCawsForDelete(tx, seen.map(c => c.id), 'FAILED')
+      await hashtags.releaseHashtagsForCaws(tx, locked)
+      return tx.caw.deleteMany({ where: { id: { in: locked }, status: 'FAILED' } })
+    })
+    expect(deleted.count).to.equal(0)
+    expect((await counts()).relhtaga).to.equal(1)
+    expect(await prisma.cawHashtag.count({ where: { cawId: id } })).to.equal(1)
+  })
+
+  it('makes a confirmation that comes after the lock wait for the delete', async () => {
+    const id = await post(1, 'late #relhtagA', 'FAILED')
+    const order: string[] = []
+    let confirm: Promise<{ count: number }> | undefined
+    await prisma.$transaction(async (tx) => {
+      const locked = await hashtags.lockCawsForDelete(tx, [id], 'FAILED')
+      expect(locked).to.deep.equal([id])
+      confirm = prisma.caw.updateMany({ where: { id, status: 'FAILED' }, data: { status: 'SUCCESS' } })
+        .then(r => { order.push('confirm'); return r })
+      await new Promise(r => setTimeout(r, 300))
+      await hashtags.releaseHashtagsForCaws(tx, locked)
+      await tx.caw.deleteMany({ where: { id: { in: locked }, status: 'FAILED' } })
+      order.push('delete')
+    })
+    expect((await confirm!).count).to.equal(0)
+    expect(order).to.deep.equal(['delete', 'confirm'])
+    expect((await counts()).relhtaga).to.equal(0)
+  })
 })

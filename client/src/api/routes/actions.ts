@@ -4,7 +4,7 @@ import { createHash } from 'crypto'
 import { makeVerifiedJsonRpcProvider, makeVerifiedWebSocketProvider, getL2HttpRpcUrl } from '../../utils/rpcProvider'
 import SmlTxt from 'smltxt'
 import { prisma } from '../../prismaClient'
-import { releaseHashtagsForCaws } from '../../tools/hashtags'
+import { lockCawsForDelete, releaseHashtagsForCaws } from '../../tools/hashtags'
 
 // smltxt singleton for decompressing the `bytes text` field signed by clients.
 // `data.text` arrives as 0x-hex of compressed bytes — keep it that way for the
@@ -1165,9 +1165,10 @@ router.post('/', async (req, res) => {
               },
               select: { id: true },
             })
-            await releaseHashtagsForCaws(tx, stale.map(c => c.id))
+            const locked = await lockCawsForDelete(tx, stale.map(c => c.id), 'FAILED')
+            await releaseHashtagsForCaws(tx, locked)
             return tx.caw.deleteMany({
-              where: { id: { in: stale.map(c => c.id) }, status: 'FAILED' }
+              where: { id: { in: locked }, status: 'FAILED' }
             })
           })
           if (deleted.count > 0) {

@@ -129,6 +129,32 @@ export async function releaseHashtagsForCaws(
 }
 
 /**
+ * Lock the caws about to be deleted and return the ids that still have
+ * `status` (any status when omitted). Call it in the delete's transaction,
+ * after selecting the candidates and before releaseHashtagsForCaws().
+ *
+ * Without the lock, a caw selected as FAILED (or PENDING) can be confirmed
+ * by the indexer (handleCawAction sets it to SUCCESS) between the select
+ * and the delete. The status-checked delete then skips it, but its hashtags
+ * would already be released, leaving a live caw without them. FOR UPDATE
+ * waits for such a write and re-checks the status against its result, and a
+ * write that comes later waits until the delete has committed.
+ */
+export async function lockCawsForDelete(
+  db: Pick<TxClient, '$queryRaw'>,
+  cawIds: number[],
+  status?: 'FAILED' | 'PENDING',
+): Promise<number[]> {
+  if (cawIds.length === 0) return []
+  const rows = status
+    ? await db.$queryRaw<Array<{ id: number }>>`
+        SELECT id FROM "Caw" WHERE id = ANY(${cawIds}::int[]) AND status::text = ${status} FOR UPDATE`
+    : await db.$queryRaw<Array<{ id: number }>>`
+        SELECT id FROM "Caw" WHERE id = ANY(${cawIds}::int[]) FOR UPDATE`
+  return rows.map(r => r.id)
+}
+
+/**
  * Remove hashtag associations for a caw and update usage counts
  * Used when a caw is deleted or modified
  */
