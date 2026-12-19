@@ -17,6 +17,7 @@ import { CAW_NAMES_ADDRESS } from '../../abi/addresses'
 import { findOrCreateUser, StaleTokenError } from '../UserService'
 import { pruneTokenIdFromAllSessions } from '../../api/sessionStore'
 import dmWebSocketService from '../DmService/websocket'
+import { recordPrevOwnerHint } from '../../utils/sessionEpochSync'
 
 const Config = z.object({
   l1RpcUrl:            z.string().optional(),
@@ -414,6 +415,15 @@ export const nftTransferWatcherService: Service = {
                   })
                   // Reconcile any tentative DmIdentity row now that address changed.
                   reconcileDmIdentity(tokenId, toAddr).catch(() => {})
+                }
+                // The ledger kills the previous holder's Quick Sign sessions when
+                // this transfer reaches L2; ChainSync checks them then.
+                if (!isMint) {
+                  try {
+                    await recordPrevOwnerHint(prisma, tokenId, fromAddr)
+                  } catch (err: any) {
+                    console.warn(`[NftTransferWatcher] Could not record previous owner of tokenId=${tokenId}:`, err?.message)
+                  }
                 }
                 // Unconditional, idempotent prune: runs even when the address guard above
                 // skips the update (e.g. a previous attempt committed the address update

@@ -326,7 +326,10 @@ async function checkSessionKeyOnChain(
   // Make a live RPC call, then persist so future requests hit the fast path.
   try {
     const contract = await getReadContractAsync()
-    const session = await contract.sessions(owner, sessionAddr)
+    // validSession, not the raw sessions() getter: it zeroes a session whose
+    // epoch was bumped when the owner gave up a name, which sessions() still
+    // returns as live (the frontend's useSessionKey reads it the same way).
+    const session = await contract.validSession(owner, sessionAddr)
     const expirySec = Number(session.expiry)
     const scopeBitmap = Number(session.scopeBitmap)
     const spendLimit = BigInt(session.spendLimit?.toString() || '0')
