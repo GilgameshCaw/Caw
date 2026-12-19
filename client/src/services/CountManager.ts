@@ -228,6 +228,25 @@ const countManager = {
   },
 
   // =========================================================================
+  // onCawUnhidden
+  // Reverse of onCawHidden, for an optimistic hide whose on-chain hide:caw:
+  // action failed (see txQueueFailure.undoFailedHide). Same cases: only a
+  // top-level post or quote counts toward user.cawCount.
+  // =========================================================================
+  async onCawUnhidden(
+    tx: TxClient,
+    caw: {
+      userId: number
+      action: string
+      isReply?: boolean
+    }
+  ): Promise<void> {
+    if (caw.action === 'RECAW' || caw.isReply) return
+    await safeIncrement(tx, 'User', 'tokenId', caw.userId, 'cawCount')
+    log(`cawCount +1 on user ${caw.userId} (failed hide undone)`)
+  },
+
+  // =========================================================================
   // onReplyCreated
   // Called when a pending Reply record is created, linking a reply caw to its
   // parent. Increments commentCount on the parent caw.
@@ -600,6 +619,27 @@ const countManager = {
 
     await safeDecrement(tx, 'User', 'recawCount', 'tokenId', params.senderId, amount)
     log(`recawCount -${amount} on user ${params.senderId} (removed recaw of caw ${params.originalCawId})`)
+  },
+
+  // =========================================================================
+  // onRecawRestored
+  // Reverse of onRecawRemoved, for a repost whose optimistic undo is put
+  // back because the hide:recaw: action failed on chain.
+  // =========================================================================
+  async onRecawRestored(
+    tx: TxClient,
+    params: {
+      originalCawId: number
+      senderId: number
+      amount?: number
+    }
+  ): Promise<void> {
+    const amount = params.amount ?? 1
+    await safeIncrement(tx, 'Caw', 'id', params.originalCawId, 'recawCount', amount)
+    log(`recawCount +${amount} on caw ${params.originalCawId} (failed undo of user ${params.senderId}'s recaw)`)
+
+    await safeIncrement(tx, 'User', 'tokenId', params.senderId, 'recawCount', amount)
+    log(`recawCount +${amount} on user ${params.senderId} (failed undo of recaw of caw ${params.originalCawId})`)
   },
 
   // =========================================================================
