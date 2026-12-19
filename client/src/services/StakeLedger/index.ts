@@ -435,7 +435,13 @@ export async function recordAction(
     // one for the tip portion (recipients), one for the validator-tip
     // portion. This is what makes the outgoing chart legend usable.
     const recipientPortion = amountTotal - validatorTipWei
-    if (amountTotal > 0n) {
+    // The contract calls spendAndDistribute(sender, total, 0) whenever
+    // amounts is non-empty, even when the total is 0 (a WITHDRAW with
+    // amounts [X] or [X, 0]). That call still rewrites the sender's
+    // cawOwnership as 1e18 * floor(balance) / multiplier, which can drop
+    // a few wei of ownership. Skipping it on 0 leaves the node a few wei
+    // above the chain for that token.
+    {
       const senderOwn = getOwn(senderId)
       const senderBalBefore = balanceOf(senderOwn, localMultiplier)
       let r: ReturnType<typeof spendAndDistribute>
@@ -477,6 +483,18 @@ export async function recordAction(
           receiverId || (numRecipients > 0 ? Number(recipients[0]) : null),
         )
       }
+      if (amountTotal === 0n && r.senderOwnership !== senderOwn) {
+        // Rounding only (see above): record it so CawOwnershipCurrent
+        // keeps the same ownership as memory.
+        pushTouch(
+          senderId,
+          r.senderBalance - senderBalBefore,
+          r.senderOwnership,
+          r.senderBalance,
+          'ACTION_SPEND_VALIDATOR_TIP',
+          validatorId || null,
+        )
+      }
       if (validatorTipWei > 0n) {
         // Validator tip from the sender's perspective. Distinct reason
         // so the outgoing-spend chart can stack "Validator fees" as its
@@ -492,13 +510,16 @@ export async function recordAction(
       }
     }
 
-    // Validator receives the tip via addToBalance.
-    if (validatorTipWei > 0n) {
+    // Validator receives the tip via addToBalance. The contract makes this
+    // call whenever amounts carries a tip slot, a 0 tip included, and
+    // addToBalance rewrites ownership from floor(balance) as above.
+    const hasTipSlot = numAmounts === numRecipients + 1
+    if (validatorTipWei > 0n || hasTipSlot) {
       const valOwn = getOwn(validatorId)
       const valBalBefore = balanceOf(valOwn, localMultiplier)
       const val = addToBalance(valOwn, localMultiplier, validatorTipWei)
       setOwn(validatorId, val.ownership)
-      pushTouch(
+      if (validatorTipWei > 0n || val.ownership !== valOwn) pushTouch(
         validatorId,
         val.balance - valBalBefore,
         val.ownership,
