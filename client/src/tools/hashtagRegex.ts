@@ -28,12 +28,12 @@ export const HASHTAG_REGEX = new RegExp(`${HASHTAG_SIGIL_CLASS}(${TAG_CHAR_CLASS
 export const MENTION_REGEX = new RegExp(`${MENTION_SIGIL_CLASS}(${TAG_CHAR_CLASS}+)`, 'gu');
 
 /**
- * True if `body` (the part after `#` / `$` / `@`) is a valid tag — i.e. it
- * contains at least one non-digit character. Pure-digit bodies like `123` are
- * rejected so `#5` and `$100` render as plain text.
+ * A tag body must contain at least one Unicode letter,
+ * mark, or underscore, matching the frontend renderer.
+ * Bodies consisting only of Unicode numbers are rejected.
  */
 export function isValidTagBody(body: string): boolean {
-  return body.length > 0 && /[^0-9]/.test(body);
+  return body.length > 0 && /[\p{L}\p{M}_]/u.test(body);
 }
 
 /** Convenience: extract valid hashtag/cashtag bodies (lowercased, deduped). */
