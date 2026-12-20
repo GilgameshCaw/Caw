@@ -273,7 +273,11 @@ async function translateWithMyMemory(
       signal: AbortSignal.timeout(6000),
     })
 
-    if (!response.ok) return null
+    if (!response.ok) {
+      const details = await response.json().then((d: any) => d?.responseDetails).catch(() => '')
+      console.warn(`[translate:MyMemory] HTTP ${response.status}: ${details ?? ''}`)
+      return null
+    }
     const data = await response.json()
 
     // Status 200 with valid translatedText
