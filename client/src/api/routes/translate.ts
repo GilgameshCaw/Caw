@@ -135,9 +135,9 @@ async function translateWithGemini(
     if (!rawOutput) return null
 
     // Parse JSON output
+    // Strip markdown fences if Gemini still added them
+    const cleanJson = rawOutput.replace(/^```json\s*/i, '').replace(/^```\s*/i, '').replace(/\s*```$/, '').trim()
     try {
-      // Strip markdown fences if Gemini still added them
-      const cleanJson = rawOutput.replace(/^```json\s*/i, '').replace(/^```\s*/i, '').replace(/\s*```$/, '').trim()
       const parsed = JSON.parse(cleanJson)
       if (parsed?.text) {
         return {
@@ -146,6 +146,12 @@ async function translateWithGemini(
         }
       }
     } catch {
+      // Output that starts as JSON but does not parse (e.g. cut off at
+      // maxOutputTokens) is not a translation: fall through to the next provider.
+      if (cleanJson.startsWith('{')) {
+        console.warn(`[translate:Gemini] unparseable JSON output (finishReason ${data?.candidates?.[0]?.finishReason}, ${cleanJson.length} chars)`)
+        return null
+      }
       // Fallback: If not valid JSON, use entire output as translated text
       return {
         text: rawOutput,
