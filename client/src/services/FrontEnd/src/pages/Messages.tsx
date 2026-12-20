@@ -3284,7 +3284,7 @@ const MessagesPage: React.FC = () => {
                     // Auto-resize
                     const el = e.currentTarget
                     el.style.height = 'auto'
-                    const nextH = Math.min(el.scrollHeight, 96)
+                    const nextH = Math.min(el.scrollHeight, 240)
                     el.style.height = nextH + 'px'
 
                     // Keep message list bottom padding in sync with the
