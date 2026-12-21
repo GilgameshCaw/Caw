@@ -607,6 +607,24 @@ const MessagesPage: React.FC = () => {
     }, 1400)
   }
 
+  // Auto-resize the composer up to `cap`, and keep the message list bottom
+  // padding in sync with the fixed composer height (X-style: grow a bit,
+  // then scroll).
+  const resizeComposer = (el: HTMLTextAreaElement, cap: number) => {
+    el.style.height = 'auto'
+    const nextH = Math.min(el.scrollHeight, cap)
+    el.style.height = nextH + 'px'
+    requestAnimationFrame(() => {
+      const barH = composerBarRef.current?.getBoundingClientRect().height
+      const isExpanded = nextH > 44
+      setComposerChrome(prev => {
+        const padBottom = barH ? Math.ceil(barH + 16) : prev.padBottom
+        if (padBottom === prev.padBottom && isExpanded === prev.isExpanded) return prev
+        return { padBottom, isExpanded }
+      })
+    })
+  }
+
   // Handle send message
   const handleSendMessage = async () => {
     if (!newMessageContent.trim() || !selectedConversationId) return
@@ -3281,24 +3299,14 @@ const MessagesPage: React.FC = () => {
                   value={newMessageContent}
                   onChange={(e) => {
                     handleInputChange(e.target.value)
-                    // Auto-resize
-                    const el = e.currentTarget
-                    el.style.height = 'auto'
-                    const nextH = Math.min(el.scrollHeight, 96)
-                    el.style.height = nextH + 'px'
-
-                    // Keep message list bottom padding in sync with the
-                    // fixed composer height (X-style: grow a bit, then scroll).
-                    requestAnimationFrame(() => {
-                      const barH = composerBarRef.current?.getBoundingClientRect().height
-                      const isExpanded = nextH > 44
-                      setComposerChrome(prev => {
-                        const padBottom = barH ? Math.ceil(barH + 16) : prev.padBottom
-                        if (padBottom === prev.padBottom && isExpanded === prev.isExpanded) return prev
-                        return { padBottom, isExpanded }
-                      })
-                    })
+                    resizeComposer(e.currentTarget, 240)
                   }}
+                  // Phones (< 768px, as the list padding above): full height
+                  // only while typing, back to 96px once the composer loses
+                  // focus so the message list is readable again. Focus always
+                  // restores 240px (also after rotating to a wider screen).
+                  onFocus={(e) => resizeComposer(e.currentTarget, 240)}
+                  onBlur={(e) => { if (window.innerWidth < 768) resizeComposer(e.currentTarget, 96) }}
                   onKeyDown={(e) => {
                     if (e.key === 'Enter' && !e.shiftKey) {
                       e.preventDefault()
