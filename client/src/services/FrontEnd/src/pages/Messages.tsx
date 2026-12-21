@@ -3303,8 +3303,9 @@ const MessagesPage: React.FC = () => {
                   }}
                   // Phones (< 768px, as the list padding above): full height
                   // only while typing, back to 96px once the composer loses
-                  // focus so the message list is readable again.
-                  onFocus={(e) => { if (window.innerWidth < 768) resizeComposer(e.currentTarget, 240) }}
+                  // focus so the message list is readable again. Focus always
+                  // restores 240px (also after rotating to a wider screen).
+                  onFocus={(e) => resizeComposer(e.currentTarget, 240)}
                   onBlur={(e) => { if (window.innerWidth < 768) resizeComposer(e.currentTarget, 96) }}
                   onKeyDown={(e) => {
                     if (e.key === 'Enter' && !e.shiftKey) {
