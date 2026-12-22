@@ -1,5 +1,7 @@
 import assert from 'node:assert/strict'
+import { ethers } from 'ethers'
 import {
+  DEPOSITED_ABI,
   resolveExpectedStorageChainEid,
   resolveConfiguredStorageChainEid,
   buildDepositedEventFilter,
@@ -108,19 +110,19 @@ describe('DepositWatcher storageChainEid filter', () => {
   })
 
   it('4. passes topic3 expectedLzDestId to contract.filters.Deposited and drops mismatched lzDestId events in app-level filter', () => {
-    const filterCalls: Array<[number, null, number]> = []
+    const filterCalls: Array<[number, null, null, number]> = []
     const mockContract = {
       filters: {
-        Deposited(cawClientId: number, tokenId: null, lzDestId: number) {
-          filterCalls.push([cawClientId, tokenId, lzDestId])
-          return { topics: [cawClientId, tokenId, lzDestId] }
+        Deposited(cawClientId: number, tokenId: null, amount: null, lzDestId: number) {
+          filterCalls.push([cawClientId, tokenId, amount, lzDestId])
+          return { topics: [cawClientId, tokenId, amount, lzDestId] }
         },
       },
     }
 
     const filter = buildDepositedEventFilter(mockContract, 7, BASE_SEPOLIA_EID)
-    assert.deepEqual(filterCalls, [[7, null, BASE_SEPOLIA_EID]])
-    assert.deepEqual(filter, { topics: [7, null, BASE_SEPOLIA_EID] })
+    assert.deepEqual(filterCalls, [[7, null, null, BASE_SEPOLIA_EID]])
+    assert.deepEqual(filter, { topics: [7, null, null, BASE_SEPOLIA_EID] })
 
     // Simulate a provider that ignored topic3 and returned events for multiple EIDs
     const rawEvents: DepositedEventLike[] = [
@@ -245,5 +247,35 @@ describe('DepositWatcher storageChainEid filter', () => {
     assert.deepEqual(savedCheckpoints, [120])
     assert.equal(warnings.length, 1)
     assert.match(warnings[0], /0xwrong-eid/)
+  })
+
+  it('7. builds a valid topic filter with real DEPOSITED_ABI and ethers.Contract (and 3-arg call throws)', async () => {
+    const realContract = new ethers.Contract(ethers.ZeroAddress, DEPOSITED_ABI)
+    const expectedTopic0 = realContract.interface.getEvent('Deposited')!.topicHash
+    const clientId = 7
+    const eids = [
+      BASE_SEPOLIA_EID, // 40245 (Base Sepolia)
+      ARB_SEPOLIA_EID,  // 40231 (Arbitrum Sepolia)
+      30184,            // Base Mainnet
+      30101,            // Ethereum Mainnet
+    ]
+
+    for (const eid of eids) {
+      const filter = buildDepositedEventFilter(realContract as any, clientId, eid) as ethers.DeferredTopicFilter
+      const topics = await filter.getTopicFilter()
+
+      assert.equal(topics.length, 4)
+      assert.equal(topics[0], expectedTopic0)
+      assert.equal(topics[1], ethers.zeroPadValue(ethers.toBeHex(clientId), 32))
+      assert.equal(topics[2], null)
+      assert.equal(topics[3], ethers.zeroPadValue(ethers.toBeHex(eid), 32))
+    }
+
+    // Regression proof: the old 3-arg call passes expectedLzDestId into non-indexed `amount`
+    // (ethers v6 throws lazily when DeferredTopicFilter resolves).
+    await assert.rejects(
+      () => (realContract.filters.Deposited as any)(clientId, null, BASE_SEPOLIA_EID).getTopicFilter(),
+      /cannot filter non-indexed parameters/,
+    )
   })
 })

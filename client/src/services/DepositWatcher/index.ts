@@ -30,6 +30,7 @@ import { CAW_NAMES_ADDRESS } from '../../abi/addresses'
 import { recordDeposit, applyDepositToMemory } from '../StakeLedger'
 import { getNetworkId } from '../../utils/networkId'
 import {
+  DEPOSITED_ABI,
   NETWORK_MANAGER_EID_ABI,
   resolveExpectedStorageChainEid,
   buildDepositedEventFilter,
@@ -62,13 +63,6 @@ const CAW_CLIENT_ID = (() => {
   }
   return n
 })()
-
-// Match the event signature emitted by L1 CawProfile.deposit() and the
-// networkManager() view used to resolve this network's canonical storageChainEid.
-const DEPOSITED_ABI = [
-  'event Deposited(uint32 indexed cawClientId, uint32 indexed tokenId, uint256 amount, uint32 indexed lzDestId, address depositor)',
-  'function networkManager() view returns (address)',
-]
 
 const checkpointKey = (chainId: number, contract: string) =>
   `deposit-watcher:${chainId}:${contract.toLowerCase()}:last-block`

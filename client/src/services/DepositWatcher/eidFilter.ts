@@ -7,6 +7,13 @@
 import { ethers } from 'ethers'
 import { lzEids, type ChainKey, type Env } from '../../abi/deployments'
 
+// Match the event signature emitted by L1 CawProfile.deposit() and the
+// networkManager() view used to resolve this network's canonical storageChainEid.
+export const DEPOSITED_ABI = [
+  'event Deposited(uint32 indexed cawClientId, uint32 indexed tokenId, uint256 amount, uint32 indexed lzDestId, address depositor)',
+  'function networkManager() view returns (address)',
+]
+
 export const NETWORK_MANAGER_EID_ABI = [
   'function getStorageChainEid(uint32 networkId) view returns (uint32)',
 ]
@@ -102,13 +109,14 @@ export async function resolveExpectedStorageChainEid(
 
 export interface DepositedFilterContract {
   filters: {
-    Deposited(cawClientId: number, tokenId: null, lzDestId: number): unknown
+    Deposited(cawClientId: number, tokenId: null, amount: null, lzDestId: number): unknown
   }
 }
 
 /**
  * Builds the RPC-level eth_getLogs filter locking both topic1 (cawClientId)
  * and topic3 (lzDestId) to this network's canonical storageChainEid.
+ * Note: `amount` (3rd event parameter) is non-indexed and must be passed as null.
  */
 export function buildDepositedEventFilter(
   contract: DepositedFilterContract,
@@ -120,7 +128,7 @@ export function buildDepositedEventFilter(
       `[DepositWatcher] Cannot build Deposited filter with invalid expectedLzDestId=${String(expectedLzDestId)}`,
     )
   }
-  return contract.filters.Deposited(clientId, null, expectedLzDestId)
+  return contract.filters.Deposited(clientId, null, null, expectedLzDestId)
 }
 
 export interface DepositedEventLike {
