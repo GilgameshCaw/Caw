@@ -5598,6 +5598,7 @@ console.log("succeededKeys", succeededKeys)
               if (!claimedLock) return
 
               console.log(`[Monitor] Resolving challenge for submission ${submissionId} checkpoint ${cpId}...`)
+              let resolveTxHash: string | undefined
               try {
                 const gasLimit = await resolveChallengeGasLimit(
                   archiveW,
@@ -5607,11 +5608,21 @@ console.log("succeededKeys", succeededKeys)
                   proof,
                 )
                 const resolveTx = await archiveW.resolveChallenge(submissionId, cpId, claimedHash, proof, { gasLimit })
+                resolveTxHash = resolveTx.hash
                 const resolveReceipt = await resolveTx.wait()
-                console.log(`[Monitor] SLASHED submission ${submissionId}! tx: ${resolveReceipt?.hash}`)
-                await releaseChallengeLock('resolve', submissionId, cpId, 'success', resolveReceipt?.hash, resolveHolder)
+                console.log(`[Monitor] SLASHED submission ${submissionId}! tx: ${resolveReceipt?.hash ?? resolveTxHash}`)
+                await releaseChallengeLock('resolve', submissionId, cpId, 'success', resolveReceipt?.hash ?? resolveTxHash, resolveHolder)
               } catch (e) {
-                await releaseChallengeLock('resolve', submissionId, cpId, 'error', undefined, resolveHolder)
+                await releaseChallengeLock(
+                  'resolve',
+                  submissionId,
+                  cpId,
+                  'error',
+                  resolveTxHash,
+                  resolveHolder,
+                  undefined,
+                  resolveTxHash ? { preserveExpiry: true } : undefined,
+                )
                 throw e
               }
             } catch (resolveErr: any) {
@@ -5811,6 +5822,7 @@ console.log("succeededKeys", succeededKeys)
               const claimed = await tryClaimChallengeLock('slashIncoherent', submissionId, 0, lockHolder, 10 * 60 * 1000)
               if (!claimed) continue
 
+              let slashTxHash: string | undefined
               try {
                 // Fetch the originating submitReplication tx via ActionsArchived
                 // event (chunked scan — free RPCs cap eth_getLogs at 50K blocks),
@@ -5866,12 +5878,22 @@ console.log("succeededKeys", succeededKeys)
                   submissionId, submitterPackedHex, submitterR, entryHash,
                   { gasLimit: 10_000_000 },
                 )
+                slashTxHash = slashTx.hash
                 const slashReceipt = await slashTx.wait()
-                console.log(`[Monitor] Mode A SLASHED submission ${submissionId}! tx: ${slashReceipt?.hash}`)
-                await releaseChallengeLock('slashIncoherent', submissionId, 0, 'success', slashReceipt?.hash, lockHolder)
+                console.log(`[Monitor] Mode A SLASHED submission ${submissionId}! tx: ${slashReceipt?.hash ?? slashTxHash}`)
+                await releaseChallengeLock('slashIncoherent', submissionId, 0, 'success', slashReceipt?.hash ?? slashTxHash, lockHolder)
               } catch (e: any) {
                 console.error(`[Monitor] slashIncoherentRoot failed for ${submissionId}: ${e?.shortMessage || e?.message}`)
-                await releaseChallengeLock('slashIncoherent', submissionId, 0, 'error', undefined, lockHolder)
+                await releaseChallengeLock(
+                  'slashIncoherent',
+                  submissionId,
+                  0,
+                  'error',
+                  slashTxHash,
+                  lockHolder,
+                  undefined,
+                  slashTxHash ? { preserveExpiry: true } : undefined,
+                )
               }
               continue
             }

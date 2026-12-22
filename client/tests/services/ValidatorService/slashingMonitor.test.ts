@@ -1100,4 +1100,52 @@ describe('ValidatorService slashing monitor fixes', () => {
     expect(persistentCalls).to.equal(2)
     expect(droppedRes.outcome).to.equal('dropped_can_retry')
   })
+
+  it('preserves lock TTL on post-send error (txHash present) and expires immediately on pre-send error for resolve and slashIncoherent', async () => {
+    const updates: Array<{ where: any; data: any }> = []
+    const mockDb = {
+      challengeLock: {
+        updateMany: async (args: any) => {
+          updates.push({ where: args.where, data: args.data })
+          return { count: 1 }
+        },
+      },
+    }
+
+    // Post-send error (resolve): txHash preserved and expiresAt untouched (TTL kept)
+    const okPostResolve = await releaseChallengeLock(
+      'resolve', 301, 2, 'error', '0xresolve_pending', '0xholder', mockDb as any, { preserveExpiry: true },
+    )
+    expect(okPostResolve).to.equal(true)
+    expect(updates[0].data).to.deep.equal({ outcome: 'error', txHash: '0xresolve_pending' })
+    expect(updates[0].data.expiresAt).to.equal(undefined)
+
+    // Pre-send error (resolve): txHash null and expiresAt reset to epoch 0
+    const okPreResolve = await releaseChallengeLock(
+      'resolve', 301, 2, 'error', undefined, '0xholder', mockDb as any, undefined,
+    )
+    expect(okPreResolve).to.equal(true)
+    expect(updates[1].data.outcome).to.equal('error')
+    expect(updates[1].data.txHash).to.equal(null)
+    expect(updates[1].data.expiresAt).to.be.instanceOf(Date)
+    expect(updates[1].data.expiresAt.getTime()).to.equal(0)
+
+    // Post-send error (slashIncoherent): txHash preserved and expiresAt untouched (TTL kept)
+    const okPostSlash = await releaseChallengeLock(
+      'slashIncoherent', 302, 0, 'error', '0xslash_pending', '0xholder', mockDb as any, { preserveExpiry: true },
+    )
+    expect(okPostSlash).to.equal(true)
+    expect(updates[2].data).to.deep.equal({ outcome: 'error', txHash: '0xslash_pending' })
+    expect(updates[2].data.expiresAt).to.equal(undefined)
+
+    // Pre-send error (slashIncoherent): txHash null and expiresAt reset to epoch 0
+    const okPreSlash = await releaseChallengeLock(
+      'slashIncoherent', 302, 0, 'error', undefined, '0xholder', mockDb as any, undefined,
+    )
+    expect(okPreSlash).to.equal(true)
+    expect(updates[3].data.outcome).to.equal('error')
+    expect(updates[3].data.txHash).to.equal(null)
+    expect(updates[3].data.expiresAt).to.be.instanceOf(Date)
+    expect(updates[3].data.expiresAt.getTime()).to.equal(0)
+  })
 })
