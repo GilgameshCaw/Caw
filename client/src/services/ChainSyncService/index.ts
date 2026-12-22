@@ -6,6 +6,7 @@ import { JsonRpcProvider, Contract, verifyTypedData, AbiCoder, dataSlice, id as 
 import { makeVerifiedJsonRpcProvider, getL1HttpRpcUrl, getL2HttpRpcUrl, getEthMainnetHttpRpcUrl, redactRpcUrl, isConnectionError } from '../../utils/rpcProvider'
 import { cawNetworkManagerAbi, cawProfileAbi } from '../../abi/generated'
 import { NETWORK_MANAGER_ADDRESS, CAW_NAMES_L2_ADDRESS, CAW_PAIR_ADDRESS, CAW_ADDRESS, CAW_NAMES_ADDRESS } from '../../abi/addresses'
+import { invalidateSessionsAfterOwnerSet, markOwnerSetPending, retryPendingOwnerSets } from '../../utils/sessionEpochSync'
 
 // Mainnet token addresses for price fetching (distinct from testnet contract addresses)
 const MAINNET_CAW_ADDRESS = '0xf3b9569F82B18aEf890De263B84189bd33EBe452'
@@ -799,6 +800,8 @@ const CAW_NAME_L2_EVENT_ABI = [
   'event SessionCreated(address indexed owner, address indexed sessionKey, uint64 expiry, uint8 scopeBitmap, uint256 spendLimit, uint64 perActionTipRate)',
   'event SessionRevoked(address indexed owner, address indexed sessionKey)',
   'event Authenticated(uint32 cawClientId, uint32 tokenId)',
+  'event OwnerSet(uint32 tokenId, address newOwner)',
+  'function validSession(address owner, address sessionKey) view returns (tuple(uint64 expiry, uint8 scopeBitmap, uint32 epoch, uint64 perActionTipRate, uint32 profileId, uint256 spendLimit))',
 ] as const
 
 // Key used in the ChainData table to track the last L2 block we indexed up through
@@ -976,6 +979,33 @@ async function handleAuthenticated(args: any) {
   }
 }
 
+// A name changed hands on L2: the ledger bumped the previous holder's session
+// epoch without emitting SessionRevoked. See utils/sessionEpochSync.ts.
+function validSessionReader(contract: Contract) {
+  return async (owner: string, key: string) => {
+    const s = await contract.validSession(owner, key)
+    return { expiry: BigInt((s?.expiry ?? s?.[0] ?? 0).toString()) }
+  }
+}
+
+async function handleOwnerSet(contract: Contract, args: any) {
+  const tokenId = Number(args.tokenId)
+  const newOwner = String(args.newOwner)
+  try {
+    const n = await invalidateSessionsAfterOwnerSet(prisma, validSessionReader(contract), tokenId, newOwner)
+    if (n > 0) console.log(`[ChainSync:L2Events] tokenId=${tokenId} changed hands: marked ${n} session key(s) of the previous holder revoked`)
+  } catch (err: any) {
+    console.error(`[ChainSync:L2Events] Failed to sync session epochs for tokenId=${tokenId}:`, err.message)
+    // The cursor still advances past this event, so leave a note for
+    // retryPendingOwnerSets() on the next tick.
+    try {
+      await markOwnerSetPending(prisma, tokenId, newOwner)
+    } catch (markErr: any) {
+      console.error(`[ChainSync:L2Events] Could not queue session-epoch retry for tokenId=${tokenId}:`, markErr.message)
+    }
+  }
+}
+
 async function syncL2Events(): Promise<void> {
   if (!l2Provider) {
     console.log('[ChainSync:L2Events] Skipping — L2 provider not available')
@@ -983,6 +1013,14 @@ async function syncL2Events(): Promise<void> {
   }
 
   const contract = new Contract(CAW_NAMES_L2_ADDRESS, CAW_NAME_L2_EVENT_ABI as any, l2Provider)
+
+  // OwnerSet events whose session check could not finish on an earlier tick.
+  try {
+    const n = await retryPendingOwnerSets(prisma, validSessionReader(contract))
+    if (n > 0) console.log(`[ChainSync:L2Events] Session-epoch retry: marked ${n} session key(s) revoked`)
+  } catch (err: any) {
+    console.error('[ChainSync:L2Events] Session-epoch retry failed:', err.message)
+  }
 
   // Determine starting block
   let fromBlock = await getLastSyncedL2Block()
@@ -1008,12 +1046,14 @@ async function syncL2Events(): Promise<void> {
       const created = await contract.queryFilter(contract.filters.SessionCreated(), cursor, toBlock)
       const revoked = await contract.queryFilter(contract.filters.SessionRevoked(), cursor, toBlock)
       const authed = await contract.queryFilter(contract.filters.Authenticated(), cursor, toBlock)
+      const owners = await contract.queryFilter(contract.filters.OwnerSet(), cursor, toBlock)
 
       // Process in block/logIndex order to handle a revoke+create in the same block correctly
       const combined = [
         ...created.map(e => ({ ev: e, kind: 'created' as const })),
         ...revoked.map(e => ({ ev: e, kind: 'revoked' as const })),
         ...authed.map(e => ({ ev: e, kind: 'authed' as const })),
+        ...owners.map(e => ({ ev: e, kind: 'owner' as const })),
       ].sort((a, b) => {
         if (a.ev.blockNumber !== b.ev.blockNumber) return a.ev.blockNumber - b.ev.blockNumber
         return ((a.ev as any).index ?? (a.ev as any).logIndex ?? 0) - ((b.ev as any).index ?? (b.ev as any).logIndex ?? 0)
@@ -1025,6 +1065,7 @@ async function syncL2Events(): Promise<void> {
         if (kind === 'created') await handleSessionCreated(args)
         else if (kind === 'revoked') await handleSessionRevoked(args)
         else if (kind === 'authed') await handleAuthenticated(args)
+        else if (kind === 'owner') await handleOwnerSet(contract, args)
       }
 
       totalEvents += combined.length
