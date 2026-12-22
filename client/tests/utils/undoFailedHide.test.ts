@@ -24,16 +24,23 @@ function makeDb(opts: {
   confirmedTexts?: string[]       // plaintexts of confirmed OTHER actions by the sender
   queuedTexts?: string[]          // plaintexts of other non-terminal TxQueue rows
   isReply?: boolean
+  landedOwnCawonce?: boolean       // an Action row exists at the failed hide's own cawonce
 } = {}) {
   const db = {
-    caw: { id: 100, userId: SENDER, cawonce: CAWONCE, action: 'CAW', status: opts.status ?? 'HIDDEN' },
+    caw: { id: 100, userId: SENDER, cawonce: CAWONCE, action: 'CAW', status: opts.status ?? 'HIDDEN', createdAt: new Date(1_700_000_000_000) },
     cawCount: 4,
     failedRow: { id: 1, status: 'processing' },
+    locked: [] as number[],
+    actionScans: [] as any[],
   }
   const queued = (opts.queuedTexts ?? []).map((t, i) => ({ id: 10 + i, payload: { data: { text: compress(t) } } }))
   const prisma: any = {
     async $transaction(cb: any) { return cb(prisma) },
     async $executeRawUnsafe() { return 0 },
+    async $queryRaw(strings: TemplateStringsArray, ...values: any[]) {
+      if (strings.join('?').includes('FOR UPDATE')) db.locked.push(values[0])
+      return []
+    },
     txQueue: {
       async findUnique() { return { batchId: null } },
       async update({ data }: any) { Object.assign(db.failedRow, data) },
@@ -64,7 +71,11 @@ function makeDb(opts: {
       },
     },
     action: {
-      async findMany() { return (opts.confirmedTexts ?? []).map(t => ({ data: { text: compress(t) } })) },
+      async findFirst({ where }: any) { return opts.landedOwnCawonce && where.senderId === SENDER && where.cawonce === 50 ? { id: 9 } : null },
+      async findMany(args: any) {
+        db.actionScans.push(args)
+        return (opts.confirmedTexts ?? []).map(t => ({ data: { text: compress(t) } }))
+      },
     },
     notification: { async findFirst() { return null }, async create() { return { id: 1 } } },
     notificationGroup: { async upsert() { return { id: 1 } }, async findFirst() { return null }, async create() { return { id: 1 } }, async update() { return {} } },
@@ -129,6 +140,21 @@ describe('markTxQueueFailed / failed post deletion', () => {
     const { db, prisma } = makeDb()
     await failHide(prisma, 'Cawonce already used')
     expect(db.caw.status).to.equal('HIDDEN')
+  })
+
+  it('keeps it hidden when this very hide landed after all (Action at its own cawonce)', async () => {
+    const { db, prisma } = makeDb({ landedOwnCawonce: true })
+    await failHide(prisma)
+    expect(db.caw.status).to.equal('HIDDEN')
+  })
+
+  it('locks the caw row and bounds the confirmed-hide scan', async () => {
+    const { db, prisma } = makeDb()
+    await failHide(prisma)
+    expect(db.locked).to.deep.equal([100])
+    expect(db.actionScans).to.have.length(1)
+    expect(db.actionScans[0].take).to.equal(200)
+    expect(db.actionScans[0].where.createdAt.gte).to.deep.equal(db.caw.createdAt)
   })
 
   it('ignores a confirmed hide of a different post', async () => {

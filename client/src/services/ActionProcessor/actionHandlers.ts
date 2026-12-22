@@ -1693,9 +1693,7 @@ async function handleHideAction(
     }
 
     // The hide landed: the copy kept for a failed undo is no longer needed.
-    if (rawAction.cawonce != null) {
-      await dropRecawUndoSnapshot(tx, senderId, Number(rawAction.cawonce))
-    }
+    await dropRecawUndoSnapshot(tx, senderId, originalCaw.id)
 
     // Runs whether or not a row was deleted here: on the node the undo was
     // sent from, POST /api/actions already deleted the row (deleted.count is

@@ -968,7 +968,7 @@ router.post('/', async (req, res) => {
                   where: { userId: data.senderId, originalCawId: originalCaw.id, action: 'RECAW' }
                 })
                 if (rows.length > 0) {
-                  await saveRecawUndoSnapshot(tx, data.senderId, data.cawonce, rows)
+                  await saveRecawUndoSnapshot(tx, data.senderId, originalCaw.id, rows)
                 }
                 const deleted = await tx.caw.deleteMany({
                   where: { userId: data.senderId, originalCawId: originalCaw.id, action: 'RECAW' }
