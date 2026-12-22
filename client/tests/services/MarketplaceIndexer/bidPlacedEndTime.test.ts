@@ -1,10 +1,13 @@
 import { expect } from 'chai'
 import {
+  MAX_SAFE_UNIX_SECONDS,
   buildBidPlacedListingUpdate,
   processBidPlacedEvent,
   type BidPlacedDeps,
   type OutbidNotificationParams,
 } from '../../../src/services/MarketplaceIndexerService/bidListingUpdate'
+
+const MAX_SAFE_ISO = '9999-12-31T23:59:59.000Z'
 
 describe('MarketplaceIndexerService buildBidPlacedListingUpdate', () => {
   it('includes updated endTime Date when onChainEndTime > 0n (anti-snipe extension)', () => {
@@ -25,6 +28,23 @@ describe('MarketplaceIndexerService buildBidPlacedListingUpdate', () => {
       highestBidder: '0xdef',
     })
     expect('endTime' in res).to.equal(false)
+  })
+
+  it('keeps MAX_SAFE_UNIX_SECONDS exact and clamps overflowing/uint64-max endTime values', () => {
+    const atLimit = buildBidPlacedListingUpdate('1000000000000000000', '0xabc', MAX_SAFE_UNIX_SECONDS)
+    expect(atLimit.endTime).to.be.instanceOf(Date)
+    expect(Number.isNaN(atLimit.endTime!.getTime())).to.equal(false)
+    expect(atLimit.endTime!.toISOString()).to.equal(MAX_SAFE_ISO)
+
+    const aboveLimit = buildBidPlacedListingUpdate('1000000000000000000', '0xabc', 253_402_300_800n)
+    expect(aboveLimit.endTime).to.be.instanceOf(Date)
+    expect(Number.isNaN(aboveLimit.endTime!.getTime())).to.equal(false)
+    expect(aboveLimit.endTime!.toISOString()).to.equal(MAX_SAFE_ISO)
+
+    const uint64Max = buildBidPlacedListingUpdate('1000000000000000000', '0xabc', 18_446_744_073_709_551_615n)
+    expect(uint64Max.endTime).to.be.instanceOf(Date)
+    expect(Number.isNaN(uint64Max.endTime!.getTime())).to.equal(false)
+    expect(uint64Max.endTime!.toISOString()).to.equal(MAX_SAFE_ISO)
   })
 })
 
@@ -144,5 +164,19 @@ describe('MarketplaceIndexerService processBidPlacedEvent', () => {
       highestBid: '2000000000000000000',
       highestBidder: '0xnew',
     })
+  })
+
+  it('(d) clamps overflowing onChain.endTime (253_402_300_800n) passed to marketplaceListing.update', async () => {
+    const { deps, calls } = makeDeps(async () => ({ endTime: 253_402_300_800n }))
+
+    await processBidPlacedEvent(
+      { listingId: 42, bidder: '0xnew', amount: '2000000000000000000', txHash: '0xtx4' },
+      deps,
+    )
+
+    expect(calls.listingUpdate).to.have.length(1)
+    expect(calls.listingUpdate[0].data.endTime).to.be.instanceOf(Date)
+    expect(Number.isNaN(calls.listingUpdate[0].data.endTime!.getTime())).to.equal(false)
+    expect(calls.listingUpdate[0].data.endTime!.toISOString()).to.equal(MAX_SAFE_ISO)
   })
 })

@@ -1,3 +1,8 @@
+// Max Unix timestamp representable as a 4-digit ISO year (9999-12-31T23:59:59.000Z),
+// matching #725's toSafeTimestampDate ceiling so out-of-range uint64 endTimes never
+// produce Invalid Date or fail Prisma/PostgreSQL timestamp writes.
+export const MAX_SAFE_UNIX_SECONDS = 253_402_300_799n
+
 /**
  * Build the Prisma update payload for MarketplaceListing when a BidPlaced event
  * is processed. Syncs `endTime` from on-chain listing state when positive so
@@ -13,7 +18,8 @@ export function buildBidPlacedListingUpdate(
     highestBidder: bidder,
   }
   if (onChainEndTime > 0n) {
-    data.endTime = new Date(Number(onChainEndTime) * 1000)
+    const clamped = onChainEndTime > MAX_SAFE_UNIX_SECONDS ? MAX_SAFE_UNIX_SECONDS : onChainEndTime
+    data.endTime = new Date(Number(clamped) * 1000)
   }
   return data
 }
