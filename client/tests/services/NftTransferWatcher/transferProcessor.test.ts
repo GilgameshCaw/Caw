@@ -327,4 +327,35 @@ describe('NftTransferWatcher transferProcessor', () => {
     assert.equal(h.updatedAddresses.length, 0)
     assert.equal(h.dmIdentities.get(100)?.revoked, false)
   })
+
+  it('11. retries reconcileDmIdentity on multi-transfer batch when User.address was already updated to canonical owner', async () => {
+    const h = createHarness({
+      initialUsers: { 110: ALICE },
+      initialDmIdentities: {
+        110: { relayedWalletAddress: ALICE, revoked: false },
+      },
+      onChainOwners: { 110: CHARLIE },
+      failDmUpdateOnce: true,
+    })
+
+    const events: TransferEventLike[] = [
+      { args: [ALICE, BOB, 110n] },
+      { args: [BOB, CHARLIE, 110n] },
+    ]
+
+    // Tick 1: User.address updates to Charlie, then dmIdentity.update throws -> anyFailed=true
+    const res1 = await processTransferEventsBatch(events, h.deps)
+    assert.equal(res1.anyFailed, true)
+    assert.equal(h.users.get(110)?.address, CHARLIE)
+    assert.deepEqual(h.updatedAddresses, [{ tokenId: 110, address: CHARLIE }])
+    assert.equal(h.dmIdentities.get(110)?.revoked, false)
+
+    // Tick 2 (retry): User.address is already Charlie so updateUserAddress is skipped,
+    // but reconcileDmIdentity still runs and revokes Alice's tentative row.
+    const res2 = await processTransferEventsBatch(events, h.deps)
+    assert.equal(res2.anyFailed, false)
+    assert.equal(h.users.get(110)?.address, CHARLIE)
+    assert.deepEqual(h.updatedAddresses, [{ tokenId: 110, address: CHARLIE }])
+    assert.equal(h.dmIdentities.get(110)?.revoked, true)
+  })
 })

@@ -185,8 +185,8 @@ export async function processTransferEventsBatch(
         if (user.address.toLowerCase() !== canonicalOwner) {
           log(`[NftTransferWatcher] tokenId=${tokenId} transferred: ${user.address} → ${canonicalOwner}`)
           await deps.updateUserAddress(tokenId, canonicalOwner)
-          await reconcileDmIdentity(deps.dmIdentity, tokenId, canonicalOwner, warn)
         }
+        await reconcileDmIdentity(deps.dmIdentity, tokenId, canonicalOwner, warn)
       } else if (summary.sawTransfer) {
         // User.address already matches summary.latestToAddr (e.g. a previous
         // tick committed User.address before reconcileDmIdentity failed).
