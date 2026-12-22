@@ -23,6 +23,7 @@ import { cawToEthCached, isPriceFresh } from '../ChainSyncService'
 import { markTxQueueFailed as sharedMarkTxQueueFailed } from '../../utils/txQueueFailure'
 import { incrementSessionSpent } from '../../utils/sessionSpendTracker'
 import { span } from '../../utils/trace'
+import { explicitValidatorTip, recipientPaymentToValidator } from '../../utils/explicitValidatorTip'
 import { requireValidatorSigner, type ValidatorSigner } from '../../utils/signer'
 
 // ABI for the new packed-calldata CawActions functions
@@ -855,12 +856,17 @@ function calculateMinimumTip(): bigint {
 
 /**
  * Check if an action's tip qualifies for priority processing (skip batch wait).
- * @param action The action data (tip is last element of amounts array)
+ * @param action The action data (explicit tip = last amount, only when
+ *               amounts has a tip slot; see explicitValidatorTip)
+ * @param validatorId This validator's profile id. Recipient transfers to it
+ *               count too (see recipientPaymentToValidator). The session
+ *               implicit tip is not read here, as before.
  */
-function isPriorityAction(action: any): boolean {
-  const amounts = action.amounts || []
-  if (amounts.length === 0) return false
-  const tip = BigInt(amounts[amounts.length - 1] || '0')
+function isPriorityAction(action: any, validatorId?: number): boolean {
+  const explicit = explicitValidatorTip(action)
+  const toValidator = recipientPaymentToValidator(action, validatorId)
+  if (explicit === null && toValidator === 0n) return false
+  const tip = (explicit ?? 0n) + toValidator
   return tip >= liveSettings.priorityTip
 }
 
@@ -885,6 +891,7 @@ function isPriorityAction(action: any): boolean {
 async function validateActionTip(
   action: any,
   entryImplicitTip?: bigint | null,
+  validatorId?: number,
 ): Promise<{ valid: boolean; reason?: string; required?: bigint; provided?: bigint }> {
   // Effective floor = max(network-wide minimum, this validator's own floor).
   // The network minimum (calculateMinimumTip) prevents free-riding across all
@@ -894,24 +901,34 @@ async function validateActionTip(
   const validatorFloor = liveSettings.minAcceptableTipCAW
   const requiredTip = networkRequired > validatorFloor ? networkRequired : validatorFloor
 
-  // Get the tip from the action's amounts array (last element is the tip)
-  const amounts = action.amounts || []
-  if (amounts.length === 0) {
+  // The explicit tip is the last amount only when amounts has a tip slot
+  // (amounts.length == recipients.length + 1). Without one, every amount
+  // goes to a recipient and the contract pays the validator the session's
+  // implicit tip, if any — the same as an action with empty amounts.
+  // Either way, a recipient transfer addressed to this validator's own
+  // profile is credited to it by the contract, so it counts as well (the
+  // wallet-signed sponsor-invite purchase pays the validator this way).
+  const explicitTip = explicitValidatorTip(action)
+  const toValidator = recipientPaymentToValidator(action, validatorId)
+  if (explicitTip === null) {
     // Session-key fast path — implicit tip pre-resolved at submission.
     if (entryImplicitTip !== null && entryImplicitTip !== undefined) {
-      if (entryImplicitTip === 0n && liveSettings.acceptZeroTip) return { valid: true }
-      if (entryImplicitTip < requiredTip) {
+      const provided = entryImplicitTip + toValidator
+      if (provided === 0n && liveSettings.acceptZeroTip) return { valid: true }
+      if (provided < requiredTip) {
         return {
           valid: false,
-          reason: `Insufficient implicit session tip: ${entryImplicitTip.toString()} < ${requiredTip.toString()} CAW`,
+          reason: `Insufficient implicit session tip: ${provided.toString()} < ${requiredTip.toString()} CAW`,
           required: requiredTip,
-          provided: entryImplicitTip,
+          provided,
         }
       }
-      return { valid: true, required: requiredTip, provided: entryImplicitTip }
+      return { valid: true, required: requiredTip, provided }
     }
-    // No amounts and no implicit tip — only acceptable if this validator
-    // opts into zero-tip processing.
+  }
+  if (explicitTip === null && toValidator === 0n) {
+    // No tip slot, no implicit tip and nothing paid to this validator —
+    // only acceptable if this validator opts into zero-tip processing.
     if (liveSettings.acceptZeroTip) {
       return { valid: true }
     }
@@ -923,7 +940,7 @@ async function validateActionTip(
     }
   }
 
-  const providedTip = BigInt(amounts[amounts.length - 1] || '0')
+  const providedTip = (explicitTip ?? 0n) + toValidator
 
   // Zero-tip path: opt-in only (public-goods validators).
   // Users who picked "No tip" in Quick Sign sign actions with tip=0; only validators that
@@ -2851,17 +2868,23 @@ console.log("succeededKeys", succeededKeys)
       // Without the implicitTip fallback, session-signed actions with empty
       // amounts[] cause the aggregate batch check to fail with "Insufficient
       // tip: 0 CAW" even though per-action validation passed.
+      // amounts[last] counts only when amounts has a tip slot (see
+      // explicitValidatorTip); otherwise it is a recipient transfer and the
+      // validator is paid the implicit tip, if any. In both shapes, recipient
+      // transfers to this validator's own profile are credited to it and
+      // count too (see recipientPaymentToValidator).
       return entries.reduce((sum, e) => {
-        const amounts = (e.payload as any).data.amounts as string[]
-        if (amounts.length > 0) {
-          const lastAmt = amounts[amounts.length - 1] ?? '0'
-          return sum + BigInt(lastAmt)
+        const data = (e.payload as any).data
+        const toValidator = recipientPaymentToValidator(data, validatorId)
+        const explicit = explicitValidatorTip(data)
+        if (explicit !== null) {
+          return sum + explicit + toValidator
         }
         const implicit = (e as any).implicitTip
         if (implicit != null) {
-          return sum + BigInt(implicit)
+          return sum + BigInt(implicit) + toValidator
         }
-        return sum
+        return sum + toValidator
       }, BigInt(0))
     }
 
@@ -2960,7 +2983,7 @@ console.log("succeededKeys", succeededKeys)
         // and process immediately. This rewards users who tip generously with faster inclusion.
         const hasPriority = entries.some(e => {
           const action = (e.payload as any)?.data
-          return action && isPriorityAction(action)
+          return action && isPriorityAction(action, validatorId)
         })
 
         // Admin-forced run: the "Execute batch now" admin button sets
@@ -3045,7 +3068,7 @@ console.log("succeededKeys", succeededKeys)
           // the explicit tip in amounts[].
           const stampedImplicit = (entry as any).implicitTip
           const implicitTip = stampedImplicit != null ? BigInt(stampedImplicit) : null
-          const tipValidation = await validateActionTip(action, implicitTip)
+          const tipValidation = await validateActionTip(action, implicitTip, validatorId)
           if (!tipValidation.valid) {
             underpricedEntries.push({
               entry,
@@ -3963,7 +3986,7 @@ console.log("succeededKeys", succeededKeys)
 
           const stampedImplicit = (entry as any).implicitTip
           const implicitTip = stampedImplicit != null ? BigInt(stampedImplicit) : null
-          const tipValidation = await validateActionTip(action, implicitTip)
+          const tipValidation = await validateActionTip(action, implicitTip, validatorId)
           if (!tipValidation.valid) {
             underpricedERC1271.push({
               entry,
