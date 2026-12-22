@@ -7,11 +7,11 @@ import { prisma }  from '../../prismaClient'
 import getActionType from '../../abi/getActionType'
 import { cawActionsAbi } from '../../abi/generated'
 import { CAW_ACTIONS_ADDRESS, CAW_ACTIONS_ERC1271_ADDRESS, CAW_ADDRESS, WETH_ADDRESS, CAW_ACTIONS_ARCHIVE_ADDRESS, CAW_CHALLENGE_RELAY_ADDRESS } from '../../abi/addresses'
-import { deployments, type Env, type ChainKey } from '../../abi/deployments'
+import { deployments, lzEids, type Env, type ChainKey } from '../../abi/deployments'
 import { WebSocketProvider, JsonRpcProvider, Contract, Interface, keccak256, solidityPacked, AbiCoder } from 'ethers'
 import { packActions, packSignatures, packGroupedSignatures, bytesToHex, getPackedActionSlices, unpackActions, unpackPerActionSigs } from '../../utils/packActions'
 import { buildCheckpointMerkleTree } from '../../utils/checkpointMerkle'
-import { tryClaimChallengeLock, releaseChallengeLock } from '../../utils/challengeLock'
+import { tryClaimChallengeLock, tryClaimChallengeLockWithState, persistChallengeLockTxHash, releaseChallengeLock } from '../../utils/challengeLock'
 import { withWalletLock } from '../../utils/walletQueue'
 import { foldCheckpointHashes } from '../../utils/foldCheckpointHashes'
 import { scanLogsForward, scanLogsBackward } from '../../utils/chunkedLogs'
@@ -4301,20 +4301,8 @@ console.log("succeededKeys", succeededKeys)
     // contract when an operator replicates *across* chains — the most
     // common case. Reading deployments[env][chainKey].CawActionsArchive
     // gives the archive that lives on the chain we're actually submitting to.
-    const REPLICATION_CHAIN_META: Record<string, { chainId: number; env: Env; chainKey: ChainKey }> = {
-      'arbitrum-sepolia': { chainId: 421614, env: 'testnet', chainKey: 'L2b' },
-      'arbitrum-one':     { chainId: 42161,  env: 'mainnet', chainKey: 'L2b' },
-      'arbitrum':         { chainId: 42161,  env: 'mainnet', chainKey: 'L2b' },
-      'base-sepolia':     { chainId: 84532,  env: 'testnet', chainKey: 'L2'  },
-      'base':             { chainId: 8453,   env: 'mainnet', chainKey: 'L2'  },
-    }
-    function resolveReplicationArchive(replicationChain: string): { address: string; chainId: number } {
-      const meta = REPLICATION_CHAIN_META[replicationChain]
-      if (!meta) {
-        throw new Error(
-          `REPLICATION_CHAIN="${replicationChain}" — supported keys: ${Object.keys(REPLICATION_CHAIN_META).join(', ')}`
-        )
-      }
+    function resolveReplicationArchive(replicationChain: string): { address: string; chainId: number; lzEid: number } {
+      const meta = resolveReplicationChainMeta(replicationChain)
       const block = deployments[meta.env]?.[meta.chainKey]
       const address = block?.CawActionsArchive
       if (!address) {
@@ -4323,7 +4311,7 @@ console.log("succeededKeys", succeededKeys)
           `(REPLICATION_CHAIN=${replicationChain}) in client/src/abi/deployments.ts`
         )
       }
-      return { address, chainId: meta.chainId }
+      return { address, chainId: meta.chainId, lzEid: meta.lzEid }
     }
 
     // Resolved once getL2bContracts() runs. The fallback to the install-time
@@ -4332,6 +4320,9 @@ console.log("succeededKeys", succeededKeys)
     // operator's storage chain happens to equal their replication chain
     // (rare, but harmless when it's true).
     let OPTIMISTIC_ARCHIVE_ADDRESS: string = CAW_ACTIONS_ARCHIVE_ADDRESS
+    let OPTIMISTIC_ARCHIVE_LZ_EID: number = resolveReplicationChainMeta(
+      process.env.REPLICATION_CHAIN || 'arbitrum-sepolia'
+    ).lzEid
     // One-shot guard so the CLI stake-setup prompt prints once per process,
     // not every 30s when the replicator loop re-fires.
     let underStakedWarned = false
@@ -4371,32 +4362,8 @@ console.log("succeededKeys", succeededKeys)
       'event ActionsArchived(uint256 indexed submissionId, uint32 indexed networkId, uint16 actionCount, bytes32 packedHash, bytes32 rHash, bytes32 entryHash)',
     ]
 
-    /**
-     * Pull packedActions + r[] + entryHash out of a CawActionsArchive tx that
-     * called submitReplication. Replaces the old "read from ActionsArchived
-     * event" path now that the event only carries commitments.
-     */
-    const archiveSubmitIface = new Interface([
-      'function submitReplication(uint32 networkId, uint256 startCheckpointId, uint256 endCheckpointId, bytes packedActions, bytes32[] r, bytes32 merkleRoot, bytes32 entryHash)',
-    ])
-    async function decodeArchiveSubmissionFromTx(
-      provider: { getTransaction: (h: string) => Promise<{ data?: string } | null> },
-      txHash: string
-    ): Promise<{ packedActions: string; r: string[]; entryHash: string } | null> {
-      const tx = await provider.getTransaction(txHash)
-      if (!tx?.data) return null
-      try {
-        const parsed = archiveSubmitIface.parseTransaction({ data: tx.data })
-        if (!parsed || parsed.name !== 'submitReplication') return null
-        return {
-          packedActions: parsed.args.packedActions as string,
-          r: parsed.args.r as string[],
-          entryHash: parsed.args.entryHash as string,
-        }
-      } catch {
-        return null
-      }
-    }
+    // decodeArchiveSubmissionFromTx is defined at module scope below so it can
+    // be unit-tested without triggering ValidatorService startup side effects.
 
     // Lazily initialized L2b provider + contracts (only when optimistic mode is enabled)
     let l2bProvider: JsonRpcProvider | null = null
@@ -4448,6 +4415,7 @@ console.log("succeededKeys", succeededKeys)
       const replicationChain = process.env.REPLICATION_CHAIN || 'arbitrum-sepolia'
       const resolved = resolveReplicationArchive(replicationChain)
       OPTIMISTIC_ARCHIVE_ADDRESS = resolved.address
+      OPTIMISTIC_ARCHIVE_LZ_EID = resolved.lzEid
       const expectedChainId = resolved.chainId
 
       const provider = makeJsonRpcProvider(l2bRpcUrl, expectedChainId)
@@ -5207,16 +5175,20 @@ console.log("succeededKeys", succeededKeys)
       fromBlock: number,
       toBlock: number,
     ) {
-      const target = await filter
+      const { address, topics } = await resolveArchiveEventFilter(archive.target, filter)
+      const expectedTopic0 = typeof topics[0] === 'string' ? topics[0].toLowerCase() : null
       const rawLogs = await scanLogsForward(
         provider,
-        target.address ?? archive.target,
-        target.topics ?? [],
+        address,
+        topics,
         fromBlock,
         toBlock,
       )
       return rawLogs
         .map(log => {
+          if (expectedTopic0 && (!log.topics?.[0] || String(log.topics[0]).toLowerCase() !== expectedTopic0)) {
+            return null
+          }
           try {
             const parsed = archive.interface.parseLog({ topics: log.topics as string[], data: log.data })
             if (!parsed) return null
@@ -5429,7 +5401,10 @@ console.log("succeededKeys", succeededKeys)
      * Checks that submitted checkpoint hashes match L2's on-chain hashes.
      * Logs warnings on mismatch (actual challenge submission is a follow-up).
      */
+    let lastMonitorTransientDecodeError: string | null = null
+    const traceProbeState: TraceProbeState = { status: 'unknown', lastWarnedAt: 0 }
     async function monitorOptimisticSubmissions() {
+      lastMonitorTransientDecodeError = null
       try {
         // Same gate as the replication loop: without the archive RPC there
         // is nothing to monitor. Warned once at startup.
@@ -5439,6 +5414,12 @@ console.log("succeededKeys", succeededKeys)
         // submitter's submissions are not skipped as "our own" — the monitor
         // wants to challenge them during the slash test.
         const { archiveRead: archive, l2bProvider: provider, l2bMonitor: w } = await getL2bContracts()
+
+        // Startup / periodic probe: detect unsupported debug_traceTransaction
+        // early (re-warns every 4h while unsupported; retries on transient errors).
+        if (provider) {
+          await probeTraceCapability(provider as any, traceProbeState)
+        }
 
         const latestBlock = await provider!.getBlockNumber()
         // Look back ~3 days of blocks
@@ -5478,6 +5459,7 @@ console.log("succeededKeys", succeededKeys)
 
           const submissionId = Number(args[0] || args.submissionId)
           const submitter = args[1] || args.submitter
+          if (typeof submitter !== 'string') continue
           const networkId = Number(args[2] || args.networkId)
           const startCp = Number(args[3] || args.startCheckpointId)
           const endCp = Number(args[4] || args.endCheckpointId)
@@ -5540,27 +5522,45 @@ console.log("succeededKeys", succeededKeys)
             const archivedEv: any = archivedEvents[0]
             if (!archivedEv) throw new Error('ActionsArchived event missing')
             // The new event carries hashes only — fetch packedActions + r[] +
-            // entryHash from the originating tx's calldata.
-            const submitted = await decodeArchiveSubmissionFromTx(l2bProvider!, archivedEv.transactionHash)
-            if (!submitted) throw new Error('Could not decode submitReplication tx')
-            const submitterPackedHex = submitted.packedActions
-            const submitterR = submitted.r.map(x => String(x))
-
-            const entryHash = startCp === 1
-              ? '0x' + '00'.repeat(32)
-              : await actionsView.networkHashAtCheckpoint(networkId, startCp - 1)
-
-            const packedBytes = Buffer.from(submitterPackedHex.slice(2), 'hex')
-            submitterHashes = foldCheckpointHashes(
-              new Uint8Array(packedBytes), submitterR, entryHash, startCp, endCp, OPTIMISTIC_CHECKPOINT_INTERVAL,
+            // entryHash from the originating tx's calldata (with embedded-calldata
+            // and callTracer fallbacks for wrapper-submitted replications).
+            const archivedExpected =
+              archivedEv?.args?.packedHash && archivedEv?.args?.rHash && archivedEv?.args?.entryHash
+                ? {
+                    networkId,
+                    startCheckpointId: startCp,
+                    endCheckpointId: endCp,
+                    merkleRoot,
+                    packedHash: String(archivedEv.args.packedHash),
+                    rHash: String(archivedEv.args.rHash),
+                    entryHash: String(archivedEv.args.entryHash),
+                  }
+                : undefined
+            const decodeRes = await decodeArchiveSubmissionFromTxDetailed(
+              l2bProvider!,
+              archivedEv.transactionHash,
+              archivedExpected,
+              OPTIMISTIC_ARCHIVE_ADDRESS,
             )
-            if (!submitterHashes) throw new Error('submitter action count mismatch')
-
-            const checkpointIds = Array.from({ length: numCp }, (_, i) => startCp + i)
-            submitterTree = buildCheckpointMerkleTree(checkpointIds, submitterHashes)
-            if (submitterTree.root.toLowerCase() !== merkleRoot.toLowerCase()) {
-              modeA = true
+            if (decodeRes.status !== 'decoded') {
+              const reason = `Submission ${submissionId} (tx ${archivedEv.transactionHash}) decode failed (${decodeRes.status}${decodeRes.status === 'unsupported_trace' || decodeRes.status === 'transient_error' ? `: ${decodeRes.reason}` : ''}) — verify L2b RPC supports debug_traceTransaction (callTracer)`
+              if (decodeRes.status === 'transient_error') {
+                lastMonitorTransientDecodeError = lastMonitorTransientDecodeError ?? reason
+              }
+              console.error(`[Monitor] CRITICAL: ${reason}`)
+              throw new Error('Could not decode submitReplication tx')
             }
+            const submitted = decodeRes.submission
+            const rebuilt = rebuildSubmitterView(
+              submitted,
+              merkleRoot,
+              startCp,
+              endCp,
+              OPTIMISTIC_CHECKPOINT_INTERVAL,
+            )
+            submitterHashes = rebuilt.submitterHashes
+            submitterTree = rebuilt.submitterTree
+            modeA = rebuilt.modeA
           } catch (e: any) {
             console.warn(`[Monitor] Could not rebuild submitter tree for submission ${submissionId}: ${e?.message}`)
           }
@@ -5593,17 +5593,36 @@ console.log("succeededKeys", succeededKeys)
                 return
               }
 
-              const claimedLock = await tryClaimChallengeLock('resolve', submissionId, cpId, w.getAddress().toLowerCase(), 10 * 60 * 1000)
+              const resolveHolder = w.getAddress().toLowerCase()
+              const claimedLock = await tryClaimChallengeLock('resolve', submissionId, cpId, resolveHolder, 10 * 60 * 1000)
               if (!claimedLock) return
 
               console.log(`[Monitor] Resolving challenge for submission ${submissionId} checkpoint ${cpId}...`)
+              let resolveTxHash: string | undefined
               try {
-                const resolveTx = await archiveW.resolveChallenge(submissionId, cpId, claimedHash, proof, { gasLimit: 500_000 })
+                const gasLimit = await resolveChallengeGasLimit(
+                  archiveW,
+                  submissionId,
+                  cpId,
+                  claimedHash,
+                  proof,
+                )
+                const resolveTx = await archiveW.resolveChallenge(submissionId, cpId, claimedHash, proof, { gasLimit })
+                resolveTxHash = resolveTx.hash
                 const resolveReceipt = await resolveTx.wait()
-                console.log(`[Monitor] SLASHED submission ${submissionId}! tx: ${resolveReceipt?.hash}`)
-                await releaseChallengeLock('resolve', submissionId, cpId, 'success', resolveReceipt?.hash)
+                console.log(`[Monitor] SLASHED submission ${submissionId}! tx: ${resolveReceipt?.hash ?? resolveTxHash}`)
+                await releaseChallengeLock('resolve', submissionId, cpId, 'success', resolveReceipt?.hash ?? resolveTxHash, resolveHolder)
               } catch (e) {
-                await releaseChallengeLock('resolve', submissionId, cpId, 'error')
+                await releaseChallengeLock(
+                  'resolve',
+                  submissionId,
+                  cpId,
+                  'error',
+                  resolveTxHash,
+                  resolveHolder,
+                  undefined,
+                  resolveTxHash ? { preserveExpiry: true } : undefined,
+                )
                 throw e
               }
             } catch (resolveErr: any) {
@@ -5646,38 +5665,145 @@ console.log("succeededKeys", succeededKeys)
             if (notYetDelivered.length === 0) return
 
             const holder = w.getAddress().toLowerCase()
-            const lockClaimed = await tryClaimChallengeLock('relayBatch', submissionId, 0, holder, 10 * 60 * 1000)
+            const { claimed: lockClaimed, previousTxHash, claimedAt } = await tryClaimChallengeLockWithState(
+              'relayBatch',
+              submissionId,
+              0,
+              holder,
+              10 * 60 * 1000,
+            )
             if (!lockClaimed) return
 
-            const L2B_EID = 40231
+            let cpsToRelay = notYetDelivered
+            if (previousTxHash) {
+              const prevReconciled = await reconcileUncertainRelayTx({
+                provider: replicationHttpProvider,
+                sentTxHash: previousTxHash,
+                submissionId,
+                holder,
+                expectedClaimedAt: claimedAt,
+                checkExpiredLock: true,
+                cacheBypassDelayMs: 0,
+              })
+              if (prevReconciled.dbUpdated === false) {
+                console.warn(`[Monitor] ChallengeLock DB update skipped or failed during expired-lock reconciliation for submission ${submissionId} (stale lease or DB error)`)
+              }
+              if (prevReconciled.outcome === 'confirmed_success') {
+                console.log(`[Monitor] Previous expired relayBatch tx ${previousTxHash} already confirmed on-chain for submission ${submissionId}; skipping duplicate relay`)
+                return
+              }
+              if (prevReconciled.outcome === 'pending_preserved') {
+                console.warn(`[Monitor] Previous expired relayBatch tx ${previousTxHash} still pending or lookup uncertain for submission ${submissionId}; skipping duplicate relay`)
+                return
+              }
+              // Old tx reverted or dropped: re-check challengeDelivered before sending a new batch.
+              const refreshed: number[] = []
+              for (const cp of notYetDelivered) {
+                try {
+                  const delivered = await archiveResolveRead.challengeDelivered(submissionId, cp)
+                  if (!delivered) refreshed.push(cp)
+                } catch { refreshed.push(cp) }
+              }
+              if (refreshed.length === 0) {
+                const released = await releaseChallengeLock(
+                  'relayBatch',
+                  submissionId,
+                  0,
+                  'success',
+                  previousTxHash,
+                  holder,
+                  undefined,
+                  { expectedClaimedAt: claimedAt },
+                )
+                if (!released) {
+                  console.warn(`[Monitor] ChallengeLock release skipped or failed after all checkpoints delivered for submission ${submissionId} (stale lease or DB error)`)
+                }
+                return
+              }
+              cpsToRelay = refreshed
+            }
+
+            const L2B_EID = OPTIMISTIC_ARCHIVE_LZ_EID
             const relayAbi = [
               'function relayChallengeBatch(uint32 destEid, uint256 submissionId, uint32 networkId, uint256[] checkpointIds) payable',
               'function quoteChallengeBatch(uint32 destEid, uint256 submissionId, uint32 networkId, uint256[] checkpointIds, bool payInLzToken) view returns (tuple(uint256 nativeFee, uint256 lzTokenFee))',
             ]
             const relaySigner = requireValidatorSigner({ provider: replicationHttpProvider })
-            const relayContract = new Contract(CHALLENGE_RELAY_ADDRESS, relayAbi, relaySigner.asEthersSigner())
+            const ethersSigner = relaySigner.asEthersSigner()
+            const relayContract = new Contract(CHALLENGE_RELAY_ADDRESS, relayAbi, ethersSigner)
 
+            let sentTxHash: string | undefined
+            let broadcastDefinitelyRejected = false
             try {
-              const quote = await relayContract.quoteChallengeBatch(L2B_EID, submissionId, networkId, notYetDelivered, false)
+              const quote = await relayContract.quoteChallengeBatch(L2B_EID, submissionId, networkId, cpsToRelay, false)
               // Gas scales with cp count: ~100k base + ~40k per cp on the
               // source chain (endpoint + payload encoding). 200k + 60k/cp
               // with a buffer.
-              const gasLimit = 200_000n + 60_000n * BigInt(notYetDelivered.length)
+              const gasLimit = 200_000n + 60_000n * BigInt(cpsToRelay.length)
               // LZ fee buffer: 150%, not 120%. Slashing-adjacent path — if
               // the relay tx fails due to a fee underpayment, the challenge
               // doesn't deliver and a fraudulent submission can finalize
               // unchallenged. 50% over the quoted fee covers LZ-fee spikes
               // during destination-chain congestion. Audit fix 2026-05-13
               // (validator V4).
-              const relayTx = await relayContract.relayChallengeBatch(
-                L2B_EID, submissionId, networkId, notYetDelivered,
-                { value: quote.nativeFee * 150n / 100n, gasLimit },
+              const { receipt: relayReceipt } = await sendRelayChallengeWithPrecomputedHash({
+                relayContract: relayContract as any,
+                signer: ethersSigner as any,
+                provider: replicationHttpProvider,
+                destEid: L2B_EID,
+                submissionId,
+                networkId,
+                checkpointIds: cpsToRelay,
+                overrides: { value: quote.nativeFee * 150n / 100n, gasLimit },
+                onTxHashComputed: async (txHash) => {
+                  const persisted = await persistChallengeLockTxHash(
+                    'relayBatch',
+                    submissionId,
+                    0,
+                    txHash,
+                    holder,
+                    claimedAt,
+                  )
+                  if (!persisted) {
+                    throw new Error(`Failed to persist precomputed relay txHash ${txHash} for submission ${submissionId} (stale lease or DB error)`)
+                  }
+                  sentTxHash = txHash
+                },
+                onBroadcastRejected: () => {
+                  broadcastDefinitelyRejected = true
+                },
+                runWithWalletLock: (fn) => withWalletLock(relaySigner.getAddress(), fn),
+              })
+              console.log(`[Monitor] Challenge batch relayed (${reason}) for submission ${submissionId} cps=[${cpsToRelay.join(',')}]. tx: ${relayReceipt?.hash ?? sentTxHash}`)
+              const released = await releaseChallengeLock(
+                'relayBatch',
+                submissionId,
+                0,
+                'success',
+                relayReceipt?.hash ?? sentTxHash,
+                holder,
+                undefined,
+                { expectedClaimedAt: claimedAt },
               )
-              const relayReceipt = await relayTx.wait()
-              console.log(`[Monitor] Challenge batch relayed (${reason}) for submission ${submissionId} cps=[${notYetDelivered.join(',')}]. tx: ${relayReceipt?.hash}`)
-              await releaseChallengeLock('relayBatch', submissionId, 0, 'success', relayReceipt?.hash)
+              if (!released) {
+                console.warn(`[Monitor] ChallengeLock release skipped or failed after relayBatch success for submission ${submissionId} (stale lease or DB error)`)
+              }
             } catch (e) {
-              await releaseChallengeLock('relayBatch', submissionId, 0, 'error')
+              const reconciled = await reconcileUncertainRelayTx({
+                provider: replicationHttpProvider,
+                sentTxHash,
+                submissionId,
+                holder,
+                expectedClaimedAt: claimedAt,
+                broadcastDefinitelyRejected,
+              })
+              if (reconciled.dbUpdated === false) {
+                console.warn(`[Monitor] ChallengeLock DB update skipped or failed during relayBatch failure reconciliation for submission ${submissionId} (stale lease or DB error)`)
+              }
+              if (reconciled.outcome === 'confirmed_success') {
+                console.log(`[Monitor] Challenge batch tx ${sentTxHash} confirmed on-chain via receipt reconciliation for submission ${submissionId}`)
+                return
+              }
               throw e
             }
           }
@@ -5696,6 +5822,7 @@ console.log("succeededKeys", succeededKeys)
               const claimed = await tryClaimChallengeLock('slashIncoherent', submissionId, 0, lockHolder, 10 * 60 * 1000)
               if (!claimed) continue
 
+              let slashTxHash: string | undefined
               try {
                 // Fetch the originating submitReplication tx via ActionsArchived
                 // event (chunked scan — free RPCs cap eth_getLogs at 50K blocks),
@@ -5709,18 +5836,39 @@ console.log("succeededKeys", succeededKeys)
                 )
                 const archivedEv: any = archivedEvents[0]
                 if (!archivedEv) throw new Error('ActionsArchived event missing')
-                const submitted = await decodeArchiveSubmissionFromTx(l2bProvider!, archivedEv.transactionHash)
-                if (!submitted) throw new Error('Could not decode submitReplication tx')
+                const archivedExpected =
+                  archivedEv?.args?.packedHash && archivedEv?.args?.rHash && archivedEv?.args?.entryHash
+                    ? {
+                        networkId,
+                        startCheckpointId: startCp,
+                        endCheckpointId: endCp,
+                        merkleRoot,
+                        packedHash: String(archivedEv.args.packedHash),
+                        rHash: String(archivedEv.args.rHash),
+                        entryHash: String(archivedEv.args.entryHash),
+                      }
+                    : undefined
+                const decodeRes = await decodeArchiveSubmissionFromTxDetailed(
+                  l2bProvider!,
+                  archivedEv.transactionHash,
+                  archivedExpected,
+                  OPTIMISTIC_ARCHIVE_ADDRESS,
+                )
+                if (decodeRes.status !== 'decoded') {
+                  const reason = `Submission ${submissionId} (tx ${archivedEv.transactionHash}) decode failed for slashIncoherentRoot (${decodeRes.status}${decodeRes.status === 'unsupported_trace' || decodeRes.status === 'transient_error' ? `: ${decodeRes.reason}` : ''}) — verify L2b RPC supports debug_traceTransaction (callTracer)`
+                  if (decodeRes.status === 'transient_error') {
+                    lastMonitorTransientDecodeError = lastMonitorTransientDecodeError ?? reason
+                  }
+                  console.error(`[Monitor] CRITICAL: ${reason}`)
+                  throw new Error('Could not decode submitReplication tx')
+                }
+                const submitted = decodeRes.submission
                 const submitterPackedHex = submitted.packedActions
                 const submitterR = submitted.r.map(x => String(x))
 
-                // entryHash: honest L2's networkHashAtCheckpoint at startCp-1.
-                // If submitter lied about entryHash, the contract's
-                // dataCommitment check will fail — but that's Mode B which
-                // was caught above, so reaching here means entryHash matched.
-                const entryHash = startCp === 1
-                  ? '0x' + '00'.repeat(32)
-                  : await actionsView.networkHashAtCheckpoint(networkId, startCp - 1)
+                // Always pass the submitter's own committed entryHash so
+                // CawActionsArchive's sub.dataCommitment check matches 100%.
+                const entryHash = submitted.entryHash
 
                 console.log(`[Monitor] Calling slashIncoherentRoot(${submissionId})...`)
                 // slashIncoherentRoot does: keccak check, full hash-chain
@@ -5730,12 +5878,22 @@ console.log("succeededKeys", succeededKeys)
                   submissionId, submitterPackedHex, submitterR, entryHash,
                   { gasLimit: 10_000_000 },
                 )
+                slashTxHash = slashTx.hash
                 const slashReceipt = await slashTx.wait()
-                console.log(`[Monitor] Mode A SLASHED submission ${submissionId}! tx: ${slashReceipt?.hash}`)
-                await releaseChallengeLock('slashIncoherent', submissionId, 0, 'success', slashReceipt?.hash)
+                console.log(`[Monitor] Mode A SLASHED submission ${submissionId}! tx: ${slashReceipt?.hash ?? slashTxHash}`)
+                await releaseChallengeLock('slashIncoherent', submissionId, 0, 'success', slashReceipt?.hash ?? slashTxHash, lockHolder)
               } catch (e: any) {
                 console.error(`[Monitor] slashIncoherentRoot failed for ${submissionId}: ${e?.shortMessage || e?.message}`)
-                await releaseChallengeLock('slashIncoherent', submissionId, 0, 'error')
+                await releaseChallengeLock(
+                  'slashIncoherent',
+                  submissionId,
+                  0,
+                  'error',
+                  slashTxHash,
+                  lockHolder,
+                  undefined,
+                  slashTxHash ? { preserveExpiry: true } : undefined,
+                )
               }
               continue
             }
@@ -5879,7 +6037,11 @@ console.log("succeededKeys", succeededKeys)
       isMonitoring = true
       try {
         await monitorOptimisticSubmissions()
-        ctx.heartbeat('monitor')
+        if (lastMonitorTransientDecodeError) {
+          ctx.heartbeatDegraded('monitor', lastMonitorTransientDecodeError)
+        } else {
+          ctx.heartbeat('monitor')
+        }
       } catch (err) {
         console.error('[Monitor] Unhandled error:', err)
       } finally {
@@ -5956,5 +6118,779 @@ console.log("succeededKeys", succeededKeys)
       }
     }
   }
+}
+
+export const REPLICATION_CHAIN_META: Record<
+  string,
+  { chainId: number; env: Env; chainKey: ChainKey }
+> = {
+  'arbitrum-sepolia': { chainId: 421614, env: 'testnet', chainKey: 'L2b' },
+  'arbitrum-one':     { chainId: 42161,  env: 'mainnet', chainKey: 'L2b' },
+  'arbitrum':         { chainId: 42161,  env: 'mainnet', chainKey: 'L2b' },
+  'base-sepolia':     { chainId: 84532,  env: 'testnet', chainKey: 'L2'  },
+  'base':             { chainId: 8453,   env: 'mainnet', chainKey: 'L2'  },
+}
+
+export function resolveReplicationChainMeta(replicationChain: string): {
+  chainId: number
+  env: Env
+  chainKey: ChainKey
+  lzEid: number
+} {
+  const meta = REPLICATION_CHAIN_META[replicationChain]
+  if (!meta) {
+    throw new Error(
+      `REPLICATION_CHAIN="${replicationChain}" — supported keys: ${Object.keys(REPLICATION_CHAIN_META).join(', ')}`
+    )
+  }
+  const lzEid = lzEids[meta.env]?.[meta.chainKey]
+  if (lzEid === undefined) {
+    throw new Error(
+      `No LayerZero EID configured in lzEids for ${meta.env}/${meta.chainKey} (REPLICATION_CHAIN="${replicationChain}")`
+    )
+  }
+  return { ...meta, lzEid }
+}
+
+export type ArchiveSubmissionExpected = {
+  networkId?: number
+  startCheckpointId?: number
+  endCheckpointId?: number
+  merkleRoot?: string
+  packedHash: string
+  rHash: string
+  entryHash: string
+}
+
+export type DecodedArchiveSubmission = {
+  packedActions: string
+  r: string[]
+  entryHash: string
+}
+
+export type ArchiveDecodeResult =
+  | { status: 'decoded'; submission: DecodedArchiveSubmission }
+  | { status: 'unsupported_trace'; reason: string }
+  | { status: 'transient_error'; reason: string }
+  | { status: 'not_found' }
+
+const ARCHIVE_SUBMIT_IFACE = new Interface([
+  'function submitReplication(uint32 networkId, uint256 startCheckpointId, uint256 endCheckpointId, bytes packedActions, bytes32[] r, bytes32 merkleRoot, bytes32 entryHash)',
+])
+const SUBMIT_REPLICATION_FN = ARCHIVE_SUBMIT_IFACE.getFunction('submitReplication')!
+const SUBMIT_REPLICATION_SELECTOR_HEX = SUBMIT_REPLICATION_FN.selector.slice(2).toLowerCase()
+const SUBMIT_HEAD_HEX_LEN = 8 + SUBMIT_REPLICATION_FN.inputs.length * 64
+const submitWordStart = (paramName: string): number => {
+  const idx = SUBMIT_REPLICATION_FN.inputs.findIndex((p) => p.name === paramName)
+  if (idx < 0) throw new Error(`Missing submitReplication ABI param: ${paramName}`)
+  return 8 + idx * 64
+}
+const SUBMIT_WORD_OFFSETS = {
+  networkId: submitWordStart('networkId'),
+  startCheckpointId: submitWordStart('startCheckpointId'),
+  endCheckpointId: submitWordStart('endCheckpointId'),
+  merkleRoot: submitWordStart('merkleRoot'),
+  entryHash: submitWordStart('entryHash'),
+} as const
+
+const ARCHIVE_DECODE_CACHE_MAX = 1000
+const ARCHIVE_DECODE_NEGATIVE_BACKOFF_MS = [5 * 60_000, 15 * 60_000, 60 * 60_000] as const
+const TRACE_PROBE_REWARN_MS = 4 * 60 * 60 * 1000
+const MAX_TRANSIENT_TRACE_FAILURES = 3
+const UNSUPPORTED_TRACE_RE = /method not found|unsupported|not available|does not exist|not enabled|forbidden|plan|disabled|too large|response size|exceeds/i
+const TRANSIENT_TRACE_RE = /timeout|timed out|etimedout|econnreset|econnrefused|enotfound|eai_again|epipe|socket hang up|network error|rate limit|too many requests|429|500|502|503|504/i
+const TX_NOT_FOUND_TRACE_RE = /transaction .*not found|tx .*not found|unknown transaction|transaction not found|genesis is not traceable/i
+
+export type TraceProbeState = {
+  status: 'unknown' | 'supported' | 'unsupported'
+  lastWarnedAt: number
+}
+
+const decodedArchiveCache = new Map<string, DecodedArchiveSubmission>()
+const failedArchiveDecodeCache = new Map<string, { result: ArchiveDecodeResult; expiresAt: number; failures: number }>()
+const transientTraceFailureCounts = new Map<string, number>()
+
+export function clearArchiveDecodeCache(): void {
+  decodedArchiveCache.clear()
+  failedArchiveDecodeCache.clear()
+  transientTraceFailureCounts.clear()
+}
+
+function makeArchiveDecodeCacheKey(txHash: string, expected?: ArchiveSubmissionExpected): string {
+  return [
+    txHash.toLowerCase(),
+    expected?.packedHash?.toLowerCase() ?? '',
+    expected?.rHash?.toLowerCase() ?? '',
+    expected?.entryHash?.toLowerCase() ?? '',
+  ].join(':')
+}
+
+function setDecodedArchiveCache(key: string, submission: DecodedArchiveSubmission): void {
+  if (decodedArchiveCache.size >= ARCHIVE_DECODE_CACHE_MAX && !decodedArchiveCache.has(key)) {
+    const oldestKey = decodedArchiveCache.keys().next().value as string | undefined
+    if (oldestKey !== undefined) decodedArchiveCache.delete(oldestKey)
+  }
+  decodedArchiveCache.set(key, submission)
+  failedArchiveDecodeCache.delete(key)
+  transientTraceFailureCounts.delete(key)
+}
+
+function setFailedArchiveDecodeCache(key: string, result: ArchiveDecodeResult, nowMs: number): void {
+  if (result.status === 'decoded' || result.status === 'transient_error') return
+  const prev = failedArchiveDecodeCache.get(key)
+  const failures = (prev?.failures ?? 0) + 1
+  const ttl = ARCHIVE_DECODE_NEGATIVE_BACKOFF_MS[Math.min(failures - 1, ARCHIVE_DECODE_NEGATIVE_BACKOFF_MS.length - 1)]
+  if (failedArchiveDecodeCache.size >= ARCHIVE_DECODE_CACHE_MAX && !failedArchiveDecodeCache.has(key)) {
+    const oldestKey = failedArchiveDecodeCache.keys().next().value as string | undefined
+    if (oldestKey !== undefined) failedArchiveDecodeCache.delete(oldestKey)
+  }
+  failedArchiveDecodeCache.set(key, { result, expiresAt: nowMs + ttl, failures })
+}
+
+export async function probeTraceCapability(
+  provider: { send?: (method: string, params: unknown[]) => Promise<unknown> },
+  state: TraceProbeState,
+  nowMs: number = Date.now(),
+  warnFn: (msg: string) => void = (msg) => console.error(msg),
+): Promise<'supported' | 'unsupported' | 'transient'> {
+  if (state.status === 'supported') return 'supported'
+  if (state.status === 'unsupported') {
+    if (nowMs - state.lastWarnedAt >= TRACE_PROBE_REWARN_MS) {
+      state.lastWarnedAt = nowMs
+      warnFn(
+        '[Monitor] WARNING: L2b RPC does not support debug_traceTransaction (callTracer). ' +
+        '4-byte wrapper contracts calling submitReplication cannot be traced on this RPC.'
+      )
+    }
+    return 'unsupported'
+  }
+  if (typeof provider.send !== 'function') {
+    state.status = 'unsupported'
+    state.lastWarnedAt = nowMs
+    warnFn(
+      '[Monitor] WARNING: L2b RPC provider does not expose send() for debug_traceTransaction (callTracer). ' +
+      '4-byte wrapper contracts calling submitReplication cannot be traced on this RPC.'
+    )
+    return 'unsupported'
+  }
+  try {
+    await provider.send('debug_traceTransaction', ['0x' + '00'.repeat(32), { tracer: 'callTracer' }])
+    state.status = 'supported'
+    return 'supported'
+  } catch (probeErr: any) {
+    const msg = String(probeErr?.shortMessage ?? probeErr?.message ?? probeErr ?? '')
+    if (TX_NOT_FOUND_TRACE_RE.test(msg)) {
+      state.status = 'supported'
+      return 'supported'
+    }
+    if (isTransientTraceError(probeErr)) {
+      // Leave status === 'unknown' so the next monitor cycle retries without false warning
+      return 'transient'
+    }
+    state.status = 'unsupported'
+    state.lastWarnedAt = nowMs
+    warnFn(
+      `[Monitor] WARNING: L2b RPC does not support debug_traceTransaction (callTracer) (${msg}). ` +
+      `4-byte wrapper contracts calling submitReplication cannot be traced on this RPC.`
+    )
+    return 'unsupported'
+  }
+}
+
+function isUnsupportedTraceError(err: any): boolean {
+  const code = err?.code ?? err?.error?.code
+  if (code === -32601 || code === '-32601' || code === -32600 || code === '-32600') return true
+  const httpStatus = err?.status ?? err?.statusCode ?? err?.info?.responseStatus
+  const statusNum = typeof httpStatus === 'number' ? httpStatus : Number(String(httpStatus ?? '').match(/\b(400|401|403)\b/)?.[1])
+  if (statusNum === 400 || statusNum === 401 || statusNum === 403) return true
+  const msg = String(err?.message ?? err?.shortMessage ?? err ?? '')
+  return UNSUPPORTED_TRACE_RE.test(msg)
+}
+
+function isTransientTraceError(err: any): boolean {
+  if (isUnsupportedTraceError(err)) return false
+  const httpStatus = err?.status ?? err?.statusCode ?? err?.info?.responseStatus
+  const statusNum = typeof httpStatus === 'number' ? httpStatus : Number(String(httpStatus ?? '').match(/\b(429|5\d\d)\b/)?.[1])
+  if (statusNum === 429 || (statusNum >= 500 && statusNum < 600)) return true
+  const code = String(err?.code ?? '').toUpperCase()
+  if (['ETIMEDOUT', 'ECONNRESET', 'ECONNREFUSED', 'ENOTFOUND', 'EAI_AGAIN', 'EPIPE', 'TIMEOUT', 'NETWORK_ERROR'].includes(code)) {
+    return true
+  }
+  const msg = String(err?.message ?? err?.shortMessage ?? err ?? '')
+  return TRANSIENT_TRACE_RE.test(msg)
+}
+
+/**
+ * Zero-copy static ABI header pre-check before calling parseTransaction():
+ * derives word offsets directly from ARCHIVE_SUBMIT_IFACE and checks ONLY the
+ * 5 static value slots (networkId, startCheckpointId, endCheckpointId,
+ * merkleRoot, entryHash), never the dynamic offset words for packedActions / r.
+ */
+function matchesStaticSubmitHeader(data: string, expected?: ArchiveSubmissionExpected): boolean {
+  if (!expected) return true
+  const hex = (data.startsWith('0x') ? data.slice(2) : data).toLowerCase()
+  if (hex.length < SUBMIT_HEAD_HEX_LEN) return false
+  if (hex.slice(0, 8) !== SUBMIT_REPLICATION_SELECTOR_HEX) return false
+  try {
+    if (expected.networkId !== undefined) {
+      const s = SUBMIT_WORD_OFFSETS.networkId
+      if (BigInt('0x' + hex.slice(s, s + 64)) !== BigInt(expected.networkId)) return false
+    }
+    if (expected.startCheckpointId !== undefined) {
+      const s = SUBMIT_WORD_OFFSETS.startCheckpointId
+      if (BigInt('0x' + hex.slice(s, s + 64)) !== BigInt(expected.startCheckpointId)) return false
+    }
+    if (expected.endCheckpointId !== undefined) {
+      const s = SUBMIT_WORD_OFFSETS.endCheckpointId
+      if (BigInt('0x' + hex.slice(s, s + 64)) !== BigInt(expected.endCheckpointId)) return false
+    }
+    if (expected.merkleRoot !== undefined) {
+      const s = SUBMIT_WORD_OFFSETS.merkleRoot
+      if ('0x' + hex.slice(s, s + 64) !== expected.merkleRoot.toLowerCase()) return false
+    }
+    const e = SUBMIT_WORD_OFFSETS.entryHash
+    if ('0x' + hex.slice(e, e + 64) !== expected.entryHash.toLowerCase()) return false
+    return true
+  } catch {
+    return false
+  }
+}
+
+/**
+ * Verify that a decoded submitReplication candidate matches the on-chain
+ * ActionsArchived event commitments (packedHash, rHash, entryHash).
+ */
+export function matchesArchiveCommitments(
+  candidate: DecodedArchiveSubmission,
+  expected?: ArchiveSubmissionExpected,
+): boolean {
+  if (!expected) return true
+  try {
+    if (candidate.entryHash.toLowerCase() !== expected.entryHash.toLowerCase()) {
+      return false
+    }
+    if (keccak256(candidate.packedActions).toLowerCase() !== expected.packedHash.toLowerCase()) {
+      return false
+    }
+    if (keccak256(solidityPacked(['bytes32[]'], [candidate.r])).toLowerCase() !== expected.rHash.toLowerCase()) {
+      return false
+    }
+    return true
+  } catch {
+    return false
+  }
+}
+
+function tryParseSubmitReplication(
+  data: string,
+  expected?: ArchiveSubmissionExpected,
+): DecodedArchiveSubmission | null {
+  // Zero-copy static ABI header pre-check BEFORE parseTransaction() / bytes copy / keccak256
+  if (!matchesStaticSubmitHeader(data, expected)) return null
+  try {
+    const parsed = ARCHIVE_SUBMIT_IFACE.parseTransaction({ data })
+    if (!parsed || parsed.name !== 'submitReplication') return null
+
+    const candidate: DecodedArchiveSubmission = {
+      packedActions: String(parsed.args.packedActions),
+      r: Array.from(parsed.args.r as readonly unknown[]).map(x => String(x)),
+      entryHash: String(parsed.args.entryHash),
+    }
+    return matchesArchiveCommitments(candidate, expected) ? candidate : null
+  } catch {
+    return null
+  }
+}
+
+/**
+ * Detailed 3-tier decoder for CawActionsArchive.submitReplication:
+ *   1. Direct top-level tx.data call
+ *   2. Full byte-aligned embedded-selector scan across tx.data (bounded naturally
+ *      by block gas limit; cheap header fields are pre-checked before keccak256)
+ *   3. debug_traceTransaction (callTracer) fallback for wrappers that construct
+ *      or forward submitReplication internally without embedding it in tx.data
+ *
+ * Operational requirement:
+ *   To reliably detect 4-byte-selector wrapper contracts that do not embed
+ *   submitReplication calldata in the outer tx.data, the Monitor's L2b RPC
+ *   (REPLICATION_RPC / archive HTTP RPC) MUST have `debug_traceTransaction`
+ *   with `callTracer` enabled. Many public RPC endpoints disable `debug_*`
+ *   methods; when unavailable, Tier 3 returns `unsupported_trace` (logged as
+ *   CRITICAL, retried after TTL, and does NOT trigger heartbeatDegraded
+ *   restart escalation). Only `transient_error` triggers heartbeatDegraded.
+ */
+export async function decodeArchiveSubmissionFromTxDetailed(
+  provider: {
+    getTransaction: (h: string) => Promise<{ data?: string } | null>
+    send?: (method: string, params: unknown[]) => Promise<unknown>
+  },
+  txHash: string,
+  expected?: ArchiveSubmissionExpected,
+  archiveAddress?: string,
+  nowMs: number = Date.now(),
+): Promise<ArchiveDecodeResult> {
+  const cacheKey = makeArchiveDecodeCacheKey(txHash, expected)
+  const cachedDecoded = decodedArchiveCache.get(cacheKey)
+  if (cachedDecoded) {
+    return { status: 'decoded', submission: cachedDecoded }
+  }
+  const cachedFailure = failedArchiveDecodeCache.get(cacheKey)
+  if (cachedFailure && nowMs < cachedFailure.expiresAt) {
+    return cachedFailure.result
+  }
+
+  let tx: { data?: string } | null = null
+  try {
+    tx = await provider.getTransaction(txHash)
+  } catch (err: any) {
+    const reason = `getTransaction failed: ${err?.shortMessage || err?.message || String(err)}`
+    const count = (transientTraceFailureCounts.get(cacheKey) ?? 0) + 1
+    if (count > MAX_TRANSIENT_TRACE_FAILURES) {
+      transientTraceFailureCounts.delete(cacheKey)
+      const demoted: ArchiveDecodeResult = { status: 'unsupported_trace', reason: `demoted after ${MAX_TRANSIENT_TRACE_FAILURES} transient failures: ${reason}` }
+      setFailedArchiveDecodeCache(cacheKey, demoted, nowMs)
+      return demoted
+    }
+    transientTraceFailureCounts.set(cacheKey, count)
+    return { status: 'transient_error', reason }
+  }
+
+  if (tx?.data && tx.data !== '0x') {
+    // Tier 1: Direct top-level submitReplication call
+    const direct = tryParseSubmitReplication(tx.data, expected)
+    if (direct) {
+      setDecodedArchiveCache(cacheKey, direct)
+      return { status: 'decoded', submission: direct }
+    }
+
+    // Tier 2: Full byte-aligned selector scan across tx.data (naturally bounded
+    // by block gas limit; no arbitrary cap that decoys could exhaust).
+    const hex = (tx.data.startsWith('0x') ? tx.data.slice(2) : tx.data).toLowerCase()
+    let searchFrom = 2 // skip offset 0 (already attempted in Tier 1)
+    while (true) {
+      const idx = hex.indexOf(SUBMIT_REPLICATION_SELECTOR_HEX, searchFrom)
+      if (idx === -1) break
+      searchFrom = idx + 2
+      if (idx % 2 !== 0) continue // require byte alignment
+      const embedded = tryParseSubmitReplication('0x' + hex.slice(idx), expected)
+      if (embedded) {
+        setDecodedArchiveCache(cacheKey, embedded)
+        return { status: 'decoded', submission: embedded }
+      }
+    }
+  }
+
+  // Tier 3: debug_traceTransaction (callTracer) fallback
+  if (typeof provider.send !== 'function') {
+    const res: ArchiveDecodeResult = {
+      status: 'unsupported_trace',
+      reason: 'provider does not expose send() for debug_traceTransaction',
+    }
+    setFailedArchiveDecodeCache(cacheKey, res, nowMs)
+    return res
+  }
+
+  try {
+    const trace = await provider.send('debug_traceTransaction', [txHash, { tracer: 'callTracer' }])
+    const targetAddr = archiveAddress ? archiveAddress.toLowerCase() : null
+    const walk = (node: any): DecodedArchiveSubmission | null => {
+      if (!node || typeof node !== 'object') return null
+      // Skip reverted subcalls (and their children)
+      if (node.error) return null
+      const toMatches = !targetAddr || (typeof node.to === 'string' && node.to.toLowerCase() === targetAddr)
+      if (toMatches && typeof node.input === 'string' && node.input.length >= 10) {
+        const hit = tryParseSubmitReplication(node.input, expected)
+        if (hit) return hit
+      }
+      if (Array.isArray(node.calls)) {
+        for (const child of node.calls) {
+          const found = walk(child)
+          if (found) return found
+        }
+      }
+      return null
+    }
+    const traced = walk(trace)
+    if (traced) {
+      setDecodedArchiveCache(cacheKey, traced)
+      return { status: 'decoded', submission: traced }
+    }
+    const notFound: ArchiveDecodeResult = { status: 'not_found' }
+    setFailedArchiveDecodeCache(cacheKey, notFound, nowMs)
+    return notFound
+  } catch (err: any) {
+    const reason = err?.shortMessage || err?.message || String(err)
+    if (isTransientTraceError(err)) {
+      const count = (transientTraceFailureCounts.get(cacheKey) ?? 0) + 1
+      if (count > MAX_TRANSIENT_TRACE_FAILURES) {
+        transientTraceFailureCounts.delete(cacheKey)
+        const demoted: ArchiveDecodeResult = {
+          status: 'unsupported_trace',
+          reason: `demoted after ${MAX_TRANSIENT_TRACE_FAILURES} transient trace failures: ${reason}`,
+        }
+        setFailedArchiveDecodeCache(cacheKey, demoted, nowMs)
+        return demoted
+      }
+      transientTraceFailureCounts.set(cacheKey, count)
+      return { status: 'transient_error', reason }
+    }
+    // Unsupported or unknown trace errors fail safe to unsupported_trace (no restart loop)
+    const res: ArchiveDecodeResult = { status: 'unsupported_trace', reason }
+    setFailedArchiveDecodeCache(cacheKey, res, nowMs)
+    return res
+  }
+}
+
+/**
+ * Compatibility wrapper returning the decoded submission or null.
+ */
+export async function decodeArchiveSubmissionFromTx(
+  provider: {
+    getTransaction: (h: string) => Promise<{ data?: string } | null>
+    send?: (method: string, params: unknown[]) => Promise<unknown>
+  },
+  txHash: string,
+  expected?: ArchiveSubmissionExpected,
+  archiveAddress?: string,
+): Promise<DecodedArchiveSubmission | null> {
+  const res = await decodeArchiveSubmissionFromTxDetailed(provider, txHash, expected, archiveAddress)
+  return res.status === 'decoded' ? res.submission : null
+}
+
+export function rebuildSubmitterView(
+  submitted: { packedActions: string; r: readonly unknown[]; entryHash: string },
+  merkleRoot: string,
+  startCp: number,
+  endCp: number,
+  checkpointInterval: number = 32,
+): {
+  entryHash: string
+  submitterHashes: string[]
+  submitterTree: ReturnType<typeof buildCheckpointMerkleTree>
+  modeA: boolean
+} {
+  const numCp = endCp - startCp + 1
+  const submitterR = submitted.r.map(x => String(x))
+  const entryHash = submitted.entryHash
+  const packedBytes = Buffer.from(
+    submitted.packedActions.startsWith('0x') ? submitted.packedActions.slice(2) : submitted.packedActions,
+    'hex',
+  )
+  const submitterHashes = foldCheckpointHashes(
+    new Uint8Array(packedBytes),
+    submitterR,
+    entryHash,
+    startCp,
+    endCp,
+    checkpointInterval,
+  )
+  if (!submitterHashes) throw new Error('submitter action count mismatch')
+
+  const checkpointIds = Array.from({ length: numCp }, (_, i) => startCp + i)
+  const submitterTree = buildCheckpointMerkleTree(checkpointIds, submitterHashes)
+  const modeA = submitterTree.root.toLowerCase() !== merkleRoot.toLowerCase()
+  return { entryHash, submitterHashes, submitterTree, modeA }
+}
+
+export const MIN_RESOLVE_CHALLENGE_GAS_LIMIT = 500_000n
+export const MAX_RESOLVE_CHALLENGE_GAS_LIMIT = 10_000_000n
+export const FALLBACK_RESOLVE_CHALLENGE_GAS_LIMIT = 1_500_000n
+
+export async function resolveChallengeGasLimit(
+  archiveW: Contract | { resolveChallenge?: { estimateGas?: (...args: any[]) => Promise<bigint> } },
+  submissionId: bigint | number,
+  cpId: number,
+  claimedHash: string,
+  proof: string[],
+): Promise<bigint> {
+  const estimateFn = (archiveW as any).resolveChallenge?.estimateGas
+  if (typeof estimateFn !== 'function') {
+    return FALLBACK_RESOLVE_CHALLENGE_GAS_LIMIT
+  }
+  const estimated = BigInt(await estimateFn(submissionId, cpId, claimedHash, proof))
+  if (estimated > MAX_RESOLVE_CHALLENGE_GAS_LIMIT) {
+    throw new Error(
+      `estimated gas ${estimated} exceeds MAX_RESOLVE_CHALLENGE_GAS_LIMIT (${MAX_RESOLVE_CHALLENGE_GAS_LIMIT})`,
+    )
+  }
+  const withMargin = (estimated * 120n + 99n) / 100n
+  if (withMargin < MIN_RESOLVE_CHALLENGE_GAS_LIMIT) return MIN_RESOLVE_CHALLENGE_GAS_LIMIT
+  if (withMargin > MAX_RESOLVE_CHALLENGE_GAS_LIMIT) return MAX_RESOLVE_CHALLENGE_GAS_LIMIT
+  return withMargin
+}
+
+/**
+ * Resolve an ethers v6 DeferredTopicFilter (which exposes `getTopicFilter()`)
+ * or a plain `{ address, topics }` filter object into `{ address, topics }`.
+ */
+export async function resolveArchiveEventFilter(
+  archiveTarget: unknown,
+  filter: any,
+): Promise<{ address: string; topics: (string | string[] | null)[] }> {
+  if (filter && typeof filter.getTopicFilter === 'function') {
+    const topics = await filter.getTopicFilter()
+    return {
+      address: String(filter.address ?? archiveTarget),
+      topics: Array.isArray(topics) ? topics : [],
+    }
+  }
+  const target = await filter
+  return {
+    address: String(target?.address ?? archiveTarget),
+    topics: Array.isArray(target?.topics) ? target.topics : [],
+  }
+}
+
+export type ReconciledRelayOutcome =
+  | 'error_released'
+  | 'confirmed_success'
+  | 'reverted_released'
+  | 'dropped_can_retry'
+  | 'pending_preserved'
+
+/**
+ * Populate, sign, precompute `txHash = keccak256(signedTx)`, and broadcast a
+ * `relayChallengeBatch` tx so `sentTxHash` is known even if `broadcastTransaction`
+ * loses its HTTP response after the node accepted the signed tx.
+ */
+const DEFINITE_BROADCAST_REJECTION_CODES = new Set([
+  'INSUFFICIENT_FUNDS',
+  'CALL_EXCEPTION',
+])
+
+const DEFINITE_BROADCAST_REJECTION_PATTERNS = [
+  'insufficient funds',
+  'intrinsic gas too low',
+  'gas required exceeds allowance',
+  'max fee per gas less than block base fee',
+]
+
+/**
+ * Returns `true` only when a `broadcastTransaction` error is a deterministic
+ * pre-acceptance rejection (meaning the transaction was definitely NOT accepted
+ * into the mempool). Timeouts, network/server errors, `already known`,
+ * `replacement transaction underpriced`, and unknown errors return `false` so
+ * callers treat them as uncertain and preserve the lock + txHash.
+ */
+export function isDefiniteBroadcastRejection(err: unknown): boolean {
+  if (!err || typeof err !== 'object') return false
+  const e = err as { code?: unknown; message?: unknown; shortMessage?: unknown }
+  if (typeof e.code === 'string' && DEFINITE_BROADCAST_REJECTION_CODES.has(e.code)) {
+    return true
+  }
+  const combined = [
+    typeof e.message === 'string' ? e.message : '',
+    typeof e.shortMessage === 'string' ? e.shortMessage : '',
+  ]
+    .join(' ')
+    .toLowerCase()
+  if (!combined) return false
+  return DEFINITE_BROADCAST_REJECTION_PATTERNS.some((p) => combined.includes(p))
+}
+
+/**
+ * Sign and broadcast a relayChallengeBatch transaction while computing its
+ * hash before broadcast so an uncertain RPC failure still has a durable txHash.
+ */
+export async function sendRelayChallengeWithPrecomputedHash(opts: {
+  relayContract: {
+    relayChallengeBatch: ((
+      destEid: number,
+      submissionId: bigint | number,
+      networkId: number,
+      checkpointIds: number[],
+      overrides: { value: bigint; gasLimit: bigint },
+    ) => Promise<{ hash: string; wait: () => Promise<{ hash?: string } | null> }>) & {
+      populateTransaction?: (
+        destEid: number,
+        submissionId: bigint | number,
+        networkId: number,
+        checkpointIds: number[],
+        overrides: { value: bigint; gasLimit: bigint },
+      ) => Promise<any>
+    }
+  }
+  signer: {
+    populateTransaction?: (tx: any) => Promise<any>
+    signTransaction?: (tx: any) => Promise<string>
+  }
+  provider: {
+    broadcastTransaction?: (signedTx: string) => Promise<{ hash: string; wait: () => Promise<{ hash?: string } | null> }>
+  }
+  destEid: number
+  submissionId: bigint | number
+  networkId: number
+  checkpointIds: number[]
+  overrides: { value: bigint; gasLimit: bigint }
+  onTxHashComputed?: (txHash: string) => void | Promise<void>
+  onBroadcastRejected?: (err: unknown) => void | Promise<void>
+  runWithWalletLock?: <T>(fn: () => Promise<T>) => Promise<T>
+}): Promise<{ txHash: string; receipt: { hash?: string } | null }> {
+  const withLock = opts.runWithWalletLock ?? (<T>(fn: () => Promise<T>) => fn())
+
+  if (
+    typeof opts.relayContract.relayChallengeBatch.populateTransaction === 'function' &&
+    typeof opts.signer.populateTransaction === 'function' &&
+    typeof opts.signer.signTransaction === 'function' &&
+    typeof opts.provider.broadcastTransaction === 'function'
+  ) {
+    const { precomputedTxHash, relayTx } = await withLock(async () => {
+      const populatedReq = await opts.relayContract.relayChallengeBatch.populateTransaction!(
+        opts.destEid,
+        opts.submissionId,
+        opts.networkId,
+        opts.checkpointIds,
+        opts.overrides,
+      )
+      const fullTx = await opts.signer.populateTransaction!(populatedReq)
+      const signedTx = await opts.signer.signTransaction!(fullTx)
+      const txHash = keccak256(signedTx)
+      await opts.onTxHashComputed?.(txHash)
+      let tx: { hash: string; wait: () => Promise<{ hash?: string } | null> }
+      try {
+        tx = await opts.provider.broadcastTransaction!(signedTx)
+      } catch (err) {
+        if (isDefiniteBroadcastRejection(err)) {
+          await opts.onBroadcastRejected?.(err)
+        }
+        throw err
+      }
+      return { precomputedTxHash: txHash, relayTx: tx }
+    })
+    const receipt = await relayTx.wait()
+    return { txHash: precomputedTxHash, receipt }
+  }
+
+  const relayTx = await withLock(async () => {
+    const tx = await opts.relayContract.relayChallengeBatch(
+      opts.destEid,
+      opts.submissionId,
+      opts.networkId,
+      opts.checkpointIds,
+      opts.overrides,
+    )
+    await opts.onTxHashComputed?.(tx.hash)
+    return tx
+  })
+  const receipt = await relayTx.wait()
+  return { txHash: relayTx.hash, receipt }
+}
+
+/**
+ * Reconcile a relayBatch failure with on-chain receipt status so a timed-out
+ * `tx.wait()` or lost broadcast response does not release the lock and trigger
+ * duplicate relays.
+ */
+export async function reconcileUncertainRelayTx(opts: {
+  provider: {
+    getTransactionReceipt: (txHash: string) => Promise<{ status?: number | null } | null>
+    getTransaction?: (txHash: string) => Promise<unknown | null>
+  }
+  sentTxHash?: string
+  submissionId: bigint | number
+  holder: string
+  expectedClaimedAt?: Date
+  releaseLock?: typeof releaseChallengeLock
+  cacheBypassDelayMs?: number
+  recheckDelayMs?: number
+  checkExpiredLock?: boolean
+  broadcastDefinitelyRejected?: boolean
+}): Promise<{ outcome: ReconciledRelayOutcome; dbUpdated?: boolean }> {
+  const release = opts.releaseLock ?? releaseChallengeLock
+  const leaseOpts = opts.expectedClaimedAt ? { expectedClaimedAt: opts.expectedClaimedAt } : undefined
+
+  if (!opts.sentTxHash) {
+    const dbUpdated = leaseOpts
+      ? await release('relayBatch', opts.submissionId, 0, 'error', undefined, opts.holder, undefined, leaseOpts)
+      : await release('relayBatch', opts.submissionId, 0, 'error', undefined, opts.holder)
+    return { outcome: 'error_released', dbUpdated }
+  }
+
+  const delayMs = opts.cacheBypassDelayMs ?? 300
+  if (delayMs > 0) {
+    await new Promise(r => setTimeout(r, delayMs))
+  }
+
+  let receipt: { status?: number | null } | null = null
+  let receiptLookupFailed = false
+  try {
+    receipt = await opts.provider.getTransactionReceipt(opts.sentTxHash)
+  } catch {
+    receipt = null
+    receiptLookupFailed = true
+  }
+
+  if (receipt?.status === 1) {
+    const dbUpdated = leaseOpts
+      ? await release('relayBatch', opts.submissionId, 0, 'success', opts.sentTxHash, opts.holder, undefined, leaseOpts)
+      : await release('relayBatch', opts.submissionId, 0, 'success', opts.sentTxHash, opts.holder)
+    return { outcome: 'confirmed_success', dbUpdated }
+  }
+  if (receipt?.status === 0) {
+    if (opts.checkExpiredLock) {
+      return { outcome: 'reverted_released' }
+    }
+    const dbUpdated = leaseOpts
+      ? await release('relayBatch', opts.submissionId, 0, 'error', opts.sentTxHash, opts.holder, undefined, leaseOpts)
+      : await release('relayBatch', opts.submissionId, 0, 'error', opts.sentTxHash, opts.holder)
+    return { outcome: 'reverted_released', dbUpdated }
+  }
+
+  if ((opts.checkExpiredLock || opts.broadcastDefinitelyRejected) && !receiptLookupFailed && typeof opts.provider.getTransaction === 'function') {
+    try {
+      const tx = await opts.provider.getTransaction(opts.sentTxHash)
+      if (tx === null) {
+        // Perform one confirmation re-check before declaring the tx dropped or
+        // absent, guarding against transient RPC node lag or ethers request
+        // cache hits (default 250ms). Never inherit cacheBypassDelayMs here.
+        let minFreshDelayMs = 300
+        if (typeof (opts.provider as any)._getOption === 'function') {
+          const t = Number((opts.provider as any)._getOption('cacheTimeout'))
+          if (Number.isFinite(t) && t > 0) {
+            minFreshDelayMs = Math.max(300, t + 50)
+          }
+        }
+        const recheckMs = opts.recheckDelayMs ?? minFreshDelayMs
+        if (recheckMs > 0) {
+          await new Promise(r => setTimeout(r, recheckMs))
+        }
+        const recheckReceipt = await opts.provider.getTransactionReceipt(opts.sentTxHash)
+        if (recheckReceipt?.status === 1) {
+          const dbUpdated = leaseOpts
+            ? await release('relayBatch', opts.submissionId, 0, 'success', opts.sentTxHash, opts.holder, undefined, leaseOpts)
+            : await release('relayBatch', opts.submissionId, 0, 'success', opts.sentTxHash, opts.holder)
+          return { outcome: 'confirmed_success', dbUpdated }
+        }
+        if (recheckReceipt?.status === 0) {
+          if (opts.checkExpiredLock) {
+            return { outcome: 'reverted_released' }
+          }
+          const dbUpdated = leaseOpts
+            ? await release('relayBatch', opts.submissionId, 0, 'error', opts.sentTxHash, opts.holder, undefined, leaseOpts)
+            : await release('relayBatch', opts.submissionId, 0, 'error', opts.sentTxHash, opts.holder)
+          return { outcome: 'reverted_released', dbUpdated }
+        }
+        const recheckTx = await opts.provider.getTransaction(opts.sentTxHash)
+        if (recheckTx === null) {
+          if (opts.checkExpiredLock) {
+            return { outcome: 'dropped_can_retry' }
+          }
+          const dbUpdated = leaseOpts
+            ? await release('relayBatch', opts.submissionId, 0, 'error', undefined, opts.holder, undefined, leaseOpts)
+            : await release('relayBatch', opts.submissionId, 0, 'error', undefined, opts.holder)
+          return { outcome: 'error_released', dbUpdated }
+        }
+      }
+    } catch {
+      // Lookup error — fall through to pending_preserved so we do not duplicate.
+    }
+  }
+
+  // Pending or receipt lookup failed: record txHash while preserving lock TTL.
+  const dbUpdated = await release('relayBatch', opts.submissionId, 0, 'error', opts.sentTxHash, opts.holder, undefined, {
+    preserveExpiry: true,
+    ...(opts.expectedClaimedAt ? { expectedClaimedAt: opts.expectedClaimedAt } : {}),
+  })
+  return { outcome: 'pending_preserved', dbUpdated }
 }
 
