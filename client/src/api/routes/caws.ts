@@ -5,6 +5,7 @@ import { shapeCaw, getCawIncludeConfig, handlePagination, enrichWithPollVotes, e
 import { requireAuth } from '../middleware/auth'
 import { getBlockedUserIds } from '../shared/blockUtils'
 import { safeDecrement } from '../../services/CountManager'
+import { lockCawsForDelete, releaseHashtagsForCaws } from '../../tools/hashtags'
 
 const router = Router()
 
@@ -699,11 +700,15 @@ router.post('/:id/dismiss', requireAuth({
   if (isNaN(cawId)) return res.status(400).json({ error: 'Invalid caw ID' })
 
   try {
-    const deleted = await prisma.caw.deleteMany({
-      where: {
-        id: cawId,
-        status: 'FAILED'
-      }
+    const deleted = await prisma.$transaction(async (tx) => {
+      const failed = await lockCawsForDelete(tx, [cawId], 'FAILED')
+      await releaseHashtagsForCaws(tx, failed)
+      return tx.caw.deleteMany({
+        where: {
+          id: { in: failed },
+          status: 'FAILED'
+        }
+      })
     })
 
     if (deleted.count === 0) {
@@ -770,6 +775,7 @@ router.delete('/:originalCawId/recaw', requireAuth({
         await tx.action.deleteMany({
           where: { senderId: userId, cawonce: recaw.cawonce }
         })
+        await releaseHashtagsForCaws(tx, [recaw.id])
         await tx.caw.delete({ where: { id: recaw.id } })
         await safeDecrement(tx, 'Caw', 'recawCount', 'id', originalCawId)
 
@@ -853,8 +859,14 @@ router.delete('/:originalCawId/recaw', requireAuth({
         // Also delete the pending Caw row if one was created optimistically.
         // onCawCreated fires at submit time for RECAW, so if we delete this row
         // we must undo the optimistic recawCount increment on the parent.
+        const pendingRecaws = await tx.caw.findMany({
+          where: { originalCawId, userId, action: 'RECAW', status: 'PENDING' },
+          select: { id: true },
+        })
+        const lockedRecaws = await lockCawsForDelete(tx, pendingRecaws.map(c => c.id), 'PENDING')
+        await releaseHashtagsForCaws(tx, lockedRecaws)
         const cawResult = await tx.caw.deleteMany({
-          where: { originalCawId, userId, action: 'RECAW', status: 'PENDING' }
+          where: { id: { in: lockedRecaws } }
         })
         pendingCawDeleted = cawResult.count
         if (cawResult.count > 0) {

@@ -3,6 +3,7 @@ import { prisma } from '../../prismaClient'
 import { requireAuth } from '../middleware/auth'
 import { countManager } from '../../services/CountManager'
 import { decompressActionText } from '../../utils/decompressActionText'
+import { lockCawsForDelete, releaseHashtagsForCaws } from '../../tools/hashtags'
 
 const router = Router()
 
@@ -419,7 +420,10 @@ router.post(
             where: { userId: entry.senderId, cawonce: data.cawonce, status: 'PENDING', action: 'RECAW' },
             select: { id: true, userId: true, action: true, originalCawId: true },
           })
-          if (pendingRecaw) {
+          // Lock it, and skip if the indexer confirmed it in the meantime.
+          const stillPending = pendingRecaw ? await lockCawsForDelete(tx, [pendingRecaw.id], 'PENDING') : []
+          if (pendingRecaw && stillPending.length > 0) {
+            await releaseHashtagsForCaws(tx, [pendingRecaw.id])
             await tx.caw.delete({ where: { id: pendingRecaw.id } })
             await countManager.onStatusChanged(tx, 'caw', pendingRecaw.id, 'PENDING', 'FAILED', {
               userId: pendingRecaw.userId,

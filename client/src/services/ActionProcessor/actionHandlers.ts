@@ -1,7 +1,7 @@
 // src/services/ActionProcessor/actionHandlers.ts
 import { prisma } from '../../prismaClient'
 import { findOrCreateUser } from '../UserService'
-import { processHashtagsForCaw } from '../../tools/hashtags'
+import { processHashtagsForCaw, releaseHashtagsForCaws } from '../../tools/hashtags'
 import { NotificationService } from '../NotificationService'
 import { elasticsearchService } from '../ElasticsearchService'
 import { countManager } from '../CountManager'
@@ -1678,9 +1678,15 @@ async function handleHideAction(
       return
     }
 
-    // Delete the sender's recaw of that post
+    // Delete the sender's recaw of that post. A recaw with text (a quote)
+    // counted toward its hashtags, so release those first.
+    const recaws = await tx.caw.findMany({
+      where: { userId: senderId, originalCawId: originalCaw.id, action: 'RECAW' },
+      select: { id: true },
+    })
+    await releaseHashtagsForCaws(tx, recaws.map(c => c.id))
     const deleted = await tx.caw.deleteMany({
-      where: { userId: senderId, originalCawId: originalCaw.id, action: 'RECAW' }
+      where: { id: { in: recaws.map(c => c.id) } }
     })
 
     if (deleted.count > 0) {
