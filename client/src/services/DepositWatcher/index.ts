@@ -29,6 +29,14 @@ import { prisma } from '../../prismaClient'
 import { CAW_NAMES_ADDRESS } from '../../abi/addresses'
 import { recordDeposit, applyDepositToMemory } from '../StakeLedger'
 import { getNetworkId } from '../../utils/networkId'
+import {
+  DEPOSITED_ABI,
+  NETWORK_MANAGER_EID_ABI,
+  resolveExpectedStorageChainEid,
+  buildDepositedEventFilter,
+  runDepositPollTick,
+  type DepositPollTickState,
+} from './eidFilter'
 
 const Config = z.object({
   l1RpcUrl:          z.string().optional(),
@@ -55,11 +63,6 @@ const CAW_CLIENT_ID = (() => {
   }
   return n
 })()
-
-// Match the event signature emitted by L1 CawProfile.deposit().
-const DEPOSITED_ABI = [
-  'event Deposited(uint32 indexed cawClientId, uint32 indexed tokenId, uint256 amount, uint32 indexed lzDestId, address depositor)',
-]
 
 const checkpointKey = (chainId: number, contract: string) =>
   `deposit-watcher:${chainId}:${contract.toLowerCase()}:last-block`
@@ -121,12 +124,12 @@ export const depositWatcherService: Service = {
         console.log(`[DepositWatcher] No checkpoint — starting from current head ${lastBlock}`)
       }
 
-      let behindAfterPoll = false
-      // Consecutive record-failure count. Drives an exponential backoff on the
-      // retry cadence (see the anyFailed branch and the setTimeout in finally):
-      // a permanently-failing deposit must not hot-loop queryFilter+getBlock+
-      // findFirst at the catch-up rate. Reset to 0 on any fully-successful poll.
-      let consecutiveFailures = 0
+      const pollState: DepositPollTickState = {
+        expectedLzDestId: null,
+        lastBlock,
+        consecutiveFailures: 0,
+        behindAfterPoll: false,
+      }
       // Cap for that backoff (15 min). Transient failures recover in 1-2 polls
       // (60s → 2m), while a permanently-failing deposit settles to one retry
       // per 15 min: 60s, 2m, 4m, 8m, 15m, 15m… — visible lag, not a hot loop.
@@ -134,104 +137,102 @@ export const depositWatcherService: Service = {
 
       const poll = async () => {
         if (!alive) return
-        behindAfterPoll = false
         // Re-derive from the resilient handle each tick (auto-heal on RPC death).
         provider = rpc.get()
         contract = new ethers.Contract(contractAddress, DEPOSITED_ABI, provider)
         try {
-          const currentBlock = await provider.getBlockNumber()
-          if (currentBlock > lastBlock) {
-            const fromBlock = lastBlock + 1
-            const toBlock = Math.min(currentBlock, fromBlock + cfg.maxBlocksPerPoll - 1)
-            behindAfterPoll = toBlock < currentBlock
-
-            // Filter by clientId at the RPC level — Deposited's first
-            // indexed topic is cawClientId, so the RPC drops events
-            // for other clients before sending to us. Big saving on
-            // multi-client deployments.
-            const events = await contract.queryFilter(
-              contract.filters.Deposited(CAW_CLIENT_ID),
-              fromBlock,
-              toBlock,
-            )
-
-            if (events.length > 0) {
-              console.log(`[DepositWatcher] Processing ${events.length} Deposited event(s) in blocks ${fromBlock}..${toBlock}`)
-            }
-
-            // Dedupe block-timestamp lookups: multiple deposits in the
-            // same block previously fired separate provider.getBlock()
-            // calls. Now we fetch each unique block once and reuse.
-            const uniqueBlocks = Array.from(new Set(events.map(ev => ev.blockNumber)))
-            const blockTsByNumber = new Map<number, Date>()
-            await Promise.all(uniqueBlocks.map(async bn => {
-              try {
-                const block = await provider.getBlock(bn)
-                // getBlock can resolve to null (rather than throw) on some
-                // providers; Number(null?.timestamp ?? 0) * 1000 would silently
-                // stamp 1970-01-01 into the snapshot the activity chart reads.
-                // Treat null the same as the catch path below: approximate NOW.
-                blockTsByNumber.set(bn, block ? new Date(Number(block.timestamp) * 1000) : new Date())
-              } catch {
-                // Provider hiccup → fall back to NOW; better an
-                // approximate timestamp than dropping the event.
-                blockTsByNumber.set(bn, new Date())
+          await runDepositPollTick<ethers.EventLog>(pollState, {
+            maxBlocksPerPoll: cfg.maxBlocksPerPoll,
+            resolveEid: () =>
+              resolveExpectedStorageChainEid({
+                cawProfile: contract as unknown as { networkManager(): Promise<string> },
+                clientId: CAW_CLIENT_ID,
+                getNetworkManagerContract: (addr) =>
+                  new ethers.Contract(addr, NETWORK_MANAGER_EID_ABI, provider) as unknown as {
+                    getStorageChainEid(networkId: number): Promise<bigint | number>
+                  },
+              }),
+            onEidResolved: (eid) => {
+              console.log(`[DepositWatcher] Resolved on-chain storageChainEid=${eid} for clientId=${CAW_CLIENT_ID}`)
+            },
+            getBlockNumber: () => provider.getBlockNumber(),
+            queryDepositedEvents: async (eid, fromBlock, toBlock) => {
+              const raw = await contract.queryFilter(
+                buildDepositedEventFilter(contract as any, CAW_CLIENT_ID, eid) as any,
+                fromBlock,
+                toBlock,
+              )
+              return raw as ethers.EventLog[]
+            },
+            processEvents: async (events, fromBlock, toBlock) => {
+              if (events.length > 0) {
+                console.log(`[DepositWatcher] Processing ${events.length} Deposited event(s) in blocks ${fromBlock}..${toBlock}`)
               }
-            }))
 
-            let anyFailed = false
-            for (const ev of events) {
-              const args = (ev as ethers.EventLog).args
-              if (!args) continue
-              const tokenId = Number(args[1])
-              const amount: bigint = BigInt(args[2])
-              const txHash = ev.transactionHash
-              const logIndex = (ev as any).index ?? (ev as any).logIndex ?? 0
-              const blockNumber = BigInt(ev.blockNumber)
-              const blockTimestamp = blockTsByNumber.get(ev.blockNumber) ?? new Date()
-
-              try {
-                const result = await prisma.$transaction(async (tx) => {
-                  return await recordDeposit(tx, {
-                    tokenId,
-                    amountWei: amount,
-                    blockNumber,
-                    blockTimestamp,
-                    txHash,
-                    logIndex,
-                  })
-                }, { timeout: 15_000 })
-                // Post-Commit Mutation: Apply to in-memory ledger ONLY after
-                // the DB transaction has successfully committed. This guarantees
-                // atomicity between DB and memory, preventing double-counting
-                // on checkpoint retries.
-                if (result) {
-                  await applyDepositToMemory(result.tokenId, result.amountWei, result.afterOwnership)
+              // Dedupe block-timestamp lookups: multiple deposits in the
+              // same block previously fired separate provider.getBlock()
+              // calls. Now we fetch each unique block once and reuse.
+              const uniqueBlocks = Array.from(new Set(events.map(ev => ev.blockNumber)))
+              const blockTsByNumber = new Map<number, Date>()
+              await Promise.all(uniqueBlocks.map(async bn => {
+                try {
+                  const block = await provider.getBlock(bn)
+                  // getBlock can resolve to null (rather than throw) on some
+                  // providers; Number(null?.timestamp ?? 0) * 1000 would silently
+                  // stamp 1970-01-01 into the snapshot the activity chart reads.
+                  // Treat null the same as the catch path below: approximate NOW.
+                  blockTsByNumber.set(bn, block ? new Date(Number(block.timestamp) * 1000) : new Date())
+                } catch {
+                  // Provider hiccup → fall back to NOW; better an
+                  // approximate timestamp than dropping the event.
+                  blockTsByNumber.set(bn, new Date())
                 }
-              } catch (err: any) {
-                // Swallow-and-advance was the bug: a failed deposit used to be
-                // warned and then lastBlock advanced past it, so the block was
-                // never re-read and the deposit was lost. Flag the failure so we
-                // hold the checkpoint and re-read this range next poll instead.
-                anyFailed = true
-                console.warn(`[DepositWatcher] Failed to record deposit tokenId=${tokenId} tx=${txHash}:`, err?.message)
-              }
-            }
+              }))
 
-            if (anyFailed) {
-              // Hold the checkpoint so the failed block(s) are re-read next
-              // poll. recordDeposit is idempotent (skips on existing
-              // txHash+logIndex+reason), so already-recorded deposits in this
-              // range are no-ops on the retry. Count the failure so the retry
-              // cadence backs off (see finally) rather than hot-looping at the
-              // catch-up rate.
-              consecutiveFailures++
-            } else {
-              consecutiveFailures = 0
-              lastBlock = toBlock
-              await redis.set(cpKey, String(lastBlock))
-            }
-          }
+              let anyFailed = false
+              for (const ev of events) {
+                const args = ev.args
+                if (!args) continue
+                const tokenId = Number(args[1])
+                const amount: bigint = BigInt(args[2])
+                const txHash = ev.transactionHash
+                const logIndex = (ev as any).index ?? (ev as any).logIndex ?? 0
+                const blockNumber = BigInt(ev.blockNumber)
+                const blockTimestamp = blockTsByNumber.get(ev.blockNumber) ?? new Date()
+
+                try {
+                  const result = await prisma.$transaction(async (tx) => {
+                    return await recordDeposit(tx, {
+                      tokenId,
+                      amountWei: amount,
+                      blockNumber,
+                      blockTimestamp,
+                      txHash,
+                      logIndex,
+                    })
+                  }, { timeout: 15_000 })
+                  // Post-Commit Mutation: Apply to in-memory ledger ONLY after
+                  // the DB transaction has successfully committed. This guarantees
+                  // atomicity between DB and memory, preventing double-counting
+                  // on checkpoint retries.
+                  if (result) {
+                    await applyDepositToMemory(result.tokenId, result.amountWei, result.afterOwnership)
+                  }
+                } catch (err: any) {
+                  // Swallow-and-advance was the bug: a failed deposit used to be
+                  // warned and then lastBlock advanced past it, so the block was
+                  // never re-read and the deposit was lost. Flag the failure so we
+                  // hold the checkpoint and re-read this range next poll instead.
+                  anyFailed = true
+                  console.warn(`[DepositWatcher] Failed to record deposit tokenId=${tokenId} tx=${txHash}:`, err?.message)
+                }
+              }
+              return anyFailed
+            },
+            saveCheckpoint: async (blockNumber) => {
+              await redis.set(cpKey, String(blockNumber))
+            },
+          })
           ctx.heartbeat('poll')
         } catch (err: any) {
           console.error('[DepositWatcher] Poll error:', err?.message || err)
@@ -246,12 +247,12 @@ export const depositWatcherService: Service = {
           //     (same as NftTransferWatcher).
           //  3. otherwise → the full configured interval.
           let nextPollMs: number
-          if (consecutiveFailures > 0) {
+          if (pollState.consecutiveFailures > 0) {
             nextPollMs = Math.min(
-              cfg.pollIntervalMs * 2 ** (consecutiveFailures - 1),
+              cfg.pollIntervalMs * 2 ** (pollState.consecutiveFailures - 1),
               DEPOSIT_FAILURE_BACKOFF_CAP_MS,
             )
-          } else if (behindAfterPoll) {
+          } else if (pollState.behindAfterPoll) {
             nextPollMs = 250
           } else {
             nextPollMs = cfg.pollIntervalMs
