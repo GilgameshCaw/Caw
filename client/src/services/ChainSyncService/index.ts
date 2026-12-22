@@ -6,7 +6,7 @@ import { JsonRpcProvider, Contract, verifyTypedData, AbiCoder, dataSlice, id as 
 import { makeVerifiedJsonRpcProvider, getL1HttpRpcUrl, getL2HttpRpcUrl, getEthMainnetHttpRpcUrl, redactRpcUrl, isConnectionError } from '../../utils/rpcProvider'
 import { cawNetworkManagerAbi, cawProfileAbi } from '../../abi/generated'
 import { NETWORK_MANAGER_ADDRESS, CAW_NAMES_L2_ADDRESS, CAW_PAIR_ADDRESS, CAW_ADDRESS, CAW_NAMES_ADDRESS } from '../../abi/addresses'
-import { invalidateSessionsAfterOwnerSet } from '../../utils/sessionEpochSync'
+import { invalidateSessionsAfterOwnerSet, markOwnerSetPending, retryPendingOwnerSets } from '../../utils/sessionEpochSync'
 
 // Mainnet token addresses for price fetching (distinct from testnet contract addresses)
 const MAINNET_CAW_ADDRESS = '0xf3b9569F82B18aEf890De263B84189bd33EBe452'
@@ -981,22 +981,28 @@ async function handleAuthenticated(args: any) {
 
 // A name changed hands on L2: the ledger bumped the previous holder's session
 // epoch without emitting SessionRevoked. See utils/sessionEpochSync.ts.
+function validSessionReader(contract: Contract) {
+  return async (owner: string, key: string) => {
+    const s = await contract.validSession(owner, key)
+    return { expiry: BigInt((s?.expiry ?? s?.[0] ?? 0).toString()) }
+  }
+}
+
 async function handleOwnerSet(contract: Contract, args: any) {
   const tokenId = Number(args.tokenId)
   const newOwner = String(args.newOwner)
   try {
-    const n = await invalidateSessionsAfterOwnerSet(
-      prisma,
-      async (owner, key) => {
-        const s = await contract.validSession(owner, key)
-        return { expiry: BigInt((s?.expiry ?? s?.[0] ?? 0).toString()) }
-      },
-      tokenId,
-      newOwner,
-    )
+    const n = await invalidateSessionsAfterOwnerSet(prisma, validSessionReader(contract), tokenId, newOwner)
     if (n > 0) console.log(`[ChainSync:L2Events] tokenId=${tokenId} changed hands: marked ${n} session key(s) of the previous holder revoked`)
   } catch (err: any) {
     console.error(`[ChainSync:L2Events] Failed to sync session epochs for tokenId=${tokenId}:`, err.message)
+    // The cursor still advances past this event, so leave a note for
+    // retryPendingOwnerSets() on the next tick.
+    try {
+      await markOwnerSetPending(prisma, tokenId, newOwner)
+    } catch (markErr: any) {
+      console.error(`[ChainSync:L2Events] Could not queue session-epoch retry for tokenId=${tokenId}:`, markErr.message)
+    }
   }
 }
 
@@ -1007,6 +1013,14 @@ async function syncL2Events(): Promise<void> {
   }
 
   const contract = new Contract(CAW_NAMES_L2_ADDRESS, CAW_NAME_L2_EVENT_ABI as any, l2Provider)
+
+  // OwnerSet events whose session check could not finish on an earlier tick.
+  try {
+    const n = await retryPendingOwnerSets(prisma, validSessionReader(contract))
+    if (n > 0) console.log(`[ChainSync:L2Events] Session-epoch retry: marked ${n} session key(s) revoked`)
+  } catch (err: any) {
+    console.error('[ChainSync:L2Events] Session-epoch retry failed:', err.message)
+  }
 
   // Determine starting block
   let fromBlock = await getLastSyncedL2Block()
