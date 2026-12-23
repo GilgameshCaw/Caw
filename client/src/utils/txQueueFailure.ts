@@ -3,6 +3,7 @@ import { countManager } from '../services/CountManager'
 import { decompressActionText } from './decompressActionText'
 import { createNotificationWithGroup } from '../services/NotificationService'
 import { sanitizeFailureReason } from './sanitizeFailureReason'
+import { readRecawUndoSnapshot, dropRecawUndoSnapshot } from './recawUndoSnapshot'
 
 /**
  * THE single choke point for marking a TxQueue row as failed.
@@ -53,7 +54,7 @@ export async function markTxQueueFailed(
     where: { id: txQueueId },
     data: { status: 'failed', reason }
   })
-  await cleanupOptimisticRows(prisma, senderId, actionData, reason)
+  await cleanupOptimisticRows(prisma, senderId, actionData, reason, txQueueId, rawForChecks.includes('Cawonce already used'))
 
   // Don't notify for "Cawonce already used" — the action already succeeded
   // on-chain. This happens when the validator detects a revert but the tx
@@ -90,7 +91,9 @@ async function cleanupOptimisticRows(
   prisma: PrismaClient,
   senderId: number,
   actionData: any,
-  reason: string
+  reason: string,
+  txQueueId?: number,
+  cawonceAlreadyUsed = false
 ): Promise<void> {
   const actionType = typeof actionData?.actionType === 'number'
     ? actionData.actionType
@@ -252,6 +255,23 @@ async function cleanupOptimisticRows(
       // before touching PinnedCaw. On the origin node the target caw is
       // always local, so this resolves; if it somehow doesn't, there's no
       // optimistic row to roll back anyway.
+      // DELETE POST (hide:caw:{cawonce}): POST /api/actions flipped the
+      // caw to HIDDEN and lowered cawCount before submitting. If the hide
+      // never lands on chain, the post is still live on chain and on every
+      // other node, so put it back here. hide:recaw: is undone from the copy
+      // POST /api/actions kept before deleting the repost (see
+      // undoFailedRecawDelete). "Cawonce already used" means the action
+      // most likely did land, so the hide stands; the indexer confirms it.
+      if (text.startsWith('hide:caw:') && !cawonceAlreadyUsed) {
+        const targetCawonce = parseInt(text.slice('hide:caw:'.length), 10)
+        if (!isNaN(targetCawonce) && targetCawonce >= 0) {
+          await undoFailedHide(prisma, senderId, targetCawonce, cawonce, txQueueId)
+        }
+      }
+      if (text.startsWith('hide:recaw:') && !cawonceAlreadyUsed && cawonce != null) {
+        await undoFailedRecawDelete(prisma, senderId, cawonce, text, txQueueId)
+      }
+
       if (text.startsWith('pi:')) {
         const targetCawonce = parseInt(text.replace('pi:', '').trim())
         if (!isNaN(targetCawonce) && targetCawonce >= 0) {
@@ -284,6 +304,183 @@ async function cleanupOptimisticRows(
   } catch (err: any) {
     console.warn(`[markTxQueueFailed] Optimistic cleanup failed for sender ${senderId}:`, err.message)
   }
+}
+
+/**
+ * Undo the optimistic hide of a failed hide:caw: action, unless something
+ * else explains why the caw is HIDDEN. Re-publishing a post the author
+ * really deleted (or a moderator hid) is worse than leaving it hidden, so
+ * the caw is left alone when any of these holds:
+ *   - the latest moderator action on it is hide_caw;
+ *   - a hide:caw: for it is already confirmed on chain (an Action row);
+ *   - another hide:caw: for it is still queued or in flight.
+ */
+/** How many of the sender's newest OTHER actions are checked for an earlier confirmed hide. */
+export const CONFIRMED_HIDE_SCAN_LIMIT = 200
+
+/** Another hide still queued or in flight for the same text (the failed row itself excluded). */
+async function hideStillInFlight(
+  db: any,
+  senderId: number,
+  text: string,
+  failedTxQueueId?: number,
+): Promise<boolean> {
+  const inFlight = await db.txQueue.findMany({
+    where: {
+      senderId,
+      status: { notIn: ['failed', 'done', 'completed'] },
+      ...(failedTxQueueId != null ? { id: { not: failedTxQueueId } } : {}),
+    },
+    select: { payload: true },
+  })
+  return inFlight.some((r: any) => decompressActionText(r.payload?.data?.text) === text)
+}
+
+/** Row lock on a Caw, so writers that touch it (a moderator hide, the indexer's hide or repost) wait for us. */
+async function lockCaw(tx: any, cawId: number): Promise<void> {
+  await tx.$queryRaw`SELECT id FROM "Caw" WHERE id = ${cawId} FOR UPDATE`
+}
+
+async function undoFailedHide(
+  prisma: PrismaClient,
+  senderId: number,
+  targetCawonce: number,
+  hideCawonce: number | null,
+  failedTxQueueId?: number
+): Promise<void> {
+  const caw = await prisma.caw.findUnique({
+    where: { userId_cawonce: { userId: senderId, cawonce: targetCawonce } },
+    select: { id: true, action: true, status: true, createdAt: true },
+  })
+  if (!caw || caw.status !== 'HIDDEN') return
+
+  const hideText = `hide:caw:${targetCawonce}`
+  const isThisHide = (data: any) => decompressActionText(data?.text) === hideText
+
+  // The guards run inside the transaction, after the caw row is locked, so a
+  // moderator hide or another hide that lands meanwhile is seen.
+  const undone = await prisma.$transaction(async (tx) => {
+    await lockCaw(tx, caw.id)
+
+    const lastModeration = await tx.moderatorAction.findFirst({
+      where: { targetCawId: caw.id, type: { in: ['hide_caw', 'unhide_caw'] } },
+      orderBy: { createdAt: 'desc' },
+      select: { type: true },
+    })
+    if (lastModeration?.type === 'hide_caw') return false
+
+    // This hide landed after all (the unique (chainId, senderId, cawonce) row).
+    if (hideCawonce != null) {
+      const landed = await tx.action.findFirst({ where: { senderId, cawonce: hideCawonce }, select: { id: true } })
+      if (landed) return false
+    }
+    // An earlier hide of the same post landed. Bounded: only the sender's
+    // newest OTHER actions since the post was made.
+    const recent = await tx.action.findMany({
+      where: { senderId, actionType: 'OTHER', createdAt: { gte: caw.createdAt } },
+      orderBy: { createdAt: 'desc' },
+      take: CONFIRMED_HIDE_SCAN_LIMIT,
+      select: { data: true },
+    })
+    if (recent.some((a: any) => isThisHide(a.data))) return false
+
+    if (await hideStillInFlight(tx, senderId, hideText, failedTxQueueId)) return false
+
+    const result = await tx.caw.updateMany({
+      where: { id: caw.id, status: 'HIDDEN' },
+      data: { status: 'SUCCESS' },
+    })
+    if (result.count === 0) return false
+    const isReply = (await tx.reply.findFirst({
+      where: { replyCawId: caw.id },
+      select: { id: true },
+    })) !== null
+    await countManager.onCawUnhidden(tx as any, { userId: senderId, action: caw.action, isReply })
+    return true
+  })
+  if (undone) {
+    console.log(`[markTxQueueFailed] Undid optimistic hide of caw ${caw.id} (sender ${senderId}, cawonce ${targetCawonce}): the hide failed`)
+  }
+}
+
+/**
+ * Put back the repost(s) POST /api/actions deleted for a hide:recaw: action
+ * that then failed on chain. Left alone when:
+ *   - the hide is confirmed on chain after all (an Action row at its cawonce);
+ *   - another hide:recaw: for the same post is still queued or in flight;
+ *   - the sender has reposted that post again since (a RECAW row exists).
+ * The copy is keyed by (sender, original post), so whichever undo of that
+ * repost lands or fails last is the one that uses or drops it.
+ */
+async function undoFailedRecawDelete(
+  prisma: PrismaClient,
+  senderId: number,
+  hideCawonce: number,
+  hideText: string,
+  failedTxQueueId?: number
+): Promise<void> {
+  const target = parseRecawTarget(hideText)
+  if (!target) return
+  const original = await prisma.caw.findFirst({
+    where: { userId: target.receiverId, cawonce: target.receiverCawonce },
+    select: { id: true },
+  })
+  if (!original) return
+  const originalCawId = original.id
+
+  // Guards and writes in one transaction, after locking the original post:
+  // a repost or hide that lands meanwhile updates that row (recawCount), so
+  // it waits for us or we see it.
+  const restored = await prisma.$transaction(async (tx) => {
+    await lockCaw(tx, originalCawId)
+
+    const rows = await readRecawUndoSnapshot(tx, senderId, originalCawId)
+    if (!rows || rows.length === 0) return 0
+
+    // This hide landed after all: the repost is gone on chain too.
+    const landed = await tx.action.findFirst({
+      where: { senderId, cawonce: hideCawonce },
+      select: { id: true },
+    })
+    if (landed) {
+      await dropRecawUndoSnapshot(tx, senderId, originalCawId)
+      return 0
+    }
+
+    // Another undo of the same repost is on its way: it owns the copy now
+    // (the copy is keyed by the post, not by this hide's cawonce).
+    if (await hideStillInFlight(tx, senderId, hideText, failedTxQueueId)) return 0
+
+    const reposted = await tx.caw.findFirst({
+      where: { userId: senderId, originalCawId, action: 'RECAW' },
+      select: { id: true },
+    })
+    if (reposted) {
+      await dropRecawUndoSnapshot(tx, senderId, originalCawId)
+      return 0
+    }
+
+    // skipDuplicates: a row that came back some other way is left as is,
+    // without a P2002 that would abort the transaction.
+    const res = await tx.caw.createMany({ data: rows as any, skipDuplicates: true })
+    if (res.count > 0) {
+      await countManager.onRecawRestored(tx as any, { originalCawId, senderId, amount: res.count })
+    }
+    await dropRecawUndoSnapshot(tx, senderId, originalCawId)
+    return res.count
+  })
+  if (restored > 0) {
+    console.log(`[markTxQueueFailed] Put back ${restored} repost row(s) of caw ${originalCawId} (sender ${senderId}): the undo failed`)
+  }
+}
+
+/** hide:recaw:{receiverId}:{receiverCawonce} */
+function parseRecawTarget(text: string): { receiverId: number; receiverCawonce: number } | null {
+  const parts = text.replace('hide:recaw:', '').split(':')
+  const receiverId = parseInt(parts[0])
+  const receiverCawonce = parseInt(parts[1])
+  if (isNaN(receiverId) || isNaN(receiverCawonce)) return null
+  return { receiverId, receiverCawonce }
 }
 
 /**

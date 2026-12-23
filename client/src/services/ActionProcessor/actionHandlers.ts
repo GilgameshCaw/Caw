@@ -10,6 +10,7 @@ import { markOrphansInImageData } from '../../api/util/orphanedMedia'
 import type { PrismaTransactionClient } from './types'
 import { recomputePinnedCount } from '../../utils/pinnedCount'
 import { handleSponsorInviteAction, INVITE_ACTION_PREFIX } from '../SponsorService/handleSponsorInvite'
+import { dropRecawUndoSnapshot } from '../../utils/recawUndoSnapshot'
 
 /** Sentinel thrown by findCawId so callers (and the top-level
  *  handleRawAction error handler) can distinguish "indexer doesn't have
@@ -1687,6 +1688,17 @@ async function handleHideAction(
       // Decrement the parent's recawCount via CountManager (floors at zero + audit log)
       await countManager.onRecawRemoved(tx, { originalCawId: originalCaw.id, senderId, amount: deleted.count })
       console.log(`[handleHideAction] Deleted recaw: user=${senderId} of caw=${originalCaw.id}`)
+    } else {
+      console.warn(`[handleHideAction] No recaw found to delete: user=${senderId} originalCaw=${originalCaw.id}`)
+    }
+
+    // The hide landed: the copy kept for a failed undo is no longer needed.
+    await dropRecawUndoSnapshot(tx, senderId, originalCaw.id)
+
+    // Runs whether or not a row was deleted here: on the node the undo was
+    // sent from, POST /api/actions already deleted the row (deleted.count is
+    // 0 here), and the REPOST notification has to go all the same.
+    {
 
       // Clean up the REPOST notification the recaw generated -- without
       // this, the receiver's notification feed keeps a "ghost" repost
@@ -1743,8 +1755,6 @@ async function handleHideAction(
           }
         }
       }
-    } else {
-      console.warn(`[handleHideAction] No recaw found to delete: user=${senderId} originalCaw=${originalCaw.id}`)
     }
   } else {
     console.warn('[handleHideAction] Unknown hide format:', text)
