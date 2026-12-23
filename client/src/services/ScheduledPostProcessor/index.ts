@@ -300,8 +300,18 @@ const STALE_PROCESSING_MS = 10 * 60_000
 /**
  * Return scheduled posts stuck in 'processing' to a state the worker and the
  * user can act on. If the dead tick already created the TxQueue entry, the
- * action was submitted, so finish the bookkeeping as 'published' instead of
- * queuing it a second time; otherwise put the row back to 'pending'.
+ * action was submitted, so finish the bookkeeping instead of queuing it a
+ * second time: 'published', or 'failed' / 'cancelled' when that entry has
+ * already failed or was cancelled (markTxQueueFailed only demotes a
+ * 'published' row, so it skipped this one). Otherwise put the row back to
+ * 'pending'.
+ *
+ * A scheduled post in 'processing' does not reserve its cawonce, so another
+ * action by the same user may have taken it meanwhile. The entry only counts
+ * as this post's when it carries this post's signature (a cancelled entry
+ * has its signature blanked, so it is matched on the signed text instead).
+ * When the cawonce is taken by another action, this post can no longer be
+ * sent and is marked 'failed'.
  */
 async function recoverStaleProcessing(now: Date) {
   const cutoff = new Date(now.getTime() - STALE_PROCESSING_MS)
@@ -309,25 +319,46 @@ async function recoverStaleProcessing(now: Date) {
     where: { status: 'processing', updatedAt: { lte: cutoff } },
   })
   for (const row of stale) {
-    const data = (row.signedAction as any)?.data
+    const signed = row.signedAction as any
+    const data = signed?.data
     const senderId = Number(data?.senderId ?? row.userId)
     const cawonce = row.cawonce ?? (data?.cawonce != null ? Number(data.cawonce) : null)
-    const queued = cawonce != null
-      ? await prisma.txQueue.findFirst({ where: { senderId, cawonce }, select: { id: true } })
-      : null
+    const entries = cawonce != null
+      ? await prisma.txQueue.findMany({
+          where: { senderId, cawonce },
+          select: { id: true, status: true, signedTx: true, payload: true },
+          orderBy: { id: 'asc' },
+        })
+      : []
+    const isOurs = (e: { signedTx: string; payload: any }) =>
+      (signed?.signature && e.signedTx === signed.signature) ||
+      (e.signedTx === '' && data?.text != null && e.payload?.data?.text === data.text)
+    const ours = entries.filter(isOurs)
+    const queued = ours.find(e => e.status !== 'failed' && e.status !== 'cancelled') ?? ours[ours.length - 1]
+
     // Guard on status + updatedAt so a tick that is still working on the row
     // (or an overlapping recovery) is never overwritten.
     const guard = { id: row.id, status: 'processing', updatedAt: row.updatedAt }
+
     if (queued && cawonce != null) {
       const caw = await prisma.caw.findUnique({
         where: { userId_cawonce: { userId: senderId, cawonce } },
         select: { id: true },
       })
+      const status = queued.status === 'failed' ? 'failed'
+        : queued.status === 'cancelled' ? 'cancelled'
+        : 'published'
       const r = await prisma.scheduledCaw.updateMany({
         where: guard,
-        data: { status: 'published', publishedId: caw?.id ?? null },
+        data: { status, publishedId: caw?.id ?? null },
       })
-      if (r.count > 0) logger.warn(`Scheduled post ${row.id} was left in processing after its TxQueue entry ${queued.id} was created; marked published`)
+      if (r.count > 0) logger.warn(`Scheduled post ${row.id} was left in processing after its TxQueue entry ${queued.id} (${queued.status}) was created; marked ${status}`)
+    } else if (entries.length > 0) {
+      const r = await prisma.scheduledCaw.updateMany({
+        where: guard,
+        data: { status: 'failed' },
+      })
+      if (r.count > 0) logger.warn(`Scheduled post ${row.id} was left in processing and its cawonce ${cawonce} is now used by another action (TxQueue ${entries[0].id}); marked failed`)
     } else {
       const r = await prisma.scheduledCaw.updateMany({
         where: guard,
@@ -506,3 +537,6 @@ export const scheduledPostProcessorService = {
     }
   }
 }
+
+// Exported for tests.
+export { recoverStaleProcessing, STALE_PROCESSING_MS }
