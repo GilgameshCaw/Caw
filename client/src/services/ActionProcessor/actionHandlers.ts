@@ -10,6 +10,7 @@ import { markOrphansInImageData } from '../../api/util/orphanedMedia'
 import type { PrismaTransactionClient } from './types'
 import { recomputePinnedCount } from '../../utils/pinnedCount'
 import { handleSponsorInviteAction, INVITE_ACTION_PREFIX } from '../SponsorService/handleSponsorInvite'
+import { isVoteTooLate, pollEndsAt } from './blockTime'
 
 /** Sentinel thrown by findCawId so callers (and the top-level
  *  handleRawAction error handler) can distinguish "indexer doesn't have
@@ -53,7 +54,8 @@ export async function handleCawAction(
   action: any,
   rawAction: any,
   authorId: number,
-  parentCawId?: number
+  parentCawId?: number,
+  blockTime?: Date,
 ): Promise<void> {
   // Extract image and video URLs from text if present.
   //
@@ -299,13 +301,14 @@ export async function handleCawAction(
           ? resolvePollImageUrl(parsedPoll.imageHost, h, 'webp', parsedPoll.imagePort, parsedPoll.imageScheme)
           : ''
       )
-      // Compute endsAt from the caw's on-chain creation time + the
-      // marker's duration. Same input on every mirror → same endsAt →
-      // late votes are rejected identically everywhere. Polls without
-      // a ::pd: sidecar leave endsAt null (legacy, never expires).
-      const endsAt = parsedPoll.durationSeconds != null
-        ? new Date(newCaw.createdAt.getTime() + parsedPoll.durationSeconds * 1000)
-        : null
+      // Compute endsAt from the block time of the post + the marker's
+      // duration. Same input on every mirror → same endsAt → late votes
+      // are rejected identically everywhere. (Caw.createdAt is when THIS
+      // node wrote the row — the optimistic submit time on the origin
+      // node, the indexing time elsewhere, the sync time on a node that
+      // catches up later — so it can't be used here.) Polls without a
+      // ::pd: sidecar leave endsAt null (legacy, never expires).
+      const endsAt = pollEndsAt(blockTime ?? newCaw.createdAt, parsedPoll.durationSeconds)
       await tx.poll.upsert({
         where: { cawId: newCaw.id },
         update: {
@@ -903,7 +906,8 @@ export async function handleOtherAction(
   action: any,
   rawAction: any,
   authorId: number,
-  parentCawId?: number
+  parentCawId?: number,
+  blockTime?: Date,
 ): Promise<void> {
   // Check if this is a hide action (hide own post or undo recaw)
   if (rawAction.text?.startsWith('hide:')) {
@@ -919,7 +923,7 @@ export async function handleOtherAction(
 
   // Check if this is a vote action (poll vote or unvote)
   if (rawAction.text?.startsWith('vote:')) {
-    await handleVoteAction(tx, action, rawAction, authorId)
+    await handleVoteAction(tx, action, rawAction, authorId, blockTime)
     return
   }
 
@@ -1364,6 +1368,7 @@ async function handleVoteAction(
   action: any,
   rawAction: any,
   voterId: number,
+  blockTime?: Date,
 ): Promise<void> {
   const parsed = parseVoteText(rawAction.text)
   if (!parsed) {
@@ -1403,12 +1408,15 @@ async function handleVoteAction(
   const poll = targetCaw.poll
 
   // Reject votes after the poll's endsAt. The duration was committed
-  // to the on-chain ::pd:<dur>:: sidecar at post time, so endsAt is
-  // mirror-consistent (computed from the caw's createdAt + duration).
+  // to the on-chain ::pd:<dur>:: sidecar at post time, and endsAt is
+  // computed from the post's block time, so it is mirror-consistent.
+  // The vote is judged by its own block time too — not by when this
+  // node happens to process it, which would drop on-time votes on a
+  // lagging node and accept late ones on a node syncing history.
   // Legacy polls with endsAt=null have no expiry and always accept
   // votes — preserves behavior for polls posted before the duration
   // sidecar existed.
-  if (poll.endsAt && Date.now() > poll.endsAt.getTime()) {
+  if (poll.endsAt && isVoteTooLate(poll.endsAt, blockTime ?? new Date())) {
     console.warn(
       `[handleVoteAction] Vote rejected: poll ${poll.id} ended at ${poll.endsAt.toISOString()} — voter=${voterId}`,
     )

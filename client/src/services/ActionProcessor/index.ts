@@ -11,6 +11,7 @@ import { StaleTokenError } from '../UserService'
 import { CawNotFoundError } from './actionHandlers'
 import { CAW_ACTIONS_ADDRESS } from '../../abi/addresses'
 import { span } from '../../utils/trace'
+import { resolveBlockTime } from './blockTime'
 import getActionType from '../../abi/getActionType'
 // Static imports — were previously dynamic (`await import('../StakeLedger')`)
 // inside hot-path try/catches. The dynamic form trips
@@ -351,13 +352,16 @@ async function handleRawEvent(raw: { id: number, chainId: number, data: any, blo
   if (topics[2]) {
     try { validatorId = Number(BigInt(String(topics[2]))) } catch {}
   }
+  // The block's own timestamp, not raw.createdAt (when this node stored the
+  // event). See blockTime.ts.
+  const blockTime = await resolveBlockTime(BigInt(raw.blockNumber), raw.createdAt)
   let actionIndex = 0
   for (const rawAction of list) {
     if (!filterAction(rawAction)) {
       actionIndex++
       continue
     }
-    await handleRawAction(raw, rawAction, validatorId, actionIndex);
+    await handleRawAction(raw, rawAction, validatorId, actionIndex, blockTime);
     actionIndex++
   }
 
@@ -394,7 +398,7 @@ async function runVerifyMultiplier(): Promise<void> {
 }
 
 
-async function handleRawAction(raw: { id: number, chainId: number, blockNumber: bigint, logIndex: number, transactionHash: string, createdAt: Date }, rawAction: RawAction, validatorId: number, actionIndex: number): Promise<void> {
+async function handleRawAction(raw: { id: number, chainId: number, blockNumber: bigint, logIndex: number, transactionHash: string, createdAt: Date }, rawAction: RawAction, validatorId: number, actionIndex: number, blockTime: Date = raw.createdAt): Promise<void> {
   const rawId = raw.id
   const chainId = raw.chainId
   await span('actionprocessor.handle', {
@@ -485,7 +489,7 @@ async function handleRawAction(raw: { id: number, chainId: number, blockNumber: 
         try {
           await prisma.$transaction(async (tx) => {
             const validAction = await ensureActionExists(tx, rawId, action)
-            await processDomainEffects(tx, validAction, rawAction, resolved)
+            await processDomainEffects(tx, validAction, rawAction, resolved, false, blockTime)
           }, { timeout: 30_000 })
           lastErr = null
           break
@@ -535,7 +539,7 @@ async function handleRawAction(raw: { id: number, chainId: number, blockNumber: 
           rawAction,
           validatorId,
           blockNumber: raw.blockNumber,
-          blockTimestamp: raw.createdAt,
+          blockTimestamp: blockTime,
           txHash: raw.transactionHash,
           logIndex: raw.logIndex,
           actionIndex,
