@@ -310,8 +310,9 @@ const STALE_PROCESSING_MS = 10 * 60_000
  * action by the same user may have taken it meanwhile. The entry only counts
  * as this post's when it carries this post's signature (a cancelled entry
  * has its signature blanked, so it is matched on the signed text instead).
- * When the cawonce is taken by another action, this post can no longer be
- * sent and is marked 'failed'.
+ * When a live entry of another action holds the cawonce, this post can no
+ * longer be sent and is marked 'failed'; another action's failed or
+ * cancelled entry does not hold it.
  */
 async function recoverStaleProcessing(now: Date) {
   const cutoff = new Date(now.getTime() - STALE_PROCESSING_MS)
@@ -353,13 +354,18 @@ async function recoverStaleProcessing(now: Date) {
         data: { status, publishedId: caw?.id ?? null },
       })
       if (r.count > 0) logger.warn(`Scheduled post ${row.id} was left in processing after its TxQueue entry ${queued.id} (${queued.status}) was created; marked ${status}`)
-    } else if (entries.length > 0) {
+    } else if (entries.some(e => e.status !== 'failed' && e.status !== 'cancelled')) {
+      // Another action holds this cawonce (the unique index ignores failed
+      // and cancelled rows, so only a live entry takes the number).
+      const taker = entries.find(e => e.status !== 'failed' && e.status !== 'cancelled')!
       const r = await prisma.scheduledCaw.updateMany({
         where: guard,
         data: { status: 'failed' },
       })
-      if (r.count > 0) logger.warn(`Scheduled post ${row.id} was left in processing and its cawonce ${cawonce} is now used by another action (TxQueue ${entries[0].id}); marked failed`)
+      if (r.count > 0) logger.warn(`Scheduled post ${row.id} was left in processing and its cawonce ${cawonce} is now used by another action (TxQueue ${taker.id}); marked failed`)
     } else {
+      // No entry, or only another action's failed / cancelled ones: the
+      // number is still free, so retry as a post that never got stuck would.
       const r = await prisma.scheduledCaw.updateMany({
         where: guard,
         data: { status: 'pending' },
