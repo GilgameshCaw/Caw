@@ -289,6 +289,92 @@ async function processScheduledPost(scheduledPost: any): Promise<boolean> {
   }
 }
 
+// A row claimed as 'processing' whose tick never finished (the process
+// stopped mid-post, or a DB error also kept the 'failed' fallback from
+// landing) is otherwise stuck for good: due-post selection reads only
+// 'pending', the Scheduled page has no tab for 'processing', and
+// DELETE /api/scheduled/:id refuses any row that is not 'pending'.
+// No single post takes anywhere near this long once claimed.
+const STALE_PROCESSING_MS = 10 * 60_000
+
+/**
+ * Return scheduled posts stuck in 'processing' to a state the worker and the
+ * user can act on. If the dead tick already created the TxQueue entry, the
+ * action was submitted, so finish the bookkeeping instead of queuing it a
+ * second time: 'published', or 'failed' / 'cancelled' when that entry has
+ * already failed or was cancelled (markTxQueueFailed only demotes a
+ * 'published' row, so it skipped this one). Otherwise put the row back to
+ * 'pending'.
+ *
+ * A scheduled post in 'processing' does not reserve its cawonce, so another
+ * action by the same user may have taken it meanwhile. The entry only counts
+ * as this post's when it carries this post's signature (a cancelled entry
+ * has its signature blanked, so it is matched on the signed text instead).
+ * When a live entry of another action holds the cawonce, this post can no
+ * longer be sent and is marked 'failed'; another action's failed or
+ * cancelled entry does not hold it.
+ */
+async function recoverStaleProcessing(now: Date) {
+  const cutoff = new Date(now.getTime() - STALE_PROCESSING_MS)
+  const stale = await prisma.scheduledCaw.findMany({
+    where: { status: 'processing', updatedAt: { lte: cutoff } },
+  })
+  for (const row of stale) {
+    const signed = row.signedAction as any
+    const data = signed?.data
+    const senderId = Number(data?.senderId ?? row.userId)
+    const cawonce = row.cawonce ?? (data?.cawonce != null ? Number(data.cawonce) : null)
+    const entries = cawonce != null
+      ? await prisma.txQueue.findMany({
+          where: { senderId, cawonce },
+          select: { id: true, status: true, signedTx: true, payload: true },
+          orderBy: { id: 'asc' },
+        })
+      : []
+    const isOurs = (e: { signedTx: string; payload: any }) =>
+      (signed?.signature && e.signedTx === signed.signature) ||
+      (e.signedTx === '' && data?.text != null && e.payload?.data?.text === data.text)
+    const ours = entries.filter(isOurs)
+    const queued = ours.find(e => e.status !== 'failed' && e.status !== 'cancelled') ?? ours[ours.length - 1]
+
+    // Guard on status + updatedAt so a tick that is still working on the row
+    // (or an overlapping recovery) is never overwritten.
+    const guard = { id: row.id, status: 'processing', updatedAt: row.updatedAt }
+
+    if (queued && cawonce != null) {
+      const caw = await prisma.caw.findUnique({
+        where: { userId_cawonce: { userId: senderId, cawonce } },
+        select: { id: true },
+      })
+      const status = queued.status === 'failed' ? 'failed'
+        : queued.status === 'cancelled' ? 'cancelled'
+        : 'published'
+      const r = await prisma.scheduledCaw.updateMany({
+        where: guard,
+        data: { status, publishedId: caw?.id ?? null },
+      })
+      if (r.count > 0) logger.warn(`Scheduled post ${row.id} was left in processing after its TxQueue entry ${queued.id} (${queued.status}) was created; marked ${status}`)
+    } else if (entries.some(e => e.status !== 'failed' && e.status !== 'cancelled')) {
+      // Another action holds this cawonce (the unique index ignores failed
+      // and cancelled rows, so only a live entry takes the number).
+      const taker = entries.find(e => e.status !== 'failed' && e.status !== 'cancelled')!
+      const r = await prisma.scheduledCaw.updateMany({
+        where: guard,
+        data: { status: 'failed' },
+      })
+      if (r.count > 0) logger.warn(`Scheduled post ${row.id} was left in processing and its cawonce ${cawonce} is now used by another action (TxQueue ${taker.id}); marked failed`)
+    } else {
+      // No entry, or only another action's failed / cancelled ones: the
+      // number is still free, so retry as a post that never got stuck would.
+      const r = await prisma.scheduledCaw.updateMany({
+        where: guard,
+        data: { status: 'pending' },
+      })
+      if (r.count > 0) logger.warn(`Scheduled post ${row.id} was left in processing without a TxQueue entry; returned to pending for retry`)
+    }
+  }
+}
+
 /**
  * Find and process all due scheduled posts
  */
@@ -297,6 +383,12 @@ async function processDueScheduledPosts() {
 
   try {
     const now = new Date()
+
+    try {
+      await recoverStaleProcessing(now)
+    } catch (err) {
+      logger.error('Failed to recover scheduled posts stuck in processing', err)
+    }
 
     // Find all pending scheduled posts where scheduledAt <= now.
     // Order by threadIndex secondarily so chunk 0 of a thread is processed
@@ -451,3 +543,6 @@ export const scheduledPostProcessorService = {
     }
   }
 }
+
+// Exported for tests.
+export { recoverStaleProcessing, STALE_PROCESSING_MS }
