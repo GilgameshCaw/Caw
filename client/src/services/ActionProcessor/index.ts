@@ -190,7 +190,8 @@ export const actionProcessorService: Service = {
         processChain = processChain.then(async () => {
           if (stopRequested) return
           const touched = await retryFailedEvents()
-          if (touched) scheduleVerify()
+          const touchedUnknown = await retryUnknownTargets()
+          if (touched || touchedUnknown) scheduleVerify()
         }).catch(err => {
           console.error('[ActionProcessor] Retry pass error:', err)
         })
@@ -209,7 +210,8 @@ export const actionProcessorService: Service = {
       stats: async () => {
         const failed = await loadFailedEvents()
         const n = Object.keys(failed).length
-        return `actions: ${await prisma.action.count()}${n > 0 ? `, failed-events awaiting retry: ${n}` : ''}`
+        const u = Object.keys(await loadUnknownTargets()).length
+        return `actions: ${await prisma.action.count()}${n > 0 ? `, failed-events awaiting retry: ${n}` : ''}${u > 0 ? `, events waiting for an unknown target: ${u}` : ''}`
       },
     }
   }
@@ -336,6 +338,133 @@ async function retryFailedEvents(): Promise<boolean> {
 
 
 
+// ---------------------------------------------------------------------------
+// Unknown-target retry registry.
+//
+// A LIKE / reply / tip whose target caw isn't indexed yet doesn't throw out
+// of handleRawEvent (the CawNotFoundError branch in handleRawAction only
+// warns), so the failed-event registry above never sees it, and nothing
+// re-feeds the event once the target arrives: the Like row and its
+// notification were lost for good.
+//
+// This separate, quiet registry re-feeds such an event with backoff.
+// Re-running handleRawEvent is safe (see the failed-event registry): the
+// Action row is found again, Tx2 runs because the domain row is still
+// missing, and Tx3 is skipped by recordAction's cursor, so nothing is
+// counted twice. A target this node will never have (it predates the
+// node, or belongs to another network) is given up on after
+// UNKNOWN_TARGET_MAX_AGE_MS with one warning, instead of retrying forever.
+// ---------------------------------------------------------------------------
+
+const UNKNOWN_TARGETS_KEY = 'action-processor:unknown-target-raw-events'
+const UNKNOWN_TARGET_BASE_MS = 5 * 60_000
+const UNKNOWN_TARGET_MAX_MS = 6 * 60 * 60_000
+const UNKNOWN_TARGET_MAX_AGE_MS = 7 * 24 * 60 * 60_000
+
+type UnknownTargetEntry = { attempts: number; nextRetryAt: number; firstSeenAt: number }
+type UnknownTargetRegistry = Record<string, UnknownTargetEntry>
+
+/** rawEvent ids whose processing hit CawNotFoundError in this process. */
+const unknownTargetHits = new Set<number>()
+
+async function loadUnknownTargets(): Promise<UnknownTargetRegistry> {
+  try {
+    const row = await prisma.chainData.findUnique({ where: { key: UNKNOWN_TARGETS_KEY } })
+    const v = row?.value
+    return v && typeof v === 'object' && !Array.isArray(v) ? (v as UnknownTargetRegistry) : {}
+  } catch (err: any) {
+    console.warn('[ActionProcessor] Could not load unknown-target registry:', err?.message ?? err)
+    return {}
+  }
+}
+
+async function saveUnknownTargets(reg: UnknownTargetRegistry): Promise<void> {
+  try {
+    await prisma.chainData.upsert({
+      where: { key: UNKNOWN_TARGETS_KEY },
+      update: { value: reg },
+      create: { key: UNKNOWN_TARGETS_KEY, value: reg },
+    })
+  } catch (err: any) {
+    console.warn('[ActionProcessor] Could not save unknown-target registry:', err?.message ?? err)
+  }
+}
+
+/** Queue (or re-queue with backoff) an event whose target caw is unknown. */
+async function noteUnknownTarget(rawEventId: number, now = Date.now()): Promise<void> {
+  const reg = await loadUnknownTargets()
+  const key = String(rawEventId)
+  const prev = reg[key]
+  const firstSeenAt = prev?.firstSeenAt ?? now
+  if (now - firstSeenAt >= UNKNOWN_TARGET_MAX_AGE_MS) {
+    delete reg[key]
+    console.warn(`[ActionProcessor] Giving up on event ${rawEventId}: its target caw is still unknown after ${Math.round((now - firstSeenAt) / 86_400_000)} days (the caw likely predates this node)`)
+    await saveUnknownTargets(reg)
+    return
+  }
+  const attempts = (prev?.attempts ?? 0) + 1
+  const delay = Math.min(UNKNOWN_TARGET_BASE_MS * 2 ** (attempts - 1), UNKNOWN_TARGET_MAX_MS)
+  reg[key] = { attempts, nextRetryAt: now + delay, firstSeenAt }
+  await saveUnknownTargets(reg)
+}
+
+/**
+ * One retry pass over the unknown-target registry. `process` re-feeds the
+ * event (handleRawEvent in production); an event whose target is still
+ * unknown re-queues itself through noteUnknownTarget. Returns true when at
+ * least one event was re-fed.
+ */
+async function retryUnknownTargets(
+  process: (raw: any) => Promise<void> = raw => handleRawEvent(raw, /* skipVerify */ true),
+  now = Date.now(),
+): Promise<boolean> {
+  const reg = await loadUnknownTargets()
+  const due = Object.keys(reg).filter(id => reg[id].nextRetryAt <= now)
+  let touched = false
+  for (const id of due) {
+    const rawEventId = Number(id)
+    const before = reg[id].attempts
+    const raw = await prisma.rawEvent.findUnique({ where: { id: rawEventId } })
+    let stillUnknown = false
+    if (raw) {
+      try {
+        await process(raw)
+        touched = true
+        // A still-unknown target re-queued itself through noteUnknownTarget
+        // inside process(), which raised its attempt count.
+        const after = (await loadUnknownTargets())[id]
+        stillUnknown = !!after && after.attempts > before
+      } catch (err: any) {
+        // A real failure belongs to the failed-event registry, which
+        // retries it on its own schedule; stop tracking it here.
+        console.warn(`[ActionProcessor] Unknown-target retry of event ${rawEventId} failed; handing it to the failed-event registry: ${err?.message ?? err}`)
+        await noteFailedEvent(rawEventId, err)
+      }
+    }
+    if (!stillUnknown) {
+      // Resolved (the target arrived and the domain row landed), gone, or
+      // handed over: drop it.
+      const latest = await loadUnknownTargets()
+      if (latest[id]) {
+        delete latest[id]
+        await saveUnknownTargets(latest)
+      }
+    }
+  }
+  return touched
+}
+
+/** For tests. */
+export const _unknownTargetsForTests = {
+  key: UNKNOWN_TARGETS_KEY,
+  hits: unknownTargetHits,
+  note: noteUnknownTarget,
+  retry: retryUnknownTargets,
+  load: loadUnknownTargets,
+  MAX_AGE_MS: UNKNOWN_TARGET_MAX_AGE_MS,
+  BASE_MS: UNKNOWN_TARGET_BASE_MS,
+}
+
 /**
  * handleRawEvent
  * @description process one rawEvent into actions and domain rows
@@ -359,6 +488,14 @@ async function handleRawEvent(raw: { id: number, chainId: number, data: any, blo
     }
     await handleRawAction(raw, rawAction, validatorId, actionIndex);
     actionIndex++
+  }
+
+  // An action of this event targeted a caw we don't have yet. Its Action
+  // row and its ledger effect are in; only the Like/Reply/Tip row (and its
+  // notification) is missing. Queue the event so it is re-fed once the caw
+  // may have arrived (see the unknown-target registry below).
+  if (unknownTargetHits.delete(raw.id)) {
+    await noteUnknownTarget(raw.id)
   }
 
   // After all actions in this ActionsProcessed event are applied, ask
@@ -524,6 +661,9 @@ async function handleRawAction(raw: { id: number, chainId: number, blockNumber: 
         // rawId can't double-count: recordAction skips anything at or before
         // its (lastBlock, lastLogIndex) cursor before touching any state.
         console.warn(`[ActionProcessor] Domain processing skipped for unknown caw (user=${err.userId} cawonce=${err.cawonce}, type=${getActionType(Number(rawAction.actionType))})`)
+        // Remember it, so handleRawEvent queues the event for a quiet retry
+        // once the whole event is done (see the unknown-target registry).
+        unknownTargetHits.add(rawId)
       } else {
         console.error('[ActionProcessor] Domain processing failed (Action row persisted):', err)
       }
