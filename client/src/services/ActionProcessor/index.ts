@@ -12,6 +12,7 @@ import { CawNotFoundError } from './actionHandlers'
 import { CAW_ACTIONS_ADDRESS } from '../../abi/addresses'
 import { span } from '../../utils/trace'
 import getActionType from '../../abi/getActionType'
+import { decompressActionText } from '../../utils/decompressActionText'
 // Static imports — were previously dynamic (`await import('../StakeLedger')`)
 // inside hot-path try/catches. The dynamic form trips
 // ERR_UNSUPPORTED_DIR_IMPORT under Node 22 + tsx/cjs because Node's runtime
@@ -361,11 +362,13 @@ const UNKNOWN_TARGET_BASE_MS = 5 * 60_000
 const UNKNOWN_TARGET_MAX_MS = 6 * 60 * 60_000
 const UNKNOWN_TARGET_MAX_AGE_MS = 7 * 24 * 60 * 60_000
 
-type UnknownTargetEntry = { attempts: number; nextRetryAt: number; firstSeenAt: number }
+// actions: the indexes (within the event) of the actions that missed their
+// target. Only those are re-fed; the rest of the event already landed.
+type UnknownTargetEntry = { attempts: number; nextRetryAt: number; firstSeenAt: number; actions?: number[] }
 type UnknownTargetRegistry = Record<string, UnknownTargetEntry>
 
-/** rawEvent ids whose processing hit CawNotFoundError in this process. */
-const unknownTargetHits = new Set<number>()
+/** rawEvent id → indexes of its actions that hit CawNotFoundError. */
+const unknownTargetHits = new Map<number, Set<number>>()
 
 async function loadUnknownTargets(): Promise<UnknownTargetRegistry> {
   try {
@@ -391,7 +394,7 @@ async function saveUnknownTargets(reg: UnknownTargetRegistry): Promise<void> {
 }
 
 /** Queue (or re-queue with backoff) an event whose target caw is unknown. */
-async function noteUnknownTarget(rawEventId: number, now = Date.now()): Promise<void> {
+async function noteUnknownTarget(rawEventId: number, actions?: number[], now = Date.now()): Promise<void> {
   const reg = await loadUnknownTargets()
   const key = String(rawEventId)
   const prev = reg[key]
@@ -404,7 +407,7 @@ async function noteUnknownTarget(rawEventId: number, now = Date.now()): Promise<
   }
   const attempts = (prev?.attempts ?? 0) + 1
   const delay = Math.min(UNKNOWN_TARGET_BASE_MS * 2 ** (attempts - 1), UNKNOWN_TARGET_MAX_MS)
-  reg[key] = { attempts, nextRetryAt: now + delay, firstSeenAt }
+  reg[key] = { attempts, nextRetryAt: now + delay, firstSeenAt, ...(actions ? { actions } : {}) }
   await saveUnknownTargets(reg)
 }
 
@@ -415,7 +418,7 @@ async function noteUnknownTarget(rawEventId: number, now = Date.now()): Promise<
  * least one event was re-fed.
  */
 async function retryUnknownTargets(
-  process: (raw: any) => Promise<void> = raw => handleRawEvent(raw, /* skipVerify */ true),
+  process: (raw: any, onlyActions?: number[]) => Promise<void> = (raw, onlyActions) => handleRawEvent(raw, /* skipVerify */ true, onlyActions),
   now = Date.now(),
 ): Promise<boolean> {
   const reg = await loadUnknownTargets()
@@ -426,9 +429,18 @@ async function retryUnknownTargets(
     const before = reg[id].attempts
     const raw = await prisma.rawEvent.findUnique({ where: { id: rawEventId } })
     let stillUnknown = false
-    if (raw) {
+    // Re-feed only the actions that missed, and not one the sender has
+    // since overridden (a later unlike / like / undo of the same target):
+    // running it now, after them, would undo what the user did last.
+    const list: any[] = raw ? (Array.isArray(raw.data) ? raw.data : [raw.data]) : []
+    const wanted = reg[id].actions ?? list.map((_, i) => i)
+    const actions: number[] = []
+    for (const i of wanted) {
+      if (list[i] && !(await isSupersededAction(list[i]))) actions.push(i)
+    }
+    if (raw && actions.length > 0) {
       try {
-        await process(raw)
+        await process(raw, actions)
         touched = true
         // A still-unknown target re-queued itself through noteUnknownTarget
         // inside process(), which raised its attempt count.
@@ -454,8 +466,41 @@ async function retryUnknownTargets(
   return touched
 }
 
+/**
+ * True when the sender has a newer confirmed action on the same target that
+ * this one must not run after:
+ *   - LIKE / UNLIKE: a newer LIKE or UNLIKE of the same caw;
+ *   - RECAW: a newer hide:recaw: of the same caw (undo repost).
+ */
+async function isSupersededAction(rawAction: any): Promise<boolean> {
+  const type = getActionType(Number(rawAction?.actionType))
+  const senderId = Number(rawAction?.senderId)
+  const cawonce = Number(rawAction?.cawonce)
+  const rid = Number(rawAction?.receiverId)
+  const rc = Number(rawAction?.receiverCawonce)
+  if (![senderId, cawonce, rid, rc].every(Number.isFinite)) return false
+  const sameTarget = (d: any) => Number(d?.receiverId) === rid && Number(d?.receiverCawonce) === rc
+  if (type === 'LIKE' || type === 'UNLIKE') {
+    const newer = await prisma.action.findMany({
+      where: { senderId, cawonce: { gt: cawonce }, actionType: { in: ['LIKE', 'UNLIKE'] } },
+      select: { data: true },
+    })
+    return newer.some(a => sameTarget(a.data))
+  }
+  if (type === 'RECAW') {
+    const undo = `hide:recaw:${rid}:${rc}`
+    const newer = await prisma.action.findMany({
+      where: { senderId, cawonce: { gt: cawonce }, actionType: 'OTHER' },
+      select: { data: true },
+    })
+    return newer.some(a => decompressActionText((a.data as any)?.text) === undo)
+  }
+  return false
+}
+
 /** For tests. */
 export const _unknownTargetsForTests = {
+  superseded: isSupersededAction,
   key: UNKNOWN_TARGETS_KEY,
   hits: unknownTargetHits,
   note: noteUnknownTarget,
@@ -469,7 +514,7 @@ export const _unknownTargetsForTests = {
  * handleRawEvent
  * @description process one rawEvent into actions and domain rows
  */
-async function handleRawEvent(raw: { id: number, chainId: number, data: any, blockNumber: bigint, logIndex: number, transactionHash: string, topics: any, createdAt: Date }, skipVerify = false) {
+async function handleRawEvent(raw: { id: number, chainId: number, data: any, blockNumber: bigint, logIndex: number, transactionHash: string, topics: any, createdAt: Date }, skipVerify = false, onlyActions?: number[]) {
   const list = Array.isArray(raw.data) ? raw.data : [raw.data];
   // ActionsProcessed event signature: (uint32 indexed networkId, uint32
   // indexed validatorId, uint16 actionCount, bytes32 batchHash). We only
@@ -482,7 +527,7 @@ async function handleRawEvent(raw: { id: number, chainId: number, data: any, blo
   }
   let actionIndex = 0
   for (const rawAction of list) {
-    if (!filterAction(rawAction)) {
+    if (!filterAction(rawAction) || (onlyActions && !onlyActions.includes(actionIndex))) {
       actionIndex++
       continue
     }
@@ -494,8 +539,10 @@ async function handleRawEvent(raw: { id: number, chainId: number, data: any, blo
   // row and its ledger effect are in; only the Like/Reply/Tip row (and its
   // notification) is missing. Queue the event so it is re-fed once the caw
   // may have arrived (see the unknown-target registry below).
-  if (unknownTargetHits.delete(raw.id)) {
-    await noteUnknownTarget(raw.id)
+  const missed = unknownTargetHits.get(raw.id)
+  if (missed) {
+    unknownTargetHits.delete(raw.id)
+    await noteUnknownTarget(raw.id, [...missed].sort((a, b) => a - b))
   }
 
   // After all actions in this ActionsProcessed event are applied, ask
@@ -663,7 +710,9 @@ async function handleRawAction(raw: { id: number, chainId: number, blockNumber: 
         console.warn(`[ActionProcessor] Domain processing skipped for unknown caw (user=${err.userId} cawonce=${err.cawonce}, type=${getActionType(Number(rawAction.actionType))})`)
         // Remember it, so handleRawEvent queues the event for a quiet retry
         // once the whole event is done (see the unknown-target registry).
-        unknownTargetHits.add(rawId)
+        let missed = unknownTargetHits.get(rawId)
+        if (!missed) unknownTargetHits.set(rawId, (missed = new Set<number>()))
+        missed.add(actionIndex)
       } else {
         console.error('[ActionProcessor] Domain processing failed (Action row persisted):', err)
       }
