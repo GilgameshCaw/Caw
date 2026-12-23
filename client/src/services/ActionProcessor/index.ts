@@ -493,7 +493,13 @@ async function isSupersededAction(rawAction: any): Promise<boolean> {
       where: { senderId, cawonce: { gt: cawonce }, actionType: 'OTHER' },
       select: { data: true },
     })
-    return newer.some(a => decompressActionText((a.data as any)?.text) === undo)
+    // Action.data.text is already plain: RawEventsGatherer decompresses it
+    // before the Action row is written. Accept the compressed form as well,
+    // in case a row was ever stored from a signed payload.
+    return newer.some(a => {
+      const t = (a.data as any)?.text
+      return t === undo || decompressActionText(t) === undo
+    })
   }
   return false
 }
