@@ -32,6 +32,10 @@ const defaultReader: BlockTimeReader = async (blockNumber) => {
   return block ? Number(block.timestamp) : null
 }
 
+/** Longer than ethers v6's 250 ms reuse window for identical requests. */
+const RETRY_DELAY_MS = 400
+let _retryDelayMs = RETRY_DELAY_MS
+
 /**
  * The timestamp of L2 block `blockNumber`. Falls back to `fallback` (and
  * warns) when the block can't be read after one retry.
@@ -42,6 +46,10 @@ export async function resolveBlockTime(blockNumber: bigint, fallback: Date): Pro
   if (hit) return hit
   const read = _reader ?? defaultReader
   for (let attempt = 0; attempt < 2; attempt++) {
+    // ethers v6 hands back the cached result (failed ones too) of an
+    // identical request for 250 ms, so an immediate retry would not reach
+    // the RPC at all. Wait past that window first.
+    if (attempt > 0 && _retryDelayMs > 0) await new Promise(r => setTimeout(r, _retryDelayMs))
     try {
       const sec = await read(blockNumber)
       if (sec !== null && Number.isFinite(sec) && sec > 0) {
@@ -71,7 +79,8 @@ export function isVoteTooLate(endsAt: Date | null | undefined, votedAt: Date): b
 }
 
 /** For tests. */
-export function _setBlockTimeReaderForTests(reader: BlockTimeReader | null): void {
+export function _setBlockTimeReaderForTests(reader: BlockTimeReader | null, retryDelayMs = 0): void {
   _reader = reader
+  _retryDelayMs = reader ? retryDelayMs : RETRY_DELAY_MS
   cache.clear()
 }
