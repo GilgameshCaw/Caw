@@ -1,5 +1,6 @@
 import React from 'react'
 import { TAG_CHAR_CLASS, HASHTAG_SIGIL_CLASS, MENTION_SIGIL_CLASS } from '~/../../../tools/hashtagRegex'
+import { isOverlongTag } from './tagLength'
 
 // Match http(s) URLs. Same shape as PostForm.tsx URL_REGEX so DM and post
 // detection agree on what counts as a URL. Excludes quote/bracket chars
@@ -84,7 +85,7 @@ export function linkifyText(text: string, linkClassName?: string): React.ReactNo
       )
     }
 
-    if (IS_FULL_TAG.test(part)) {
+    if (IS_FULL_TAG.test(part) && !isOverlongTag(part)) {
       // Hashtag or cashtag — both route to /hashtags/{stripped}. Strip
       // any sigil (ascii or fullwidth) for the slug.
       const tag = part.replace(new RegExp(`^${HASHTAG_SIGIL_CLASS}`, 'u'), '')
