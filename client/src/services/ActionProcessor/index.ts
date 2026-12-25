@@ -470,7 +470,8 @@ async function retryUnknownTargets(
  * True when the sender has a newer confirmed action on the same target that
  * this one must not run after:
  *   - LIKE / UNLIKE: a newer LIKE or UNLIKE of the same caw;
- *   - RECAW: a newer hide:recaw: of the same caw (undo repost).
+ *   - RECAW: a newer hide:recaw: of the same caw (undo repost), or a newer
+ *     hide:caw: of this action's own cawonce (a deleted quote).
  */
 async function isSupersededAction(rawAction: any): Promise<boolean> {
   const type = getActionType(Number(rawAction?.actionType))
@@ -488,7 +489,7 @@ async function isSupersededAction(rawAction: any): Promise<boolean> {
     return newer.some(a => sameTarget(a.data))
   }
   if (type === 'RECAW') {
-    const undo = `hide:recaw:${rid}:${rc}`
+    const undos = [`hide:recaw:${rid}:${rc}`, `hide:caw:${cawonce}`]
     const newer = await prisma.action.findMany({
       where: { senderId, cawonce: { gt: cawonce }, actionType: 'OTHER' },
       select: { data: true },
@@ -498,7 +499,7 @@ async function isSupersededAction(rawAction: any): Promise<boolean> {
     // in case a row was ever stored from a signed payload.
     return newer.some(a => {
       const t = (a.data as any)?.text
-      return t === undo || decompressActionText(t) === undo
+      return undos.includes(t) || undos.includes(decompressActionText(t))
     })
   }
   return false
