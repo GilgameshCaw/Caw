@@ -26,6 +26,7 @@ const SIZES_SINGLE = '(min-width: 640px) 624px, 100vw'
 const SIZES_GRID_CELL = '(min-width: 640px) 312px, 50vw'
 import { isCanonicalUploadUrl } from '~/utils/uploadUrl'
 import { TAG_CHAR_CLASS, HASHTAG_SIGIL_CLASS, MENTION_SIGIL_CLASS } from '~/../../../tools/hashtagRegex'
+import { isOverlongTag } from '../utils/tagLength'
 
 // Caches. Keyed by `${host}|${code}` so cross-node short URLs with the
 // same code (e.g. coincidentally identical codes on two mirroring nodes)
@@ -494,7 +495,7 @@ const ContentWithHashtags: React.FC<Props> = ({ content, className = '', postId,
       }
 
       // Check if this is a hashtag or cashtag
-      if (isFullTag.test(part)) {
+      if (isFullTag.test(part) && !isOverlongTag(part)) {
         return (
           <Tooltip key={`${keyPrefix}-${index}`} text={t('content_hashtags.view_posts_with', { tag: part })} className="inline">
             <button
