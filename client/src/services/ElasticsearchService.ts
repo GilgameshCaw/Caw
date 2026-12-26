@@ -1,6 +1,7 @@
 import { Client } from '@elastic/elasticsearch'
 import { prisma } from '../prismaClient'
-import { extractHashtagBodies, MENTION_REGEX, isValidTagBody } from '../tools/hashtagRegex'
+import { extractHashtagBodies } from '../tools/hashtagRegex'
+import { extractSearchMentions } from '../tools/searchMentions'
 
 // Page sizes for syncAllData()'s cursor-paginated PostgreSQL -> Elasticsearch
 // backfill. Kept small enough that one page's worth of Prisma rows (plus
@@ -339,7 +340,7 @@ class ElasticsearchService {
     try {
       // Extract hashtags and mentions
       const hashtags = this.extractHashtags(caw.content || '')
-      const mentions = this.extractMentions(caw.content || '')
+      const mentions = extractSearchMentions(caw.content || '')
 
       const document: CawDocument = {
         id: caw.id,
@@ -812,20 +813,6 @@ class ElasticsearchService {
    */
   private extractHashtags(text: string): string[] {
     return extractHashtagBodies(text)
-  }
-
-  /**
-   * Extract mentions from text. Same Unicode-aware char class as hashtags;
-   * pure-numeric mentions (which can't exist anyway since usernames must
-   * contain a letter) are also rejected for consistency.
-   */
-  private extractMentions(text: string): string[] {
-    const out: string[] = []
-    for (const m of text.matchAll(MENTION_REGEX)) {
-      const body = m[1].toLowerCase()
-      if (isValidTagBody(body)) out.push(body)
-    }
-    return out
   }
 
   /**
