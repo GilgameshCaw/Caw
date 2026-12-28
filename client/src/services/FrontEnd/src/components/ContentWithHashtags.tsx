@@ -24,6 +24,7 @@ import { feedImageLargeUrl, feedImageSrcset } from '~/utils/imageVariants'
 // without ever underserving.
 const SIZES_SINGLE = '(min-width: 640px) 624px, 100vw'
 const SIZES_GRID_CELL = '(min-width: 640px) 312px, 50vw'
+import { isEmailMention } from '../utils/emailMention'
 import { isCanonicalUploadUrl } from '~/utils/uploadUrl'
 import { TAG_CHAR_CLASS, HASHTAG_SIGIL_CLASS, MENTION_SIGIL_CLASS } from '~/../../../tools/hashtagRegex'
 
@@ -432,7 +433,11 @@ const ContentWithHashtags: React.FC<Props> = ({ content, className = '', postId,
 
     const parts = text.split(specialRegex)
 
+    let offset = 0
     return parts.map((part, index) => {
+      const start = offset
+      offset += part.length
+
       // Check if this is a short URL
       const shortUrlMatch = part.match(/^((?:https?:\/\/[^\s\/]+)?\/s\/([a-zA-Z0-9]+(?:\.[a-zA-Z0-9]+)?))$/)
       if (shortUrlMatch) {
@@ -477,6 +482,8 @@ const ContentWithHashtags: React.FC<Props> = ({ content, className = '', postId,
 
       // Check if this is an @mention
       if (isFullMention.test(part)) {
+        if (isEmailMention(text, start)) return part
+
         return (
           <Tooltip key={`${keyPrefix}-${index}`} text={t('content_hashtags.view_profile', { name: part })} className="inline">
             <button

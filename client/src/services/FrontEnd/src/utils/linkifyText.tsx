@@ -1,4 +1,5 @@
 import React from 'react'
+import { isEmailMention } from './emailMention'
 import { TAG_CHAR_CLASS, HASHTAG_SIGIL_CLASS, MENTION_SIGIL_CLASS } from '~/../../../tools/hashtagRegex'
 
 // Match http(s) URLs. Same shape as PostForm.tsx URL_REGEX so DM and post
@@ -42,7 +43,11 @@ export function linkifyText(text: string, linkClassName?: string): React.ReactNo
   const tagCls = 'text-blue-400 hover:underline cursor-pointer'
 
   const parts = text.split(SPLIT_REGEX)
+  let offset = 0
   return parts.map((part, idx) => {
+    const start = offset
+    offset += part.length
+
     if (!part) return null
     const key = `lnk-${idx}`
 
@@ -62,6 +67,8 @@ export function linkifyText(text: string, linkClassName?: string): React.ReactNo
     }
 
     if (IS_FULL_MENTION.test(part)) {
+      if (isEmailMention(text, start)) return part
+
       // Strip the @ / ＠ sigil for the URL slug; render the raw token so
       // ＠fancy renders ＠fancy but links to /users/fancy.
       const username = part.replace(new RegExp(`^${MENTION_SIGIL_CLASS}`, 'u'), '')
