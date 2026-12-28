@@ -203,10 +203,16 @@ export class NotificationService {
    */
   static extractMentions(content: string): string[] {
     const mentionRegex = /@(\w+)/g
+    // Look for a common ASCII local-part ending before @ and a dotted ASCII domain after it.
+    // Keep standalone @alice.com and Japanese text such as ありがとう@aliceさん.
+    const emailDomain = /^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}(?![a-z0-9_-])/i
     const mentions: string[] = []
     let match
 
     while ((match = mentionRegex.exec(content)) !== null) {
+      // Exclude email matches before deduplication and the notification cap.
+      if (/[a-z0-9][_%+-]*$/i.test(content.slice(0, match.index)) &&
+          emailDomain.test(content.slice(match.index + 1))) continue
       mentions.push(match[1])
     }
 
