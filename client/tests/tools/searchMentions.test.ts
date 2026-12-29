@@ -27,6 +27,32 @@ describe('extractSearchMentions', () => {
     ['#https://example.org/@bob', ['bob']],
     ['@a https://example.org/@a @a', ['a', 'a']],
     ['@a '.repeat(20), Array(20).fill('a')],
+    // Email addresses and compatibility with existing mention rules.
+    ['support@example.com', []],
+    ['info@my-site.jp', []],
+    ['a.b+tag@sub.example.co.jp', []],
+    ['USER@EXAMPLE.COM.', []],
+    ['mailto:help@example.org', []],
+    ['連絡先はinfo@my-site.jpです', []],
+    ['😀 support@example.com ＠bob', ['bob']],
+    ['@example support@example.com @example', ['example', 'example']],
+    ['support@example.com\n@alice', ['alice']],
+    ['a@b.co c@d.net', []],
+    ['https://example.org/@bob support@example.com @alice', ['alice']],
+    ['@alice.com', ['alice']],
+    ['hello@alice', ['alice']],
+    ['user＠example.com', ['example']],
+    ['a@localhost', ['localhost']],
+    ['café@example.com', ['example']],
+    ['user.@example.com', ['example']],
+    ['@猫 ＠東京 @123', ['猫', '東京']],
+    // Additional examples from the review of #759.
+    ['see https://x.com/@a. @b', ['b']],
+    ['(https://x.com/@a) @b', ['b']],
+    ['https://x.com/@a\n@b', ['b']],
+    ['#https://x.com/@a @b', ['a', 'b']],
+    ['HTTPS://X.COM/@a @b', ['a', 'b']],
+    ['email bob@alice.com @c', ['c']],
   ]
   for (const [input, expected] of cases) {
     it(JSON.stringify(input), () => {
