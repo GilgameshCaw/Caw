@@ -1,0 +1,116 @@
+// Offline CAW #570 fixture: import a bounded sender-scoped bitmap snapshot.
+// Reference: CawActions.sol blob d85f0a3b8d374899c6e293bada5548a2b9e4e6fe,
+// lines 829, 1297-1300, 1954-1982. A missing word is UNKNOWN, not zero.
+// The independent pin is synthetic; no RPC, state proof, block finality,
+// live nonce reservation, atomic chain acceptance or production protocol.
+import assert from 'node:assert/strict';
+import {test} from 'node:test';
+import {createHash} from 'node:crypto';
+import {mkdtempSync,readFileSync,rmSync} from 'node:fs';
+import {tmpdir} from 'node:os';
+import {join} from 'node:path';
+import {hasKeccak,postCommitment} from './humbabacaw-pq-wire.mjs';
+import {Lab,pq,makeKeys,spki,signBytes,wireSignature,makeCheckpoint} from '../humbabacaw-pq-batch.mjs';
+import {initializeReceiver,inspectReceiver,acceptStream} from '../humbabacaw-pq-sqlite-receiver.mjs';
+import {initializeCallerPin,readReceiptWithCallerPin} from '../humbabacaw-pq-caller-pin.mjs';
+
+const max=0xffffffff, uint32=n=>Number.isInteger(n)&&n>=0&&n<=max;
+const exact=(v,keys)=>v!==null&&typeof v==='object'&&!Array.isArray(v)&&
+  Object.keys(v).length===keys.length&&keys.every(k=>Object.hasOwn(v,k));
+const hash=bytes=>createHash('sha256').update(bytes).digest('hex');
+const hex64=s=>typeof s==='string'&&/^[0-9a-f]{64}$/.test(s);
+const scope=Object.freeze({chainId:84532,contract:'0x0000000000000000000000000000000000000123',senderId:101,networkId:3});
+const block={number:5000,hash:'0x'+'ab'.repeat(32)}; // explicitly synthetic
+const wordHex=n=>n.toString(16).padStart(64,'0');
+const snapshot={version:1,...scope,block,words:[{index:0,bits:wordHex(1n<<42n)},{index:1,bits:wordHex(0n)}]};
+const encode=v=>Buffer.from(JSON.stringify(v));
+const pinFor=bytes=>hash(Buffer.concat([Buffer.from('caw-bitmap-fixture-v1\0'),bytes]));
+function importSnapshot(bytes,expected,independentPin){
+  if(!Buffer.isBuffer(bytes)||bytes.length<1||bytes.length>8192||!hex64(independentPin)||pinFor(bytes)!==independentPin)
+    throw Error('snapshot bytes or pin');
+  const v=JSON.parse(bytes.toString('utf8'));
+  if(!exact(v,['version','chainId','contract','senderId','networkId','block','words'])||v.version!==1||
+     v.chainId!==expected.chainId||v.contract!==expected.contract||v.senderId!==expected.senderId||v.networkId!==expected.networkId||
+     !exact(v.block,['number','hash'])||!Number.isSafeInteger(v.block.number)||v.block.number<0||
+     v.block.number!==expected.block.number||v.block.hash!==expected.block.hash||
+     typeof v.block.hash!=='string'||!/^0x[0-9a-f]{64}$/.test(v.block.hash)||
+     !Array.isArray(v.words)||v.words.length<1||v.words.length>64)throw Error('snapshot context or bounds');
+  // Enforce canonical bytes, field order, no duplicates/aliases/whitespace.
+  const words=new Map();let last=-1;
+  for(const w of v.words){
+    if(!exact(w,['index','bits'])||!Number.isInteger(w.index)||w.index<=last||w.index>0xffffff||!hex64(w.bits))
+      throw Error('snapshot word');
+    words.set(w.index,BigInt('0x'+w.bits));last=w.index;
+  }
+  const canonical=encode({version:1,chainId:v.chainId,contract:v.contract,senderId:v.senderId,networkId:v.networkId,
+    block:{number:v.block.number,hash:v.block.hash},words:v.words.map(w=>({index:w.index,bits:w.bits}))});
+  if(!canonical.equals(bytes))throw Error('noncanonical snapshot');
+  return Object.freeze({pin:independentPin,used(n){
+    if(!uint32(n))throw Error('outside uint32');const index=Math.floor(n/256);
+    if(!words.has(index))throw Error('unknown bitmap word');
+    return (words.get(index)&(1n<<BigInt(n&255)))!==0n;
+  }});
+}
+const expected={...scope,block};
+const open=(v=snapshot)=>{const bytes=encode(v);return importSnapshot(bytes,expected,pinFor(bytes));};
+const action=cawonce=>({actionType:0,senderId:101,receiverId:0,receiverCawonce:0,networkId:3,cawonce,
+  recipients:[],amounts:[],text:Buffer.from('bdd5f39c115c','hex')});
+function project(s,seq,actions){
+  if(!Number.isSafeInteger(seq)||seq<0||!Array.isArray(actions)||actions.length<1||actions.length>16||
+     !Number.isSafeInteger(seq+actions.length))throw Error('invalid sequence');
+  return actions.map((a,i)=>{
+    if(!exact(a,['actionType','senderId','receiverId','receiverCawonce','networkId','cawonce','recipients','amounts','text'])||
+      a.actionType!==0||a.senderId!==scope.senderId||a.networkId!==scope.networkId||a.receiverId!==0||a.receiverCawonce!==0||
+      !uint32(a.cawonce)||!Array.isArray(a.recipients)||a.recipients.length||!Array.isArray(a.amounts)||a.amounts.length||
+      !Buffer.isBuffer(a.text)||a.text.length<1||a.text.length>420)throw Error('outside fixture POST subset');
+    if(i&&a.cawonce!==actions[0].cawonce+i)throw Error('noncontiguous cawonce');
+    if(s.used(a.cawonce))throw Error('used cawonce');return {nonce:seq+i,text:postCommitment(scope,a)};
+  });
+}
+const opts={skip:!hasKeccak&&'requires OpenSSL keccak-256 support'};
+test('explicit zero-word coverage is required, including across a word boundary',opts,()=>{
+  const s=open();assert.equal(s.used(42),true);assert.equal(s.used(255),false);assert.equal(s.used(256),false);
+  assert.throws(()=>s.used(512),/unknown/);assert.throws(()=>s.used(max+1),/uint32/);
+  assert.equal(project(s,10,[action(255),action(256)]).length,2);
+  assert.throws(()=>project(open({...snapshot,words:snapshot.words.slice(0,1)}),10,[action(255),action(256)]),/unknown/);
+  assert.throws(()=>project(s,10,[action(42)]),/used/);
+});
+test('reject wrong pinned bytes, sender, chain, contract, network and block even with valid new digest',()=>{
+  const bytes=encode(snapshot),pin=pinFor(bytes);
+  assert.throws(()=>importSnapshot(encode({...snapshot,words:[{index:0,bits:wordHex(0n)}]}),expected,pin),/pin/);
+  for(const change of [{senderId:102},{chainId:1},{contract:'0x'+'00'.repeat(20)},{networkId:4},
+    {block:{...block,number:5001}},{block:{...block,hash:'0x'+'cd'.repeat(32)}}])
+    assert.throws(()=>open({...snapshot,...change}),/context/);
+});
+test('canonical bounded bitmap rejects malformed, duplicate, out-of-range and reordered words',()=>{
+  for(const words of [[],[snapshot.words[0],snapshot.words[0]],[...snapshot.words].reverse(),
+    [{index:-1,bits:wordHex(0n)}],[{index:0x1000000,bits:wordHex(0n)}],[{index:0,bits:'0'}],
+    Array.from({length:65},(_,index)=>({index,bits:wordHex(0n)})),[{index:0,bits:wordHex(0n),extra:true}]])
+    assert.throws(()=>open({...snapshot,words}));
+  const altered=Buffer.from(encode(snapshot).toString().replace('"version":1','"version":1,"version":1'));
+  assert.throws(()=>importSnapshot(altered,expected,pinFor(altered)),/noncanonical/);
+  const last=open({...snapshot,words:[{index:0xffffff,bits:wordHex(1n<<255n)}]});
+  assert.equal(last.used(max),true);assert.equal(last.used(max-1),false);
+});
+test('bind synthetic snapshot pin to lab authorization and exact receipt, not a live nonce claim',opts,async t=>{
+  const dir=mkdtempSync(join(tmpdir(),'caw-bitmap-pin-'));t.after(()=>rmSync(dir,{recursive:true,force:true}));
+  const receiver=join(dir,'receiver.sqlite'),caller=join(dir,'caller.sqlite');
+  const s=open(),keys=makeKeys(pq),now=1800000000000,expires=now+60000;
+  const domain='offline-caw-bitmap:'+s.pin,genesis={domain,account:'101',initialKey:spki(keys.publicKey)};
+  const lab=new Lab(domain,'101',keys.publicKey),history={genesis,records:[]};
+  const checkpoint=makeCheckpoint(history);initializeReceiver(receiver,history,checkpoint);initializeCallerPin(caller,checkpoint);
+  const entries=project(s,0,[action(255),action(256)]);
+  const other=open({...snapshot,words:[{index:0,bits:wordHex(1n<<41n)},snapshot.words[1]]});
+  const alternate=new Lab('offline-caw-bitmap:'+other.pin,'101',keys.publicKey);
+  assert.deepEqual(project(other,0,[action(255),action(256)]),entries);
+  const wrong=encode({entries,expires,signature:wireSignature(signBytes(keys.privateKey,alternate.batchBytes(entries,expires)))});
+  const good=encode({entries,expires,signature:wireSignature(signBytes(keys.privateKey,lab.batchBytes(entries,expires)))});
+  const old=readFileSync(receiver);await assert.rejects(acceptStream(receiver,checkpoint,[wrong],now),/signature/);
+  assert.deepEqual(readFileSync(receiver),old);await acceptStream(receiver,checkpoint,[good],now);
+  const accepted=inspectReceiver(receiver,checkpoint);assert.equal(accepted.state.nonce,2);
+  assert.deepEqual(accepted.state.posts,entries.map(e=>e.text));
+  assert.equal(await readReceiptWithCallerPin(receiver,caller,[wrong]),null);
+  const receipt=await readReceiptWithCallerPin(receiver,caller,[good]);assert.deepEqual(receipt.callerPin,accepted.checkpoint);
+  assert.deepEqual(await readReceiptWithCallerPin(receiver,caller,[good]),receipt);
+  assert.equal(s.used(255),false);assert.equal(s.used(256),false); // immutable observation only
+});
