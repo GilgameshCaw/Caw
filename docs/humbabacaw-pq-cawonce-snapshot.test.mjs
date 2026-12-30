@@ -165,3 +165,66 @@ test('same height, stale block, reused block hash and changed sender cannot adva
   }
   assert.throws(()=>advance({...later,senderId:102},{...nextContext,senderId:102}),/changed scope/);
 });
+
+// Conjunction of an exact local receipt and two caller-pinned observations.
+// A changed bit is evidence of usage only, never evidence of who used it or
+// that the local receipt caused a chain transition.
+import {readAcceptedStream} from '../humbabacaw-pq-sqlite-receiver.mjs';
+async function corroborateUsage(receiver,priorPin,trustedReceipt,oldBytes,oldContext,oldPin,
+  newBytes,newContext,newPin,seq,actions,body){
+  const old=importSnapshot(oldBytes,oldContext,oldPin);
+  const next=advanceSnapshot(oldBytes,oldContext,oldPin,newBytes,newContext,newPin);
+  if(!exact(trustedReceipt,['checkpoint','priorObservation'])||trustedReceipt.priorObservation!==old.pin)
+    throw Error('receipt observation binding');
+  const receiptPin=trustedReceipt.checkpoint;
+  const entries=project(old,seq,actions);
+  if(!Buffer.isBuffer(body)||body.length>16384)throw Error('receipt body bounds');
+  const request=JSON.parse(body.toString('utf8'));
+  if(!exact(request,['entries','expires','signature'])||JSON.stringify(request.entries)!==JSON.stringify(entries))
+    throw Error('receipt action mismatch');
+  const receipt=await readAcceptedStream(receiver,priorPin,[body]);
+  if(!receipt||receipt.checkpoint.count!==receiptPin.count||receipt.checkpoint.digest!==receiptPin.digest)
+    throw Error('exact local receipt unavailable');
+  for(const a of actions)if(!next.used(a.cawonce))throw Error('usage not observed');
+  return Object.freeze({receiptCheckpoint:receipt.checkpoint,priorObservation:old.pin,
+    laterObservation:next.pin,cawonces:Object.freeze(actions.map(a=>a.cawonce)),
+    attribution:'unproven',finality:'unproven'});
+}
+async function receiptFixture(t){
+  const dir=mkdtempSync(join(tmpdir(),'caw-observation-receipt-'));
+  t.after(()=>rmSync(dir,{recursive:true,force:true}));
+  const receiver=join(dir,'receiver.sqlite'),old=open(),keys=makeKeys(pq),now=1800000000000,expires=now+60000;
+  const domain='offline-caw-bitmap:'+old.pin,genesis={domain,account:'101',initialKey:spki(keys.publicKey)};
+  const lab=new Lab(domain,'101',keys.publicKey),priorPin=makeCheckpoint({genesis,records:[]});
+  initializeReceiver(receiver,{genesis,records:[]},priorPin);
+  const actions=[action(255),action(256)],entries=project(old,0,actions);
+  const body=encode({entries,expires,signature:wireSignature(signBytes(keys.privateKey,lab.batchBytes(entries,expires)))});
+  const accepted=await acceptStream(receiver,priorPin,[body],now);
+  const args=[receiver,priorPin,{checkpoint:accepted.checkpoint,priorObservation:old.pin},encode(snapshot),expected,old.pin,
+    encode(later),nextContext,pinFor(encode(later)),0,actions,body];
+  return {receiver,args,accepted,body,actions,priorPin};
+}
+test('exact local receipt and later used bits remain separate, independently pinned evidence',opts,async t=>{
+  const f=await receiptFixture(t),before=readFileSync(f.receiver);
+  const result=await corroborateUsage(...f.args);
+  assert.deepEqual(result,{receiptCheckpoint:f.accepted.checkpoint,priorObservation:open().pin,
+    laterObservation:advance().pin,cawonces:[255,256],attribution:'unproven',finality:'unproven'});
+  assert.deepEqual(await corroborateUsage(...f.args),result);
+  assert.deepEqual(readFileSync(f.receiver),before);
+});
+test('receipt alone, partial usage, changed action and wrong receipt pin cannot corroborate usage',opts,async t=>{
+  const f=await receiptFixture(t),before=readFileSync(f.receiver);
+  const attempt=(i,v)=>{const args=f.args.slice();args[i]=v;return corroborateUsage(...args);};
+  const partial={...later,words:[later.words[0],{index:1,bits:wordHex(0n)},later.words[2]]};
+  const args=f.args.slice();args[6]=encode(partial);args[8]=pinFor(args[6]);
+  await assert.rejects(corroborateUsage(...args),/usage not observed/);
+  await assert.rejects(attempt(8,pinFor(encode(snapshot))),/pin/);
+  await assert.rejects(attempt(2,{...f.args[2],checkpoint:f.priorPin}),/receipt unavailable/);
+  const other={...snapshot,words:[{index:0,bits:wordHex(0n)},snapshot.words[1]]};
+  const swapped=f.args.slice();swapped[3]=encode(other);swapped[5]=pinFor(swapped[3]);
+  await assert.rejects(corroborateUsage(...swapped),/observation binding/);
+  await assert.rejects(attempt(10,[action(254),action(255)]),/action mismatch/);
+  const wrong=JSON.parse(f.body.toString());wrong.signature=wrong.signature.slice(0,-1)+'!';
+  await assert.rejects(attempt(11,encode(wrong)),/receipt unavailable/);
+  assert.deepEqual(readFileSync(f.receiver),before);
+});
