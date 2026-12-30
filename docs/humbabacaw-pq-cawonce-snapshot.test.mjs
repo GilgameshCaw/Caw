@@ -228,3 +228,69 @@ test('receipt alone, partial usage, changed action and wrong receipt pin cannot 
   await assert.rejects(attempt(11,encode(wrong)),/receipt unavailable/);
   assert.deepEqual(readFileSync(f.receiver),before);
 });
+
+// Persisted evidence is a bounded canonical description, not a signed proof.
+// Replay against independently retained inputs and live read-only local receipt.
+import {writeFileSync} from 'node:fs';
+import {spawnSync} from 'node:child_process';
+import {fileURLToPath} from 'node:url';
+const evidencePin=bytes=>hash(Buffer.concat([Buffer.from('caw-usage-evidence-v1\0'),bytes]));
+async function encodeEvidence(args){
+  const result=await corroborateUsage(...args);
+  const [,priorPin,, ,oldContext,, ,newContext,,sequence,,body]=args;
+  const context=c=>({chainId:c.chainId,contract:c.contract,senderId:c.senderId,networkId:c.networkId,
+    block:{number:c.block.number,hash:c.block.hash}});
+  const checkpoint=c=>({count:c.count,digest:c.digest});
+  return encode({version:1,priorContext:context(oldContext),laterContext:context(newContext),
+    priorCheckpoint:checkpoint(priorPin),receiptCheckpoint:checkpoint(result.receiptCheckpoint),
+    priorObservation:result.priorObservation,laterObservation:result.laterObservation,
+    sequence,requestDigest:hash(body),cawonces:[...result.cawonces],
+    attribution:'unproven',finality:'unproven'});
+}
+async function replayEvidence(bytes,independentPin,args){
+  if(!Buffer.isBuffer(bytes)||bytes.length<1||bytes.length>4096||!hex64(independentPin)||
+    evidencePin(bytes)!==independentPin)throw Error('evidence bytes or pin');
+  const expectedBytes=await encodeEvidence(args);
+  if(!expectedBytes.equals(bytes))throw Error('evidence differs from verified inputs');
+  return Object.freeze({pin:independentPin,evidence:JSON.parse(bytes.toString('utf8'))});
+}
+const evidenceChild=process.argv[2]==='--replay-caw-evidence-fixture';
+if(evidenceChild){
+  // This subprocess fixture accepts only a bounded synthetic input envelope.
+  const input=readFileSync(0);if(input.length>65536)throw Error('fixture input bounds');
+  const {path,pin,args}=JSON.parse(input.toString('utf8'));
+  for(const i of [3,6,11])args[i]=Buffer.from(args[i],'base64url');
+  args[10]=args[10].map(a=>({...a,text:Buffer.from(a.text,'hex')}));
+  console.log('CAW_EVIDENCE '+JSON.stringify(await replayEvidence(readFileSync(path),pin,args)));
+}
+test('persisted evidence replays in a fresh Node process without changing receiver or evidence',
+  {...opts,skip:evidenceChild||opts.skip},async t=>{
+  const f=await receiptFixture(t),bytes=await encodeEvidence(f.args),pin=evidencePin(bytes);
+  const path=join(f.receiver,'..','evidence.json');writeFileSync(path,bytes,{flag:'wx'});
+  const before=readFileSync(f.receiver),args=f.args.slice();
+  for(const i of [3,6,11])args[i]=args[i].toString('base64url');
+  args[10]=args[10].map(a=>({...a,text:a.text.toString('hex')}));
+  const child=spawnSync(process.execPath,[fileURLToPath(import.meta.url),'--replay-caw-evidence-fixture'],
+    {input:JSON.stringify({path,pin,args}),encoding:'utf8',timeout:30000,maxBuffer:1<<20});
+  assert.equal(child.status,0,child.stderr);
+  const line=child.stdout.split('\n').find(s=>s.startsWith('CAW_EVIDENCE '));assert.ok(line);
+  assert.deepEqual(JSON.parse(line.slice(13)),await replayEvidence(bytes,pin,f.args));
+  assert.deepEqual(readFileSync(path),bytes);assert.deepEqual(readFileSync(f.receiver),before);
+});
+test('evidence replay rejects stale pins, fabricated claims and noncanonical encodings even if repinned',opts,async t=>{
+  const f=await receiptFixture(t),bytes=await encodeEvidence(f.args),pin=evidencePin(bytes),v=JSON.parse(bytes);
+  const before=readFileSync(f.receiver);
+  for(const change of [{finality:'proved'},{attribution:'proved'},{sequence:1},
+    {priorCheckpoint:v.receiptCheckpoint},{laterObservation:v.priorObservation},{cawonces:[255]},
+    {requestDigest:'0'.repeat(64)},{laterContext:{...v.laterContext,senderId:102}}]){
+    const altered=encode({...v,...change});
+    await assert.rejects(replayEvidence(altered,pin,f.args),/pin/);
+    await assert.rejects(replayEvidence(altered,evidencePin(altered),f.args),/differs/);
+  }
+  const extra=Buffer.from(bytes.toString().replace('{','{"version":1,'));
+  await assert.rejects(replayEvidence(extra,evidencePin(extra),f.args),/differs/);
+  await assert.rejects(replayEvidence(Buffer.alloc(4097),evidencePin(Buffer.alloc(4097)),f.args),/bounds|bytes/);
+  const wrong=f.args.slice();wrong[2]={...wrong[2],checkpoint:f.priorPin};
+  await assert.rejects(replayEvidence(bytes,pin,wrong),/receipt unavailable/);
+  assert.deepEqual(readFileSync(f.receiver),before);
+});
