@@ -114,3 +114,54 @@ test('bind synthetic snapshot pin to lab authorization and exact receipt, not a 
   assert.deepEqual(await readReceiptWithCallerPin(receiver,caller,[good]),receipt);
   assert.equal(s.used(255),false);assert.equal(s.used(256),false); // immutable observation only
 });
+
+// Two independently pinned synthetic observations, not a proof of ancestry.
+// Never infer freshness from a larger height alone; caller supplies both pins.
+function advanceSnapshot(oldBytes,oldContext,oldPin,newBytes,newContext,newPin){
+  const old=importSnapshot(oldBytes,oldContext,oldPin);
+  const next=importSnapshot(newBytes,newContext,newPin);
+  for(const field of ['chainId','contract','senderId','networkId'])
+    if(oldContext[field]!==newContext[field])throw Error('changed scope');
+  if(newContext.block.number<=oldContext.block.number||newContext.block.hash===oldContext.block.hash)
+    throw Error('non-increasing observation');
+  // Old covered words must remain covered; a previously set bit cannot clear.
+  const prior=JSON.parse(oldBytes.toString('utf8')).words;
+  for(const word of prior){
+    for(let bit=0;bit<256;bit++){
+      const n=word.index*256+bit;
+      const nextUsed=next.used(n); // unknown is an error, even for an old zero
+      if(old.used(n)&&!nextUsed)throw Error('cleared observed bit');
+    }
+  }
+  return next;
+}
+const nextBlock={number:5001,hash:'0x'+'cd'.repeat(32)};
+const nextContext={...scope,block:nextBlock};
+const later={...snapshot,block:nextBlock,words:[
+  {index:0,bits:wordHex((1n<<42n)|(1n<<255n))},
+  {index:1,bits:wordHex(1n)},
+  {index:2,bits:wordHex(0n)}
+]};
+const advance=(v=later,context=nextContext,pin=pinFor(encode(v)))=>
+  advanceSnapshot(encode(snapshot),expected,pinFor(encode(snapshot)),encode(v),context,pin);
+test('later independent observation preserves used bits and expands explicit coverage',opts,()=>{
+  const old=open(),next=advance();
+  assert.equal(old.used(255),false);assert.equal(next.used(255),true);
+  assert.equal(next.used(42),true);assert.equal(next.used(256),true);
+  assert.equal(next.used(512),false);assert.throws(()=>next.used(768),/unknown/);
+  assert.throws(()=>project(next,10,[action(255),action(256)]),/used/);
+  assert.equal(project(next,10,[action(512)]).length,1);
+});
+test('later observation cannot clear prior bits, drop coverage or substitute its bytes',()=>{
+  assert.throws(()=>advance({...later,words:[{index:0,bits:wordHex(0n)},...later.words.slice(1)]}),/cleared/);
+  assert.throws(()=>advance({...later,words:later.words.slice(0,1)}),/unknown/);
+  assert.throws(()=>advance({...later,words:later.words.slice(1)}),/unknown/);
+  assert.throws(()=>advance({...later,words:later.words.slice(0,2)},nextContext,pinFor(encode(later))),/pin/);
+});
+test('same height, stale block, reused block hash and changed sender cannot advance',()=>{
+  for(const b of [block,{...block,hash:nextBlock.hash},{number:4999,hash:nextBlock.hash},
+    {...nextBlock,hash:block.hash}]){
+    assert.throws(()=>advance({...later,block:b},{...scope,block:b}),/non-increasing/);
+  }
+  assert.throws(()=>advance({...later,senderId:102},{...nextContext,senderId:102}),/changed scope/);
+});
