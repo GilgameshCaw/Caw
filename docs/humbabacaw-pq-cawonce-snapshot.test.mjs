@@ -174,9 +174,12 @@ async function corroborateUsage(receiver,priorPin,trustedReceipt,oldBytes,oldCon
   newBytes,newContext,newPin,seq,actions,body){
   const old=importSnapshot(oldBytes,oldContext,oldPin);
   const next=advanceSnapshot(oldBytes,oldContext,oldPin,newBytes,newContext,newPin);
-  if(!exact(trustedReceipt,['checkpoint','priorObservation'])||trustedReceipt.priorObservation!==old.pin)
+  if(!exact(trustedReceipt,['checkpoint','verifiedHeadCheckpoint','priorObservation'])||trustedReceipt.priorObservation!==old.pin)
     throw Error('receipt observation binding');
-  const receiptPin=trustedReceipt.checkpoint;
+  const receiptPin=trustedReceipt.checkpoint,headPin=trustedReceipt.verifiedHeadCheckpoint;
+  const validCheckpoint=v=>exact(v,['count','digest'])&&Number.isSafeInteger(v.count)&&v.count>=0&&hex64(v.digest);
+  if(!validCheckpoint(receiptPin)||!validCheckpoint(headPin)||headPin.count<receiptPin.count)
+    throw Error('invalid independently retained checkpoints');
   const entries=project(old,seq,actions);
   if(!Buffer.isBuffer(body)||body.length>16384)throw Error('receipt body bounds');
   const request=JSON.parse(body.toString('utf8'));
@@ -185,12 +188,14 @@ async function corroborateUsage(receiver,priorPin,trustedReceipt,oldBytes,oldCon
   const receipt=await readAcceptedStream(receiver,priorPin,[body]);
   if(!receipt||receipt.checkpoint.count!==receiptPin.count||receipt.checkpoint.digest!==receiptPin.digest)
     throw Error('exact local receipt unavailable');
+  if(receipt.verifiedHeadCheckpoint.count!==headPin.count||receipt.verifiedHeadCheckpoint.digest!==headPin.digest)
+    throw Error('exact verified head unavailable');
   for(const a of actions)if(!next.used(a.cawonce))throw Error('usage not observed');
-  return Object.freeze({receiptCheckpoint:receipt.checkpoint,priorObservation:old.pin,
+  return Object.freeze({receiptCheckpoint:receipt.checkpoint,verifiedHeadCheckpoint:receipt.verifiedHeadCheckpoint,priorObservation:old.pin,
     laterObservation:next.pin,cawonces:Object.freeze(actions.map(a=>a.cawonce)),
     attribution:'unproven',finality:'unproven'});
 }
-async function receiptFixture(t){
+async function receiptFixture(t,extend=false){
   const dir=mkdtempSync(join(tmpdir(),'caw-observation-receipt-'));
   t.after(()=>rmSync(dir,{recursive:true,force:true}));
   const receiver=join(dir,'receiver.sqlite'),old=open(),keys=makeKeys(pq),now=1800000000000,expires=now+60000;
@@ -198,16 +203,25 @@ async function receiptFixture(t){
   const lab=new Lab(domain,'101',keys.publicKey),priorPin=makeCheckpoint({genesis,records:[]});
   initializeReceiver(receiver,{genesis,records:[]},priorPin);
   const actions=[action(255),action(256)],entries=project(old,0,actions);
-  const body=encode({entries,expires,signature:wireSignature(signBytes(keys.privateKey,lab.batchBytes(entries,expires)))});
+  const signature=signBytes(keys.privateKey,lab.batchBytes(entries,expires));
+  const body=encode({entries,expires,signature:wireSignature(signature)});
   const accepted=await acceptStream(receiver,priorPin,[body],now);
-  const args=[receiver,priorPin,{checkpoint:accepted.checkpoint,priorObservation:old.pin},encode(snapshot),expected,old.pin,
+  const previousBytes=readFileSync(receiver);
+  let head=accepted.checkpoint;
+  if(extend){
+    lab.postBatch({entries,expires,signature},now);
+    const entries2=[{nonce:2,text:'synthetic next'},{nonce:3,text:'synthetic followup'}];
+    const body2=encode({entries:entries2,expires,signature:wireSignature(signBytes(keys.privateKey,lab.batchBytes(entries2,expires)))});
+    head=(await acceptStream(receiver,accepted.checkpoint,[body2],now+1)).checkpoint;
+  }
+  const args=[receiver,priorPin,{checkpoint:accepted.checkpoint,verifiedHeadCheckpoint:head,priorObservation:old.pin},encode(snapshot),expected,old.pin,
     encode(later),nextContext,pinFor(encode(later)),0,actions,body];
-  return {receiver,args,accepted,body,actions,priorPin};
+  return {receiver,args,accepted,body,actions,priorPin,head,previousBytes};
 }
 test('exact local receipt and later used bits remain separate, independently pinned evidence',opts,async t=>{
   const f=await receiptFixture(t),before=readFileSync(f.receiver);
   const result=await corroborateUsage(...f.args);
-  assert.deepEqual(result,{receiptCheckpoint:f.accepted.checkpoint,priorObservation:open().pin,
+  assert.deepEqual(result,{receiptCheckpoint:f.accepted.checkpoint,verifiedHeadCheckpoint:f.head,priorObservation:open().pin,
     laterObservation:advance().pin,cawonces:[255,256],attribution:'unproven',finality:'unproven'});
   assert.deepEqual(await corroborateUsage(...f.args),result);
   assert.deepEqual(readFileSync(f.receiver),before);
@@ -231,18 +245,19 @@ test('receipt alone, partial usage, changed action and wrong receipt pin cannot 
 
 // Persisted evidence is a bounded canonical description, not a signed proof.
 // Replay against independently retained inputs and live read-only local receipt.
-import {writeFileSync} from 'node:fs';
+import {writeFileSync,openSync,closeSync,fstatSync,readSync,constants,symlinkSync} from 'node:fs';
 import {spawnSync} from 'node:child_process';
 import {fileURLToPath} from 'node:url';
-const evidencePin=bytes=>hash(Buffer.concat([Buffer.from('caw-usage-evidence-v1\0'),bytes]));
+const evidencePin=bytes=>hash(Buffer.concat([Buffer.from('caw-usage-evidence-v2\0'),bytes]));
 async function encodeEvidence(args){
   const result=await corroborateUsage(...args);
   const [,priorPin,, ,oldContext,, ,newContext,,sequence,,body]=args;
   const context=c=>({chainId:c.chainId,contract:c.contract,senderId:c.senderId,networkId:c.networkId,
     block:{number:c.block.number,hash:c.block.hash}});
   const checkpoint=c=>({count:c.count,digest:c.digest});
-  return encode({version:1,priorContext:context(oldContext),laterContext:context(newContext),
+  return encode({version:2,priorContext:context(oldContext),laterContext:context(newContext),
     priorCheckpoint:checkpoint(priorPin),receiptCheckpoint:checkpoint(result.receiptCheckpoint),
+    verifiedHeadCheckpoint:checkpoint(result.verifiedHeadCheckpoint),
     priorObservation:result.priorObservation,laterObservation:result.laterObservation,
     sequence,requestDigest:hash(body),cawonces:[...result.cawonces],
     attribution:'unproven',finality:'unproven'});
@@ -254,25 +269,44 @@ async function replayEvidence(bytes,independentPin,args){
   if(!expectedBytes.equals(bytes))throw Error('evidence differs from verified inputs');
   return Object.freeze({pin:independentPin,evidence:JSON.parse(bytes.toString('utf8'))});
 }
+// Read at most cap+1 bytes, including regular files that grow after fstat.
+function readBoundedFd(fd,cap){
+  const target=Buffer.alloc(cap+1);let used=0;
+  while(used<target.length){
+    const n=readSync(fd,target,used,target.length-used,null);
+    if(n===0)break;
+    used+=n;
+  }
+  if(used===0||used>cap)throw Error('fixture input bounds');
+  return target.subarray(0,used);
+}
+function readBoundedEvidenceFile(path){
+  const fd=openSync(path,constants.O_RDONLY|constants.O_NOFOLLOW|constants.O_NONBLOCK);
+  try{
+    const stat=fstatSync(fd);
+    if(!stat.isFile()||stat.size<1||stat.size>4096)throw Error('evidence file bounds or type');
+    return readBoundedFd(fd,4096);
+  }finally{closeSync(fd);}
+}
 const evidenceChild=process.argv[2]==='--replay-caw-evidence-fixture';
 if(evidenceChild){
   // This subprocess fixture accepts only a bounded synthetic input envelope.
-  const input=readFileSync(0);if(input.length>65536)throw Error('fixture input bounds');
+  const input=readBoundedFd(0,65536);
   const {path,pin,args}=JSON.parse(input.toString('utf8'));
   for(const i of [3,6,11])args[i]=Buffer.from(args[i],'base64url');
   args[10]=args[10].map(a=>({...a,text:Buffer.from(a.text,'hex')}));
-  console.log('CAW_EVIDENCE '+JSON.stringify(await replayEvidence(readFileSync(path),pin,args)));
+  console.log('CAW_EVIDENCE '+JSON.stringify(await replayEvidence(readBoundedEvidenceFile(path),pin,args)));
 }
 test('persisted evidence replays in a fresh Node process without changing receiver or evidence',
   {...opts,skip:evidenceChild||opts.skip},async t=>{
-  const f=await receiptFixture(t),bytes=await encodeEvidence(f.args),pin=evidencePin(bytes);
+  const f=await receiptFixture(t,true),bytes=await encodeEvidence(f.args),pin=evidencePin(bytes);
   const path=join(f.receiver,'..','evidence.json');writeFileSync(path,bytes,{flag:'wx'});
   const before=readFileSync(f.receiver),args=f.args.slice();
   for(const i of [3,6,11])args[i]=args[i].toString('base64url');
   args[10]=args[10].map(a=>({...a,text:a.text.toString('hex')}));
   const child=spawnSync(process.execPath,[fileURLToPath(import.meta.url),'--replay-caw-evidence-fixture'],
     {input:JSON.stringify({path,pin,args}),encoding:'utf8',timeout:30000,maxBuffer:1<<20});
-  assert.equal(child.status,0,child.stderr);
+  assert.equal(child.status,0,child.stderr+child.stdout);
   const line=child.stdout.split('\n').find(s=>s.startsWith('CAW_EVIDENCE '));assert.ok(line);
   assert.deepEqual(JSON.parse(line.slice(13)),await replayEvidence(bytes,pin,f.args));
   assert.deepEqual(readFileSync(path),bytes);assert.deepEqual(readFileSync(f.receiver),before);
@@ -282,15 +316,50 @@ test('evidence replay rejects stale pins, fabricated claims and noncanonical enc
   const before=readFileSync(f.receiver);
   for(const change of [{finality:'proved'},{attribution:'proved'},{sequence:1},
     {priorCheckpoint:v.receiptCheckpoint},{laterObservation:v.priorObservation},{cawonces:[255]},
-    {requestDigest:'0'.repeat(64)},{laterContext:{...v.laterContext,senderId:102}}]){
+    {verifiedHeadCheckpoint:v.priorCheckpoint},{requestDigest:'0'.repeat(64)},{laterContext:{...v.laterContext,senderId:102}}]){
     const altered=encode({...v,...change});
     await assert.rejects(replayEvidence(altered,pin,f.args),/pin/);
     await assert.rejects(replayEvidence(altered,evidencePin(altered),f.args),/differs/);
   }
-  const extra=Buffer.from(bytes.toString().replace('{','{"version":1,'));
+  const extra=Buffer.from(bytes.toString().replace('{','{"version":2,'));
   await assert.rejects(replayEvidence(extra,evidencePin(extra),f.args),/differs/);
   await assert.rejects(replayEvidence(Buffer.alloc(4097),evidencePin(Buffer.alloc(4097)),f.args),/bounds|bytes/);
   const wrong=f.args.slice();wrong[2]={...wrong[2],checkpoint:f.priorPin};
   await assert.rejects(replayEvidence(bytes,pin,wrong),/receipt unavailable/);
   assert.deepEqual(readFileSync(f.receiver),before);
+});
+
+test('historical receipt cannot replace the separately retained exact verified head',opts,async t=>{
+  const f=await receiptFixture(t,true),before=readFileSync(f.receiver);
+  assert.notDeepEqual(f.head,f.accepted.checkpoint);
+  const result=await corroborateUsage(...f.args);
+  assert.deepEqual(result.receiptCheckpoint,f.accepted.checkpoint);
+  assert.deepEqual(result.verifiedHeadCheckpoint,f.head);
+  const bytes=await encodeEvidence(f.args),pin=evidencePin(bytes);
+  const altered=encode({...JSON.parse(bytes),verifiedHeadCheckpoint:f.accepted.checkpoint});
+  await assert.rejects(replayEvidence(altered,evidencePin(altered),f.args),/differs/);
+  const wrong=f.args.slice();wrong[2]={...wrong[2],verifiedHeadCheckpoint:f.accepted.checkpoint};
+  await assert.rejects(replayEvidence(bytes,pin,wrong),/exact verified head/);
+  const rollback=join(f.receiver,'..','rollback.sqlite');writeFileSync(rollback,f.previousBytes);
+  const rolled=f.args.slice();rolled[0]=rollback;
+  await assert.rejects(replayEvidence(bytes,pin,rolled),/exact verified head/);
+  assert.deepEqual(readFileSync(f.receiver),before);
+  assert.deepEqual(readFileSync(rollback),f.previousBytes);
+});
+test('bounded evidence reader refuses oversized inputs and symlinks without consuming their contents',opts,t=>{
+  const dir=mkdtempSync(join(tmpdir(),'caw-evidence-bounds-'));
+  t.after(()=>rmSync(dir,{recursive:true,force:true}));
+  const exactPath=join(dir,'exact'),large=join(dir,'large'),link=join(dir,'link');
+  writeFileSync(exactPath,Buffer.alloc(4096,65));writeFileSync(large,Buffer.alloc(4097,65));
+  symlinkSync(exactPath,link);
+  assert.equal(readBoundedEvidenceFile(exactPath).length,4096);
+  assert.throws(()=>readBoundedEvidenceFile(large),/bounds/);
+  assert.throws(()=>readBoundedEvidenceFile(dir),/type/);
+  assert.throws(()=>readBoundedEvidenceFile(link));
+  const fd=openSync(large,constants.O_RDONLY);
+  try{assert.throws(()=>readBoundedFd(fd,4096),/bounds/);}finally{closeSync(fd);}
+  assert.equal(readFileSync(large).length,4097);
+  const child=spawnSync(process.execPath,[fileURLToPath(import.meta.url),'--replay-caw-evidence-fixture'],
+    {input:Buffer.alloc(65537,65),encoding:'utf8',timeout:30000,maxBuffer:1<<20});
+  assert.notEqual(child.status,0);assert.match(child.stderr+child.stdout,/fixture input bounds/);
 });
