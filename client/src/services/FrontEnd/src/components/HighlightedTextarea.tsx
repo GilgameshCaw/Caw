@@ -1,6 +1,7 @@
 import React, { useRef, useEffect, useState } from 'react'
 import { useTheme } from '~/hooks/useTheme'
 import { TAG_CHAR_CLASS, HASHTAG_SIGIL_CLASS, MENTION_SIGIL_CLASS } from '~/../../../tools/hashtagRegex'
+import { isEmailMention } from '../utils/emailMention'
 
 interface HighlightedTextareaProps {
   value: string
@@ -262,7 +263,7 @@ const HighlightedTextarea: React.FC<HighlightedTextareaProps> = ({
   // Apply mention/hashtag/URL highlighting to a single text slice. Used both
   // for the whole `value` (no chunk boundaries) and for each between-boundary
   // segment when threading is active.
-  const highlightSlice = (text: string, keyPrefix: string): React.ReactNode => {
+  const highlightSlice = (text: string, keyPrefix: string, sliceStart = 0): React.ReactNode => {
     if (!text) return null
 
     // Match @mentions, #hashtags, $cashtags, and URLs. Hashtags/cashtags must
@@ -278,8 +279,11 @@ const HighlightedTextarea: React.FC<HighlightedTextareaProps> = ({
       const isMentionOrTag = new RegExp(`^(${mentionAlt}|${tagAlt})$`, 'u')
       const isUrl = /^https?:\/\//
 
+      let offset = sliceStart
       return parts.map((part, index) => {
-        if (isMentionOrTag.test(part) || isUrl.test(part)) {
+        const start = offset
+        offset += part.length
+        if ((isMentionOrTag.test(part) || isUrl.test(part)) && !isEmailMention(value, start)) {
           return (
             <span key={`${keyPrefix}-${index}`} className={isDark ? 'text-yellow-400' : 'text-amber-800'}>
               {part}
@@ -321,7 +325,7 @@ const HighlightedTextarea: React.FC<HighlightedTextareaProps> = ({
     for (let i = 0; i < breaks.length; i++) {
       const at = breaks[i]
       segments.push(
-        <React.Fragment key={`seg-${i}`}>{highlightSlice(text.slice(prev, at), `s${i}`)}</React.Fragment>
+        <React.Fragment key={`seg-${i}`}>{highlightSlice(text.slice(prev, at), `s${i}`, prev)}</React.Fragment>
       )
       // Zero-width inline marker. We use `inline` (not block) so the
       // line flow is unaffected; the line itself is drawn by an absolute
@@ -337,7 +341,7 @@ const HighlightedTextarea: React.FC<HighlightedTextareaProps> = ({
       prev = at
     }
     segments.push(
-      <React.Fragment key={`seg-${breaks.length}`}>{highlightSlice(text.slice(prev), `s${breaks.length}`)}</React.Fragment>
+      <React.Fragment key={`seg-${breaks.length}`}>{highlightSlice(text.slice(prev), `s${breaks.length}`, prev)}</React.Fragment>
     )
     return segments
   }
