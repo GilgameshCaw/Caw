@@ -246,7 +246,7 @@ test('receipt alone, partial usage, changed action and wrong receipt pin cannot 
 // Persisted evidence is a bounded canonical description, not a signed proof.
 // Replay against independently retained inputs and live read-only local receipt.
 import {writeFileSync,openSync,closeSync,fstatSync,readSync,constants,symlinkSync} from 'node:fs';
-import {spawnSync} from 'node:child_process';
+import {spawn,spawnSync} from 'node:child_process';
 import {fileURLToPath} from 'node:url';
 const evidencePin=bytes=>hash(Buffer.concat([Buffer.from('caw-usage-evidence-v2\0'),bytes]));
 async function encodeEvidence(args){
@@ -288,13 +288,60 @@ function readBoundedEvidenceFile(path){
     return readBoundedFd(fd,4096);
   }finally{closeSync(fd);}
 }
+// Child stdin is a pipe, not a regular file. Async streaming waits for
+// delayed fragments without treating EAGAIN as EOF; retain at most cap bytes.
+async function readBoundedInput(stream,cap){
+  const target=Buffer.alloc(cap);let used=0;
+  for await(const chunk of stream){
+    if(!Buffer.isBuffer(chunk)||chunk.length>cap-used)throw Error('fixture input bounds');
+    chunk.copy(target,used);used+=chunk.length;
+  }
+  if(!used)throw Error('fixture input bounds');
+  return target.subarray(0,used);
+}
+function parseChildEnvelope(input){
+  if(!Buffer.isBuffer(input)||input.length<1||input.length>65536)throw Error('fixture input bounds');
+  const v=JSON.parse(input.toString('utf8'));
+  const pathOK=s=>typeof s==='string'&&s.length>0&&s.length<=4096&&!s.includes('\0');
+  const checkpoint=c=>exact(c,['count','digest'])&&Number.isSafeInteger(c.count)&&c.count>=0&&hex64(c.digest);
+  const context=c=>exact(c,['chainId','contract','senderId','networkId','block'])&&
+    Number.isSafeInteger(c.chainId)&&c.chainId>0&&typeof c.contract==='string'&&/^0x[0-9a-f]{40}$/.test(c.contract)&&
+    uint32(c.senderId)&&uint32(c.networkId)&&exact(c.block,['number','hash'])&&
+    Number.isSafeInteger(c.block.number)&&c.block.number>=0&&typeof c.block.hash==='string'&&/^0x[0-9a-f]{64}$/.test(c.block.hash);
+  if(!exact(v,['path','pin','args'])||!pathOK(v.path)||!hex64(v.pin)||!Array.isArray(v.args)||v.args.length!==12)
+    throw Error('fixture envelope shape');
+  const a=v.args,r=a[2];
+  if(!pathOK(a[0])||!checkpoint(a[1])||!exact(r,['checkpoint','verifiedHeadCheckpoint','priorObservation'])||
+    !checkpoint(r.checkpoint)||!checkpoint(r.verifiedHeadCheckpoint)||!hex64(r.priorObservation)||
+    !context(a[4])||!hex64(a[5])||!context(a[7])||!hex64(a[8])||
+    !Number.isSafeInteger(a[9])||a[9]<0||!Array.isArray(a[10])||a[10].length<1||a[10].length>16)
+    throw Error('fixture argument shape');
+  for(const [i,cap] of [[3,8192],[6,8192],[11,16384]]){
+    const s=a[i];
+    if(typeof s!=='string'||s.length<1||s.length>Math.ceil(cap*4/3)||!/^[A-Za-z0-9_-]+$/.test(s))
+      throw Error('fixture base64url bounds');
+    const b=Buffer.from(s,'base64url');
+    if(b.length<1||b.length>cap||b.toString('base64url')!==s)throw Error('fixture base64url encoding');
+  }
+  for(const x of a[10]){
+    if(!exact(x,['actionType','senderId','receiverId','receiverCawonce','networkId','cawonce','recipients','amounts','text'])||
+      x.actionType!==0||x.senderId!==scope.senderId||x.networkId!==scope.networkId||x.receiverId!==0||x.receiverCawonce!==0||
+      !uint32(x.cawonce)||!Array.isArray(x.recipients)||x.recipients.length||!Array.isArray(x.amounts)||x.amounts.length||
+      typeof x.text!=='string'||x.text.length<2||x.text.length>840||!/^(?:[0-9a-f]{2})+$/.test(x.text))
+      throw Error('fixture action shape');
+  }
+  // Reject duplicate JSON keys, alternate escaping, trailing whitespace and
+  // invalid UTF-8; the parent uses the same compact JSON encoding.
+  if(!encode(v).equals(input))throw Error('fixture noncanonical envelope');
+  for(const i of [3,6,11])a[i]=Buffer.from(a[i],'base64url');
+  a[10]=a[10].map(x=>({...x,text:Buffer.from(x.text,'hex')}));
+  return v;
+}
 const evidenceChild=process.argv[2]==='--replay-caw-evidence-fixture';
+// A fixture child is not a node:test IPC worker; keep its output textual.
+const {NODE_TEST_CONTEXT:unusedTestContext,...fixtureChildEnv}=process.env;
 if(evidenceChild){
-  // This subprocess fixture accepts only a bounded synthetic input envelope.
-  const input=readBoundedFd(0,65536);
-  const {path,pin,args}=JSON.parse(input.toString('utf8'));
-  for(const i of [3,6,11])args[i]=Buffer.from(args[i],'base64url');
-  args[10]=args[10].map(a=>({...a,text:Buffer.from(a.text,'hex')}));
+  const {path,pin,args}=parseChildEnvelope(await readBoundedInput(process.stdin,65536));
   console.log('CAW_EVIDENCE '+JSON.stringify(await replayEvidence(readBoundedEvidenceFile(path),pin,args)));
 }
 test('persisted evidence replays in a fresh Node process without changing receiver or evidence',
@@ -305,7 +352,7 @@ test('persisted evidence replays in a fresh Node process without changing receiv
   for(const i of [3,6,11])args[i]=args[i].toString('base64url');
   args[10]=args[10].map(a=>({...a,text:a.text.toString('hex')}));
   const child=spawnSync(process.execPath,[fileURLToPath(import.meta.url),'--replay-caw-evidence-fixture'],
-    {input:JSON.stringify({path,pin,args}),encoding:'utf8',timeout:30000,maxBuffer:1<<20});
+    {input:JSON.stringify({path,pin,args}),encoding:'utf8',timeout:30000,maxBuffer:1<<20,env:fixtureChildEnv});
   assert.equal(child.status,0,child.stderr+child.stdout);
   const line=child.stdout.split('\n').find(s=>s.startsWith('CAW_EVIDENCE '));assert.ok(line);
   assert.deepEqual(JSON.parse(line.slice(13)),await replayEvidence(bytes,pin,f.args));
@@ -360,6 +407,54 @@ test('bounded evidence reader refuses oversized inputs and symlinks without cons
   try{assert.throws(()=>readBoundedFd(fd,4096),/bounds/);}finally{closeSync(fd);}
   assert.equal(readFileSync(large).length,4097);
   const child=spawnSync(process.execPath,[fileURLToPath(import.meta.url),'--replay-caw-evidence-fixture'],
-    {input:Buffer.alloc(65537,65),encoding:'utf8',timeout:30000,maxBuffer:1<<20});
+    {input:Buffer.alloc(65537,65),encoding:'utf8',timeout:30000,maxBuffer:1<<20,env:fixtureChildEnv});
   assert.notEqual(child.status,0);assert.match(child.stderr+child.stdout,/fixture input bounds/);
+});
+
+
+test('child rejects malformed or noncanonical envelope before opening fixture files',{...opts,skip:evidenceChild||opts.skip},async t=>{
+  const f=await receiptFixture(t),args=f.args.slice(),before=readFileSync(f.receiver);
+  for(const i of [3,6,11])args[i]=args[i].toString('base64url');
+  args[10]=args[10].map(x=>({...x,text:x.text.toString('hex')}));
+  const v={path:join(f.receiver,'..','intentionally-missing.json'),pin:'a'.repeat(64),args};
+  const valid=encode(v);assert.equal(parseChildEnvelope(valid).args[10][0].text.toString('hex'),args[10][0].text);
+  const mutate=(i,value)=>encode({...v,args:args.map((x,j)=>i===j?value:x)});
+  for(const input of [encode({...v,extra:true}),encode({...v,args:[]}),mutate(3,'A'),
+    mutate(3,'a'.repeat(10924)),mutate(6,'AA='),mutate(11,'+'),
+    mutate(10,[{...args[10][0],text:'a'}]),mutate(10,Array(17).fill(args[10][0])),
+    mutate(2,{...args[2],checkpoint:{count:-1,digest:'a'.repeat(64)}}),
+    Buffer.from(valid.toString().replace('{"path":','{"pin":"'+v.pin+'","path":')),
+    Buffer.concat([valid,Buffer.from(' ')])]){
+    assert.throws(()=>parseChildEnvelope(input),/fixture/);
+  }
+  const child=spawnSync(process.execPath,[fileURLToPath(import.meta.url),'--replay-caw-evidence-fixture'],
+    {input:mutate(3,'A'),encoding:'utf8',timeout:30000,maxBuffer:1<<20,env:fixtureChildEnv});
+  assert.notEqual(child.status,0);assert.match(child.stderr+child.stdout,/fixture base64url encoding/);
+  assert.doesNotMatch(child.stderr+child.stdout,/ENOENT/);assert.deepEqual(readFileSync(f.receiver),before);
+});
+test('fresh child waits for delayed stdin fragments and rejects cap-plus-one across fragments',{...opts,skip:evidenceChild||opts.skip},async t=>{
+  const f=await receiptFixture(t),bytes=await encodeEvidence(f.args),pin=evidencePin(bytes);
+  const path=join(f.receiver,'..','evidence.json');writeFileSync(path,bytes,{flag:'wx'});
+  const before=readFileSync(f.receiver),args=f.args.slice();
+  for(const i of [3,6,11])args[i]=args[i].toString('base64url');
+  args[10]=args[10].map(x=>({...x,text:x.text.toString('hex')}));
+  function fragmented(parts){
+    return new Promise((resolve,reject)=>{
+      const child=spawn(process.execPath,[fileURLToPath(import.meta.url),'--replay-caw-evidence-fixture'],
+        {stdio:['pipe','pipe','pipe'],env:fixtureChildEnv});
+      let stdout='',stderr='';child.stdout.on('data',b=>stdout+=b);child.stderr.on('data',b=>stderr+=b);
+      child.on('error',reject);child.stdin.on('error',reject);
+      const timeout=setTimeout(()=>{child.kill();reject(Error('fixture child timeout'));},30000);
+      child.on('close',status=>{clearTimeout(timeout);resolve({status,stdout,stderr});});
+      child.stdin.write(parts[0],()=>setTimeout(()=>child.stdin.end(parts[1]),100));
+    });
+  }
+  const input=encode({path,pin,args}),split=Math.floor(input.length/2);
+  const good=await fragmented([input.subarray(0,split),input.subarray(split)]);
+  assert.equal(good.status,0,good.stderr+good.stdout);
+  const line=good.stdout.split('\n').find(s=>s.startsWith('CAW_EVIDENCE '));assert.ok(line);
+  assert.deepEqual(JSON.parse(line.slice(13)),await replayEvidence(bytes,pin,f.args));
+  const bad=await fragmented([Buffer.alloc(65536,65),Buffer.from('A')]);
+  assert.notEqual(bad.status,0);assert.match(bad.stderr+bad.stdout,/fixture input bounds/);
+  assert.deepEqual(readFileSync(path),bytes);assert.deepEqual(readFileSync(f.receiver),before);
 });
