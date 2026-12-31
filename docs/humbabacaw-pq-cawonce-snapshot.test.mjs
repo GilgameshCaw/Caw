@@ -166,6 +166,31 @@ test('same height, stale block, reused block hash and changed sender cannot adva
   assert.throws(()=>advance({...later,senderId:102},{...nextContext,senderId:102}),/changed scope/);
 });
 
+// The evidence fixture uses exactly the receiver's two-post PQ route. Bind
+// exact canonical request bytes, not merely the JSON-decoded meaning. This
+// is local evidence encoding v2, not a new CAW wire protocol.
+function validateReceiptRequest(body,entries){
+  if(!Buffer.isBuffer(body)||body.length<1||body.length>16384)throw Error('receipt body bounds');
+  let request;
+  try{request=JSON.parse(new TextDecoder('utf-8',{fatal:true,ignoreBOM:true}).decode(body));}
+  catch{throw Error('receipt request JSON or UTF-8');}
+  if(!exact(request,['entries','expires','signature'])||!Array.isArray(request.entries)||
+     request.entries.length!==2||entries.length!==2||JSON.stringify(request.entries)!==JSON.stringify(entries))
+    throw Error('receipt action mismatch');
+  if(!Number.isSafeInteger(request.expires)||request.expires<0)throw Error('receipt request expiry shape');
+  const signature=request.signature;
+  // ML-DSA-65 signatures are exactly 3309 bytes (FIPS 204).
+  // This shape check never substitutes for the receiver's cryptographic replay.
+  if(typeof signature!=='string'||signature.length!==4412||!/^[A-Za-z0-9_-]+$/.test(signature))
+    throw Error('receipt request signature encoding');
+  const decoded=Buffer.from(signature,'base64url');
+  if(decoded.length!==3309||decoded.toString('base64url')!==signature)
+    throw Error('receipt request signature encoding');
+  if(!encode({entries,expires:request.expires,signature}).equals(body))
+    throw Error('receipt request noncanonical bytes');
+  return request;
+}
+
 // Conjunction of an exact local receipt and two caller-pinned observations.
 // A changed bit is evidence of usage only, never evidence of who used it or
 // that the local receipt caused a chain transition.
@@ -181,10 +206,7 @@ async function corroborateUsage(receiver,priorPin,trustedReceipt,oldBytes,oldCon
   if(!validCheckpoint(receiptPin)||!validCheckpoint(headPin)||headPin.count<receiptPin.count)
     throw Error('invalid independently retained checkpoints');
   const entries=project(old,seq,actions);
-  if(!Buffer.isBuffer(body)||body.length>16384)throw Error('receipt body bounds');
-  const request=JSON.parse(body.toString('utf8'));
-  if(!exact(request,['entries','expires','signature'])||JSON.stringify(request.entries)!==JSON.stringify(entries))
-    throw Error('receipt action mismatch');
+  validateReceiptRequest(body,entries);
   const receipt=await readAcceptedStream(receiver,priorPin,[body]);
   if(!receipt||receipt.checkpoint.count!==receiptPin.count||receipt.checkpoint.digest!==receiptPin.digest)
     throw Error('exact local receipt unavailable');
@@ -239,7 +261,7 @@ test('receipt alone, partial usage, changed action and wrong receipt pin cannot 
   await assert.rejects(corroborateUsage(...swapped),/observation binding/);
   await assert.rejects(attempt(10,[action(254),action(255)]),/action mismatch/);
   const wrong=JSON.parse(f.body.toString());wrong.signature=wrong.signature.slice(0,-1)+'!';
-  await assert.rejects(attempt(11,encode(wrong)),/receipt unavailable/);
+  await assert.rejects(attempt(11,encode(wrong)),/receipt request signature encoding/);
   assert.deepEqual(readFileSync(f.receiver),before);
 });
 
@@ -457,4 +479,40 @@ test('fresh child waits for delayed stdin fragments and rejects cap-plus-one acr
   const bad=await fragmented([Buffer.alloc(65536,65),Buffer.from('A')]);
   assert.notEqual(bad.status,0);assert.match(bad.stderr+bad.stdout,/fixture input bounds/);
   assert.deepEqual(readFileSync(path),bytes);assert.deepEqual(readFileSync(f.receiver),before);
+});
+
+test('receipt request rejects semantically equivalent noncanonical and malformed bytes before storage access',opts,async t=>{
+  const f=await receiptFixture(t),before=readFileSync(f.receiver),req=JSON.parse(f.body);
+  const missing=join(f.receiver,'..','intentionally-missing.sqlite');
+  const attempt=body=>{const args=f.args.slice();args[0]=missing;args[11]=body;return corroborateUsage(...args);};
+  const variants=[
+    [Buffer.concat([f.body,Buffer.from(' ')]),/noncanonical/],
+    [encode({expires:req.expires,entries:req.entries,signature:req.signature}),/noncanonical/],
+    [Buffer.from(f.body.toString().replace('{"entries":','{"expires":0,"entries":')),/noncanonical/],
+    [Buffer.concat([Buffer.from([0xef,0xbb,0xbf]),f.body]),/JSON or UTF-8/],
+    [Buffer.concat([f.body.subarray(0,1),Buffer.from([0xff]),f.body.subarray(1)]),/JSON or UTF-8/],
+    [encode({...req,expires:-1}),/expiry shape/],
+    [encode({...req,expires:1.5}),/expiry shape/],
+    [encode({...req,expires:'1800000060000'}),/expiry shape/],
+    [encode({...req,signature:req.signature+'='}),/signature encoding/],
+    [encode({...req,signature:req.signature.slice(0,-4)}),/signature encoding/],
+    [encode({...req,signature:{scheme:'ml-dsa-65',bytes:req.signature}}),/signature encoding/]
+  ];
+  for(const [body,pattern] of variants)await assert.rejects(attempt(body),pattern);
+  assert.deepEqual(readFileSync(f.receiver),before);
+  assert.deepEqual(validateReceiptRequest(f.body,project(open(),0,f.actions)),req);
+});
+test('canonical expiry substitution and equally sized wrong signature cannot manufacture a read-only receipt',opts,async t=>{
+  const f=await receiptFixture(t,true),before=readFileSync(f.receiver),req=JSON.parse(f.body);
+  const attempt=body=>{const args=f.args.slice();args[11]=encode(body);return corroborateUsage(...args);};
+  await assert.rejects(attempt({...req,expires:req.expires+1}),/receipt unavailable/);
+  const wrong=Buffer.from(req.signature,'base64url');wrong[0]^=1;
+  await assert.rejects(attempt({...req,signature:wireSignature(wrong)}),/receipt unavailable/);
+  // Historical readback does not grant a new signature or check against a
+  // fresh clock. Re-acceptance after expiry is separately refused.
+  await assert.rejects(acceptStream(f.receiver,f.head,[f.body],req.expires+1),/expiry|sequence/);
+  assert.deepEqual(readFileSync(f.receiver),before);
+  const result=await corroborateUsage(...f.args);
+  assert.deepEqual(result.receiptCheckpoint,f.accepted.checkpoint);
+  assert.deepEqual(result.verifiedHeadCheckpoint,f.head);
 });
