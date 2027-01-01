@@ -198,3 +198,72 @@ test('same packed digest under another bitmap pin cannot create or recover a dur
   assert.deepEqual(await readReceiptWithCallerPin(receiver,caller,[wire(p.entries)]),receipt);
   assert.deepEqual(readFileSync(receiver),committed);
 });
+
+// Two successive groups need independently retained observations. This local
+// fixture refuses to treat a previously eligible snapshot as reusable after
+// the first group has a durable receipt. The later observation is synthetic;
+// monotonic bits do not establish chain ancestry, finality or attribution.
+function nextPackedProjection(ctx,priorGroup,priorObservation,nextGroup,nextObservation){
+  const check=(g,o)=>pinnedProjection(ctx,g.bytes,g.count,g.seq,o.bytes,o.block,o.pin);
+  const prior=check(priorGroup,priorObservation),next=check(nextGroup,nextObservation);
+  if(nextGroup.seq!==priorGroup.seq+priorGroup.count)throw Error('noncontiguous local sequence');
+  if(nextObservation.block.number<=priorObservation.block.number||
+     nextObservation.block.hash===priorObservation.block.hash)throw Error('observation not advanced');
+  const words=o=>new Map(JSON.parse(o.bytes.toString('utf8')).words.map(w=>[w.index,BigInt('0x'+w.bits)]));
+  const before=words(priorObservation),after=words(nextObservation);
+  for(const [index,bits] of before){
+    if(!after.has(index))throw Error('prior bitmap coverage missing');
+    if((after.get(index)&bits)!==bits)throw Error('previously used bits cleared');
+  }
+  for(const a of prior.actions){
+    const index=Math.floor(a.cawonce/256),bit=1n<<BigInt(a.cawonce&255);
+    if(!(after.get(index)&bit))throw Error('prior group use not observed');
+  }
+  return next;
+}
+const observation=s=>({bytes:encode(s),block:s.block,pin:snapshotHash(encode(s))});
+const firstGroup={bytes:packet,count:2,seq:0};
+const secondGroup={bytes:Buffer.concat([pack(258,Buffer.of(1)),pack(259,Buffer.of(2))]),count:2,seq:2};
+const advancedBitmap={...bitmapFixture,block:{number:6001,hash:'0x'+'cd'.repeat(32)},
+  words:[bitmapFixture.words[0],{index:1,bits:'0'.repeat(63)+'3'}]};
+const nextPacked=(next=advancedBitmap,group=secondGroup,prior=bitmapFixture)=>
+  nextPackedProjection(scope,firstGroup,observation(prior),group,observation(next));
+test('successive packed groups require a newer pinned observation covering every prior used slot',opts,()=>{
+  const p=nextPacked();assert.deepEqual(p.entries.map(e=>e.nonce),[2,3]);
+  assert.throws(()=>nextPacked(bitmapFixture),/not advanced/);
+  assert.throws(()=>nextPacked({...advancedBitmap,block:{number:6001,hash:bitmapFixture.block.hash}}),/not advanced/);
+  assert.throws(()=>nextPacked({...advancedBitmap,words:bitmapFixture.words}),/prior group use/);
+  assert.throws(()=>nextPacked({...advancedBitmap,words:advancedBitmap.words.slice(1)}),/coverage missing/);
+  const before={...bitmapFixture,words:[{index:0,bits:'0'.repeat(63)+'1'},bitmapFixture.words[1]]};
+  assert.throws(()=>nextPacked(advancedBitmap,secondGroup,before),/used bits cleared/);
+  assert.throws(()=>nextPacked(advancedBitmap,{...firstGroup,seq:2}),/used cawonce/);
+  assert.throws(()=>nextPacked(advancedBitmap,{...secondGroup,seq:3}),/local sequence/);
+  const altered=observation(advancedBitmap);altered.pin=observation(bitmapFixture).pin;
+  assert.throws(()=>nextPackedProjection(scope,firstGroup,observation(bitmapFixture),secondGroup,altered),/bitmap pin/);
+});
+test('second packed receipt binds advanced observation and preserves first receipt across caller readback',opts,async t=>{
+  const dir=mkdtempSync(join(tmpdir(),'caw-packed-next-observation-'));t.after(()=>rmSync(dir,{recursive:true,force:true}));
+  const receiver=join(dir,'receiver.sqlite'),caller=join(dir,'caller.sqlite');
+  const keys=makeKeys(pq),genesis={domain:'synthetic-caw-packed-next-v1',account:'101',initialKey:spki(keys.publicKey)};
+  const lab=new Lab(genesis.domain,genesis.account,keys.publicKey),history={genesis,records:[]},start=makeCheckpoint(history);
+  initializeReceiver(receiver,history,start);initializeCallerPin(caller,start);
+  const now=1800000000000,expires=now+60000,first=pinned(),second=nextPacked();
+  const signRequest=p=>{const sig=signBytes(keys.privateKey,lab.batchBytes(p.entries,expires));
+    lab.postBatch({entries:p.entries,expires,signature:sig},now);
+    return encode({entries:p.entries,expires,signature:wireSignature(sig)});};
+  const a=signRequest(first),b=signRequest(second);
+  const r1=await acceptStream(receiver,start,[a],now);
+  const stale=pinnedProjection(scope,secondGroup.bytes,2,2,observation(bitmapFixture).bytes,bitmapFixture.block,observation(bitmapFixture).pin);
+  assert.deepEqual(stale.digest,second.digest);assert.notDeepEqual(stale.entries,second.entries);
+  const forged=encode({...JSON.parse(b.toString()),entries:stale.entries}),before=readFileSync(receiver);
+  await assert.rejects(acceptStream(receiver,r1.checkpoint,[forged],now),/signature/);
+  assert.deepEqual(readFileSync(receiver),before);
+  const r2=await acceptStream(receiver,r1.checkpoint,[b],now);
+  const committed=readFileSync(receiver);
+  const old=await readReceiptWithCallerPin(receiver,caller,[a]);
+  assert.deepEqual(old.receipt.checkpoint,r1.checkpoint);assert.deepEqual(old.callerPin,r2.checkpoint);
+  assert.equal(await readReceiptWithCallerPin(receiver,caller,[forged]),null);
+  assert.deepEqual((await readReceiptWithCallerPin(receiver,caller,[b])).callerPin,r2.checkpoint);
+  assert.deepEqual(inspectReceiver(receiver,r2.checkpoint).state.posts,[...first.entries,...second.entries].map(e=>e.text));
+  assert.deepEqual(readFileSync(receiver),committed);
+});
