@@ -125,3 +125,76 @@ test('exact packed group survives local durable acceptance; altered group cannot
   assert.deepEqual(await readReceiptWithCallerPin(receiver,caller,[wire(p.entries)]),receipt);
   assert.deepEqual(readFileSync(receiver),committed);
 });
+
+// The packed group and its explicit, independently pinned bitmap observation
+// are committed together in the *offline* PQ request. A matching packet alone
+// does not establish eligibility under a different observation.
+const snapshotHash=bytes=>createHash('sha256').update('offline-packed-bitmap-v1\0').update(bytes).digest('hex');
+const bitmapFixture={version:1,...scope,block:{number:6000,hash:'0x'+'ab'.repeat(32)},words:[{index:0,bits:'0'.repeat(64)},{index:1,bits:'0'.repeat(64)}]};
+const exact=(v,keys)=>v!==null&&typeof v==='object'&&!Array.isArray(v)&&Object.keys(v).length===keys.length&&keys.every(k=>Object.hasOwn(v,k));
+const encode=v=>Buffer.from(JSON.stringify(v));
+function pinnedProjection(ctx,bytes,count,seq,snapshotBytes,expectedBlock,pin){
+  if(!Buffer.isBuffer(snapshotBytes)||snapshotBytes.length<1||snapshotBytes.length>8192||
+     typeof pin!=='string'||!/^([0-9a-f]{64})$/.test(pin)||snapshotHash(snapshotBytes)!==pin)throw Error('bitmap pin');
+  const s=JSON.parse(snapshotBytes.toString('utf8'));
+  if(!exact(s,['version','chainId','contract','senderId','networkId','block','words'])||s.version!==1||
+     ['chainId','contract','senderId','networkId'].some(f=>s[f]!==ctx[f])||
+     !exact(s.block,['number','hash'])||!Number.isSafeInteger(s.block.number)||s.block.number<0||
+     s.block.number!==expectedBlock.number||s.block.hash!==expectedBlock.hash||!/^0x[0-9a-f]{64}$/.test(s.block.hash)||
+     !Array.isArray(s.words)||s.words.length<1||s.words.length>64)throw Error('bitmap scope');
+  const words=new Map();let prior=-1;
+  for(const w of s.words){
+    if(!exact(w,['index','bits'])||!Number.isInteger(w.index)||w.index<=prior||w.index>0xffffff||
+       typeof w.bits!=='string'||!/^[0-9a-f]{64}$/.test(w.bits))throw Error('bitmap word');
+    words.set(w.index,BigInt('0x'+w.bits));prior=w.index;
+  }
+  const canonical=encode({version:1,chainId:s.chainId,contract:s.contract,senderId:s.senderId,networkId:s.networkId,
+    block:{number:s.block.number,hash:s.block.hash},words:s.words.map(w=>({index:w.index,bits:w.bits}))});
+  if(!canonical.equals(snapshotBytes))throw Error('noncanonical bitmap');
+  const p=project(ctx,bytes,count,seq);
+  for(const a of p.actions){
+    const index=Math.floor(a.cawonce/256);
+    if(!words.has(index))throw Error('unknown bitmap word');
+    if(words.get(index)&(1n<<BigInt(a.cawonce&255)))throw Error('used cawonce');
+  }
+  return {...p,entries:p.entries.map(e=>({...e,text:'packed-observation-v1:'+pin+':'+e.text}))};
+}
+const pinned=(s=bitmapFixture,bytes=packet,count=2,pin=snapshotHash(encode(s)),ctx=scope,block=bitmapFixture.block)=>
+  pinnedProjection(ctx,bytes,count,0,encode(s),block,pin);
+test('packed group across bitmap word boundary requires explicit unused bits and an exact observation',opts,()=>{
+  const mixed=Buffer.concat([pack(255,Buffer.of(1)),pack(256,Buffer.of(2))]);
+  const p=pinned(bitmapFixture,mixed);
+  assert.equal(p.entries.length,2);
+  assert.throws(()=>pinned({...bitmapFixture,words:bitmapFixture.words.slice(0,1)},mixed),/unknown/);
+  assert.throws(()=>pinned({...bitmapFixture,words:[bitmapFixture.words[0],{index:1,bits:'0'.repeat(63)+'1'}]},mixed),/used/);
+  assert.throws(()=>pinned({...bitmapFixture,senderId:102},mixed),/scope/);
+  assert.throws(()=>pinned({...bitmapFixture,block:{...bitmapFixture.block,number:6001}},mixed),/scope/);
+  const altered={...bitmapFixture,words:[{index:0,bits:'0'.repeat(63)+'1'},bitmapFixture.words[1]]};
+  assert.throws(()=>pinned(altered,mixed,2,snapshotHash(encode(bitmapFixture))),/pin/);
+  assert.deepEqual(pinned(altered,mixed).digest,p.digest);
+  assert.notDeepEqual(pinned(altered,mixed).entries,p.entries);
+  const duplicate=Buffer.from(encode(bitmapFixture).toString().replace('"version":1','"version":1,"version":1'));
+  assert.throws(()=>pinnedProjection(scope,mixed,2,0,duplicate,bitmapFixture.block,snapshotHash(duplicate)),/noncanonical/);
+});
+test('same packed digest under another bitmap pin cannot create or recover a durable local receipt',opts,async t=>{
+  const dir=mkdtempSync(join(tmpdir(),'caw-packed-observation-'));t.after(()=>rmSync(dir,{recursive:true,force:true}));
+  const receiver=join(dir,'receiver.sqlite'),caller=join(dir,'caller.sqlite');
+  const keys=makeKeys(pq),genesis={domain:'synthetic-caw-packed-observation-v1',account:'101',initialKey:spki(keys.publicKey)};
+  const lab=new Lab(genesis.domain,genesis.account,keys.publicKey),history={genesis,records:[]},head=makeCheckpoint(history);
+  initializeReceiver(receiver,history,head);initializeCallerPin(caller,head);
+  const now=1800000000000,expires=now+60000,p=pinned();
+  const alternate=pinned({...bitmapFixture,words:[{index:0,bits:'0'.repeat(63)+'1'},bitmapFixture.words[1]]});
+  assert.deepEqual(alternate.digest,p.digest);assert.notDeepEqual(alternate.entries,p.entries);
+  const signature=wireSignature(signBytes(keys.privateKey,lab.batchBytes(p.entries,expires)));
+  const wire=entries=>encode({entries,expires,signature});
+  const before=readFileSync(receiver);
+  await assert.rejects(acceptStream(receiver,head,[wire(alternate.entries)],now),/signature/);
+  assert.deepEqual(readFileSync(receiver),before);
+  await acceptStream(receiver,head,[wire(p.entries)],now);
+  const committed=readFileSync(receiver),state=inspectReceiver(receiver,head);
+  assert.equal(await readReceiptWithCallerPin(receiver,caller,[wire(alternate.entries)]),null);
+  const receipt=await readReceiptWithCallerPin(receiver,caller,[wire(p.entries)]);
+  assert.deepEqual(receipt.callerPin,state.checkpoint);
+  assert.deepEqual(await readReceiptWithCallerPin(receiver,caller,[wire(p.entries)]),receipt);
+  assert.deepEqual(readFileSync(receiver),committed);
+});
