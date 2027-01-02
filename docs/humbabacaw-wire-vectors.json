@@ -1,0 +1,141 @@
+[
+  {
+    "name": "normal-post",
+    "context": {
+      "chainId": 84532,
+      "contract": "0x0000000000000000000000000000000000000123"
+    },
+    "action": {
+      "actionType": 0,
+      "senderId": 101,
+      "receiverId": 0,
+      "receiverCawonce": 0,
+      "networkId": 3,
+      "cawonce": 9,
+      "recipients": [
+        7,
+        8
+      ],
+      "amounts": [
+        "1",
+        "2"
+      ],
+      "textHex": "ad0007ff"
+    },
+    "expected": {
+      "domainHash": "9ff549a130646f57cfda74d539e3f54e9f0e0657432a3d95c2eeda2a9a7e9623",
+      "actionHash": "7ba4f2fe9bf31362ee2ff749635fce8ed3c46d16f51267d0a619dc25864ac5de",
+      "digest": "b8a97156bed8f7030576050256ac3a3a5dc5a2ecb12e006b1e4a2c9f65c94def"
+    }
+  },
+  {
+    "name": "empty-dynamic-fields",
+    "context": {
+      "chainId": 84532,
+      "contract": "0x0000000000000000000000000000000000000123"
+    },
+    "action": {
+      "actionType": 0,
+      "senderId": 101,
+      "receiverId": 0,
+      "receiverCawonce": 0,
+      "networkId": 3,
+      "cawonce": 9,
+      "recipients": [],
+      "amounts": [],
+      "textHex": ""
+    },
+    "expected": {
+      "domainHash": "9ff549a130646f57cfda74d539e3f54e9f0e0657432a3d95c2eeda2a9a7e9623",
+      "actionHash": "2a5d310d93c12afd6fda58e9ed8fd724600e2c4c5f77616862ab41ee59680cf4",
+      "digest": "67e6641e2d2173931c6639f9881359fe8ad83bb8e33418dbc23ae72ccc5038ed"
+    }
+  },
+  {
+    "name": "keccak-rate-minus-one",
+    "context": {
+      "chainId": 84532,
+      "contract": "0x0000000000000000000000000000000000000123"
+    },
+    "action": {
+      "actionType": 0,
+      "senderId": 101,
+      "receiverId": 0,
+      "receiverCawonce": 0,
+      "networkId": 3,
+      "cawonce": 9,
+      "recipients": [
+        7,
+        8
+      ],
+      "amounts": [
+        "1",
+        "2"
+      ],
+      "textHex": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    },
+    "expected": {
+      "domainHash": "9ff549a130646f57cfda74d539e3f54e9f0e0657432a3d95c2eeda2a9a7e9623",
+      "actionHash": "9a4639475167b05b77e29259833989df802b0051be49ac680eb0dc6c909fb5d2",
+      "digest": "1fb0414f10bb3f3a3573931bf04ec529be50623fdeadd376264555a3b21a7c1b"
+    }
+  },
+  {
+    "name": "keccak-full-rate",
+    "context": {
+      "chainId": 84532,
+      "contract": "0x0000000000000000000000000000000000000123"
+    },
+    "action": {
+      "actionType": 0,
+      "senderId": 101,
+      "receiverId": 0,
+      "receiverCawonce": 0,
+      "networkId": 3,
+      "cawonce": 9,
+      "recipients": [
+        7,
+        8
+      ],
+      "amounts": [
+        "1",
+        "2"
+      ],
+      "textHex": "abababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababab"
+    },
+    "expected": {
+      "domainHash": "9ff549a130646f57cfda74d539e3f54e9f0e0657432a3d95c2eeda2a9a7e9623",
+      "actionHash": "c1ac7b6ddd72c4ae4b8a2e8a8546e456d7e6f6285b09db993c6986298f464d88",
+      "digest": "a3db37450a3e60337ef054bc125f89e3f4ea0056288a5e7a49fde98d6e688378"
+    }
+  },
+  {
+    "name": "wide-integers-distinct-deployment",
+    "context": {
+      "chainId": 11155111,
+      "contract": "0x0000000000000000000000000000000000000456"
+    },
+    "action": {
+      "actionType": 0,
+      "senderId": 4294967295,
+      "receiverId": 0,
+      "receiverCawonce": 0,
+      "networkId": 3,
+      "cawonce": 4294967295,
+      "recipients": [
+        4294967295,
+        0
+      ],
+      "amounts": [
+        "18446744073709551615",
+        "0"
+      ],
+      "textHex": "00ff00ff00ff00ff00ff00ff00ff00ff00ff00ff00ff00ff00ff00ff00ff00ff00ff00ff00ff00ff00ff00ff00ff00ff00ff00ff00ff00ff00ff00ff00ff00ff00ff00ff00ff00ff00ff00ff00ff00ff00ff00ff00ff00ff00ff00ff00ff00ff00ff00ff00ff00ff00ff00ff00ff00ff00ff00ff00ff00ff00ff00ff00ff00ff00ff00ff00ff00ff00ff00ff00ff00ff00ff00ff00ff00ff00ff00ff00ff00ff00ff00ff00ff00ff00ff00ff00ff00ff00ff00ff00ff00ff00ff00ff00ff00ff00ff00ff00ff00ff00ff00ff00ff00ff00ff00ff00ff00ff00ff00ff00ff00ff00ff00ff00ff00ff00ff00ff00ff00ff00ff00ff00ff00ff00ff00ff00ff00ff00ff00ff00ff00ff00ff00ff00ff00ff00ff00ff00ff00ff00ff00ff00ff00ff00ff00ff00ff00ff00ff"
+    },
+    "expected": {
+      "domainHash": "e682c6354b46cefec193ad27e878f2c0fc255e5ffd1115856589844c48fc60d6",
+      "actionHash": "757d9a4eb2ffcf1611dd41ff573e71d76a30c1789f31d3104527c54e39a0a1ae",
+      "digest": "46dfac044acd180b7e2a13def588b5ed5d2f020c39afd1f683273b92d97709a7"
+    }
+  }
+]
