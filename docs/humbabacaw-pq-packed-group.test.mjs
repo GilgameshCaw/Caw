@@ -267,3 +267,60 @@ test('second packed receipt binds advanced observation and preserves first recei
   assert.deepEqual(inspectReceiver(receiver,r2.checkpoint).state.posts,[...first.entries,...second.entries].map(e=>e.text));
   assert.deepEqual(readFileSync(receiver),committed);
 });
+
+// CAW's published processActions packedActions starts with a big-endian
+// uint16 action count; the emitted batchHash covers the entire packedActions
+// including that header. See solidity/contracts/CawActions.sol, packed format
+// entry points. This adapter deliberately accepts only a single two-POST
+// group, matching the existing local durable twoPostBatch receiver. It does
+// not decode legacy sigs, authenticate a chain event, or execute CAW actions.
+function projectPackedBatch(ctx,framed,seq,obs){
+  if(!Buffer.isBuffer(framed)||framed.length<2||framed.length>2+2*(25+maxText))
+    throw Error('invalid packed batch bounds');
+  const count=framed.readUInt16BE(0);
+  if(count!==2)throw Error('unsupported packed batch action count');
+  const p=pinnedProjection(ctx,framed.subarray(2),count,seq,obs.bytes,obs.block,obs.pin);
+  const batchHash=k(framed).toString('hex');
+  return {...p,batchHash,entries:p.entries.map(e=>({...e,text:'packed-batch-v1:'+batchHash+':'+e.text}))};
+}
+const framedPacket=Buffer.concat([Buffer.from([0,2]),packet]);
+test('full packedActions header and batch hash match independent Python Keccak oracle',opts,()=>{
+  const o=observation(bitmapFixture),p=projectPackedBatch(scope,framedPacket,0,o);
+  assert.equal(framedPacket.length,62);
+  assert.equal(p.batchHash,'60e8e405228d9fa35af01cfd8e9ce3abfc018bdc66d9c764a02188b1d9f84aea');
+  assert.deepEqual(p.digest,pinned().digest);
+  assert.notDeepEqual(p.entries,pinned().entries);
+  for(let i=0;i<framedPacket.length;i++)
+    assert.throws(()=>projectPackedBatch(scope,framedPacket.subarray(0,i),0,o));
+  for(const count of [0,1,3,16,256,257,65535]){
+    const b=Buffer.from(framedPacket);b.writeUInt16BE(count,0);
+    assert.throws(()=>projectPackedBatch(scope,b,0,o),/action count/);
+  }
+  assert.throws(()=>projectPackedBatch(scope,Buffer.concat([framedPacket,Buffer.of(0)]),0,o),/trailing/);
+  assert.throws(()=>projectPackedBatch(scope,packet,0,o),/action count/);
+  const changed=Buffer.from(framedPacket);changed[changed.length-1]^=1;
+  assert.notEqual(projectPackedBatch(scope,changed,0,o).batchHash,p.batchHash);
+});
+test('framed packed batch requires its own signed durable commitment; group-only and modified frames cannot read receipt',opts,async t=>{
+  const dir=mkdtempSync(join(tmpdir(),'caw-framed-packet-'));t.after(()=>rmSync(dir,{recursive:true,force:true}));
+  const receiver=join(dir,'receiver.sqlite'),caller=join(dir,'caller.sqlite');
+  const keys=makeKeys(pq),genesis={domain:'synthetic-caw-framed-packet-v1',account:'101',initialKey:spki(keys.publicKey)};
+  const lab=new Lab(genesis.domain,genesis.account,keys.publicKey),history={genesis,records:[]},start=makeCheckpoint(history);
+  initializeReceiver(receiver,history,start);initializeCallerPin(caller,start);
+  const now=1800000000000,expires=now+60000,o=observation(bitmapFixture),p=projectPackedBatch(scope,framedPacket,0,o);
+  const signature=wireSignature(signBytes(keys.privateKey,lab.batchBytes(p.entries,expires)));
+  const wire=entries=>encode({entries,expires,signature});
+  const changed=Buffer.from(framedPacket);changed[changed.length-1]^=1;
+  const wrong=[pinned().entries,projectPackedBatch(scope,changed,0,o).entries];
+  const before=readFileSync(receiver);
+  for(const entries of wrong){
+    await assert.rejects(acceptStream(receiver,start,[wire(entries)],now),/signature/);
+    assert.deepEqual(readFileSync(receiver),before);
+  }
+  const accepted=await acceptStream(receiver,start,[wire(p.entries)],now);
+  const committed=readFileSync(receiver);
+  for(const entries of wrong)assert.equal(await readReceiptWithCallerPin(receiver,caller,[wire(entries)]),null);
+  assert.deepEqual((await readReceiptWithCallerPin(receiver,caller,[wire(p.entries)])).callerPin,accepted.checkpoint);
+  assert.deepEqual(inspectReceiver(receiver,accepted.checkpoint).state.posts,p.entries.map(e=>e.text));
+  assert.deepEqual(readFileSync(receiver),committed);
+});
